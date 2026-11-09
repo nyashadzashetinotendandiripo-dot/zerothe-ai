@@ -1,24 +1,56 @@
-// Design tokens straight from the web app (web/style.css :root) — the same
-// off-white surfaces, black pill primaries, hairline dividers and soft shadows.
+// ZerotheBot design system tokens (2026 refresh).
+// Canvas: off-white. Cards: white, hairline border, restrained shadow.
+// Primary: confident blue. Accent colors reserved for status, never decoration.
 export const C = {
-  bg: '#ffffff', panel: '#f7f7f6', panel2: '#f0f0ef', line: '#e6e6e4',
-  text: '#0b0b0c', muted: '#8a8a8e', soft: '#f0f0ef',
-  solid: '#111111', onSolid: '#ffffff',
-  ok: '#1f9d55', okSoft: '#e4f5ea',
-  warn: '#b7791f', warnSoft: '#fdf3e0',
-  bad: '#d92d20', badSoft: '#fdeceb',
-  // web status tints
-  workBg: '#e7f0ff', work: '#1d4ed8',
-  radius: 16,
+  // canvas & surfaces
+  bg: '#F6F7FB',          // app canvas (off-white)
+  panel: '#EFF2F8',       // filled inputs, pressed rows
+  panel2: '#E9EDF5',      // slightly deeper filled surface
+  soft: '#EFF2F8',        // legacy alias
+  card: '#FFFFFF',        // card surface
+  line: '#E5E9F2',        // hairline borders
+  // text
+  text: '#0F172A',        // primary ink (near-black slate)
+  muted: '#6B7280',       // secondary ink
+  faint: '#9AA3B2',       // tertiary ink (timestamps)
+  // brand / actions
+  solid: '#2563EB',       // primary: blue (was black pill)
+  onSolid: '#FFFFFF',
+  primary: '#2563EB',
+  primarySoft: '#EAF0FE',
+  primaryBorder: '#C9D8FB',
+  // status
+  ok: '#16A34A', okSoft: '#E8F7EE',
+  warn: '#D97706', warnSoft: '#FDF3E4',
+  bad: '#E5484D', badSoft: '#FDECEC',
+  idle: '#94A3B8', idleSoft: '#EEF1F6',
+  workBg: '#EAF0FE', work: '#2563EB',
+  // pastel tile tints (dashboard)
+  violetSoft: '#F1EDFC', violet: '#7C5CFC',
+  greenSoft: '#E8F7EE',  greenT: '#16A34A',
+  orangeSoft: '#FDF3E4', orangeT: '#D97706',
+  // shape & elevation
+  radiusS: 12, radius: 14, radiusL: 18, radiusXL: 22,
 };
 
 export const baseApp = {
   flex: 1, backgroundColor: C.bg,
 };
 
-export const h1 = { color: C.text, fontSize: 22, fontWeight: '800' };
-export const h2 = { color: C.text, fontSize: 16, fontWeight: '700' };
+// Typography scale (mobile-first, bold headers)
+export const h1 = { color: C.text, fontSize: 24, fontWeight: '800', letterSpacing: -0.4 };
+export const h2 = { color: C.text, fontSize: 17, fontWeight: '800', letterSpacing: -0.2 };
 export const muted = { color: C.muted, fontSize: 13 };
+
+// Shared elevation — subtle, never heavy
+export const shadow = {
+  shadowColor: '#0F172A', shadowOpacity: 0.05, shadowRadius: 10,
+  shadowOffset: { width: 0, height: 4 }, elevation: 2,
+};
+export const cardBox = {
+  backgroundColor: C.card, borderWidth: 1, borderColor: C.line,
+  borderRadius: C.radiusL, ...shadow,
+};
 
 export function col(el) { return el && el.color ? el.color : C.muted; }   // status -> color helper
 export function statusColor(s) {

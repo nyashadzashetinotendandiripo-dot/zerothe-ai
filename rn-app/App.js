@@ -14,6 +14,7 @@ import ServerScreen from './src/ServerScreen';
 import { TopBar, DashboardScreen, MarketplaceScreen, ApprovalsScreen, RoutinesScreen, FilesScreen, WalletScreen, PluginItemsScreen } from './src/Screens';
 import { WebTopBar, TabSheet, BotsList, HomeView, InboxView, ComputerView, TimelineView, ScreenView, SkillsView, UsageView, ActionLogView, SearchPalette, PlanScreen, AdminStatsScreen, AdminUsersScreen, AdminUserDetailScreen, AdminSettingsScreen, ApprovalCenterView, MuseProfileView, ConnectorsView, IdeasView, GoalsView, FinanceView, EmailConfigScreen, SearchScreen, ImageUnderstandScreen, ImageGenerateScreen, CodeExecuteScreen, AgentCollaborateScreen, AndroidBoxScreen, TABS, SwarmView, WorkflowView, AnalyticsView, WebhookView, MemoryView, AuditLogView, ApiKeysView, SmartControlView } from './src/WebUI';
 import androidControl, { markReady } from './src/androidControl';
+import { NavDrawer, BottomBar } from './src/uikit';
 
 export default function App() {
   return (
@@ -349,6 +350,12 @@ function ZbRoot() {
     onGo: go,
     onClose: () => setMenuOpen(false),
   };
+  const drawerProps = {
+    ...menuProps,
+    account: (email || '').split('@')[0] || 'Profile',
+    email: email || '',
+  };
+  const navBadge = apps.length + approvals.length;
 
   if (!ready) return null;
   if (!signed) return (
@@ -371,18 +378,24 @@ function ZbRoot() {
         onMenu={() => setMenuOpen(true)}
         modalOpenRef={modalOpenRef}
       />
-      <TabSheet {...menuProps} tabs={meInfo && meInfo.is_admin ? TABS : TABS.filter(([k]) => k !== 'admin')} />
+      <NavDrawer {...drawerProps} />
     </Shell>
   );
 
   if (screen === 'plugins') return (
     <Shell upd={upd} onUpd={doUpdate} updState={updState}>
       <Connect onBack={() => { setScreenHistory([]); setScreen('home'); }} onMenu={() => setMenuOpen(true)} />
-      <TabSheet {...menuProps} />
+      <NavDrawer {...drawerProps} />
     </Shell>
   );
 
-  const menuBlock = <TabSheet {...menuProps} tabs={meInfo && meInfo.is_admin ? TABS : TABS.filter(([k]) => k !== 'admin')} />;
+  // Main screens: grouped nav drawer (avatar/onMenu) + persistent bottom bar.
+  const menuBlock = (
+    <React.Fragment>
+      <NavDrawer {...drawerProps} />
+      <BottomBar screen={screen} onGo={go} badge={navBadge} onMore={() => setMenuOpen(true)} />
+    </React.Fragment>
+  );
 
   switch (screen) {
     case 'dash': return (

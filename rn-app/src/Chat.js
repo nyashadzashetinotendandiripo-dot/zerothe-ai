@@ -5,6 +5,7 @@ import { WebView } from 'react-native-webview';
 import { api, API_BASE, conf, agentMessages, threadExportText } from './session';
 import md from './md';
 import { aiBody, uiPlain, uiStreamText } from './widgets';
+import { Icon, Dot } from './uikit';
 import { breadcrumb, note, noteOnce } from './diag';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
@@ -13,9 +14,11 @@ import * as Sharing from 'expo-sharing';
 
 // Chat theme: light default, dark toggle (feature 9).
 const C = {
-  light: { BG: '#ffffff', PANEL: '#f2f2f2', BUBBLE: '#e7e7e7', TEXT: '#111111', MUTED: '#333333', LINE: '#999999', ACCENT: '#000000' },
+  light: { BG: '#F6F7FB', PANEL: '#EFF2F8', BUBBLE: '#FFFFFF', TEXT: '#0F172A', MUTED: '#6B7280', LINE: '#E5E9F2', ACCENT: '#2563EB' },
   dark:  { BG: '#0a0a0a', PANEL: '#121212', BUBBLE: '#2b2b2b', TEXT: '#ececec', MUTED: '#8f8f8f', LINE: '#1f1f1f', ACCENT: '#ffffff' },
 };
+// Status ink (fixed, both palettes): online green, working blue, attention amber, error red.
+const ST_OK = '#16A34A', ST_WORK = '#2563EB', ST_WARN = '#D97706', ST_BAD = '#E5484D';
 // Module constants must not reference the component's `theme` state from any
 // place inline (module scope) — use the light palette here. Otherwise the
 // bundle crashes at require time: ReferenceError: Property 'theme' doesn't exist.
@@ -724,78 +727,51 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     );
     if (item.type === 'assistant') {
       const text = asText(item.text);
-      // Quick format hints (no heavy parsing): show code blocks, tables, JSON
+      // Special-case bodies keep their plain presentation; everything else is a
+      // proper bubble with markdown rendering + files. All paths share one
+      // returned wrapper so long-press, footer timestamps and quick actions work.
       const isCode = text.includes('```') || text.match(/^\s*\w+\s*::/m);
       const isTable = text.includes('|') && (text.match(/\|.+\|/g) || []).length > 2;
-      const isJSON = /^\{/.test(text.trim()) || /^\[/.test(text.trim());
+      let special = null;
       if (isCode) {
-        return (
-          <View style={{ maxHeight: 200, overflow: 'auto' }}>
+        special = (
+          <View style={st.codeWrap}>
             <Text style={st.codeT} selectable>{text}</Text>
           </View>
         );
-      }
-      if (isTable) {
-        return (
-          <View style={{ maxHeight: 250, overflow: 'auto' }}>
-            <Text style={C.muted} selectable>{text}</Text>
+      } else if (isTable) {
+        special = (
+          <View style={st.codeWrap}>
+            <Text style={st.tbleT} selectable>{text}</Text>
           </View>
         );
-      }
-      if (isJSON) {
+      } else if (/^\{/.test(text.trim()) || /^\[/.test(text.trim())) {
         try {
           const parsed = JSON.parse(text);
-          return (
-            <View style={{ maxHeight: 300, overflow: 'auto' }}>
-              <Text style={C.subT}>{JSON.stringify(parsed, null, 2)}</Text>
+          special = (
+            <View style={st.codeWrap}>
+              <Text style={st.jsonT} selectable>{JSON.stringify(parsed, null, 2)}</Text>
             </View>
           );
-        } catch {}
+        } catch { /* not JSON after all */ }
       }
-      // Keep original aiBody + markdown rendering for normal messages
-      <Pressable onLongPress={() => item.id && setPick(item)} delayLongPress={350} style={st.rowIn}>
-        <View style={[st.answer, { backgroundColor: BUBBLE, borderRadius: 14, borderTopLeftRadius: 14, borderTopRightRadius: 4, borderBottomLeftRadius: 14, paddingHorizontal: 12, paddingVertical: 10, maxWidth: '92%' }]}>
-          {aiBody(asText(item.text), (t) => md(plainText(t), st.answerT), (r) => { setText(r); })}
-          {(item.files || []).length ? (
-            <View style={{ marginTop: 6 }}>
-              {(item.files || []).map((f, i) => <FileRow key={i} f={f} />)}
-            </View>
-          ) : null}
+      return (
+        <View style={st.rowIn}>
+          <Pressable onLongPress={() => item.id && setPick(item)} delayLongPress={350}>
+            {special || (
+              <View style={st.bubbleIn}>
+                {aiBody(text, (t) => md(plainText(t), st.answerT), (r) => { setText(r); })}
+                {(item.files || []).length ? (
+                  <View style={{ marginTop: 6 }}>
+                    {(item.files || []).map((f, i) => <FileRow key={i} f={f} />)}
+                  </View>
+                ) : null}
+              </View>
+            )}
+            <MsgFoot it={item} time={fmtT(item)} />
+          </Pressable>
         </View>
-        <MsgFoot it={item} time={fmtT(item)} />
-      </Pressable>
-      // Long-press shows quick-action menu (copy, summarize, regenerate)
-      {quickActions && quickActions.item === item && (
-        <View style={st.quickActionMenu}>
-          <View style={{ backgroundColor: PANEL, borderRadius: 12, padding: 10, marginTop: 6, borderWidth: 1, borderColor: LINE }}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-              <Text style={{ color: TEXT, fontWeight: '600' }}>Quick actions</Text>
-              <Pressable onPress={() => setQuickActions(null)} style={st.closeBtn}><Text style={{ color: MUTED }}>Close</Text></Pressable>
-            </View>
-            <View style={{ padding: 6, borderRadius: 8, backgroundColor: '#f0f5ff' }}>
-              <Pressable onPress={() => {
-                // Copy clean text (strip thinking tags)
-                const clean = text.replace(/\[GOAL.*?\]/gis, '').replace(/\[SYSTEM.*?\]/gis, '').trim();
-                Clipboard.setString(clean);
-                Alert.alert('Copied', 'Message text copied to clipboard');
-                setQuickActions(null);
-              }}>
-                <Text style={{ color: TEXT, fontSize: 13 }}>Copy text</Text>
-              </Pressable>
-              <Pressable onPress={() => Alert.alert('Summarize', 'Summarization not yet implemented')}>
-                <Text style={{ color: TEXT, fontSize: 13 }}>Summarize</Text>
-              </Pressable>
-              <Pressable onPress={() => Alert.alert('Regenerate', 'Regeneration not yet implemented')}>
-                <Text style={{ color: TEXT, fontSize: 13 }}>Regenerate</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      )}
-      {quickActions && quickActions.item !== item && (
-        // Hide menu when selecting a different message
-        setQuickActions(null)
-      )}
+      );
     }
     if (item.type === 'tool') {
       // Compact tool row so the phone chat actually shows "working" per bot: what the bot
@@ -866,8 +842,8 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     ? (busy.status === 'waiting_approval' ? 'needs your approval' : 'typing…')
     : (err ? 'offline — tap to retry' : (threadLabel ? 'online · ' + threadLabel : 'online'));
   const statusColor = busy
-    ? (busy.status === 'waiting_approval' ? '#e0a53a' : '#0066cc')
-    : (err ? '#b00020' : '#008000');
+    ? (busy.status === 'waiting_approval' ? ST_WARN : ST_WORK)
+    : (err ? ST_BAD : ST_OK);
 
   // Offline banner (feature 4)
   const offlineBanner = !online && (
@@ -878,43 +854,36 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
 
   return (
     <KeyboardAvoidingView style={{ flex: 1, backgroundColor: BG }} behavior="padding" keyboardVerticalOffset={10}>
-      <ChatBackdrop />
       {offlineBanner}
-      {/* WhatsApp-style top bar: menu · name/status (tap for chat history) */}
+      {/* Compact header: back · name + live status · search · more */}
       <View style={[st.header, { paddingTop: (ins?.top || 0) + 6 }]}>
-        <Pressable onPress={onMenu} hitSlop={10} style={st.hBtn}><Text style={st.hIcon}>Menu</Text></Pressable>
-        <Pressable onPress={() => Alert.alert('Delete conversation?', 'This permanently deletes this chat and all its messages.', [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Delete', style: 'destructive', onPress: async () => {
-            try { 
-              await api('/api/threads/' + thread.id, { method: 'DELETE' }); 
+        <Pressable onPress={onBack} hitSlop={10} style={st.hBtn}>
+          <Icon name="back" size={20} color={TEXT} width={2.4} />
+        </Pressable>
+        <Pressable style={st.headerCenter} onPress={() => { setHistQ(''); setHistOpen(true); }}>
+          <Text style={st.htitle} numberOfLines={1}>{botName}</Text>
+          <View style={st.statusWrap}>
+            <Dot color={statusColor} size={7} />
+            <Text style={[st.statusText, { color: statusColor }]}>{statusText}</Text>
+          </View>
+        </Pressable>
+        <Pressable onPress={() => { setSearchOpen(!searchOpen); if (searchOpen) setChatSearch(''); }} hitSlop={8} style={st.hBtn}>
+          <Icon name="search" size={20} color={TEXT} width={2.2} />
+        </Pressable>
+        <Pressable onPress={() => Alert.alert(botName, undefined, [
+          { text: 'Delete conversation', style: 'destructive', onPress: async () => {
+            try {
+              await api('/api/threads/' + thread.id, { method: 'DELETE' });
               const mainThread = (threads || []).find((t) => t.main);
               if (mainThread) onSwitch(mainThread.id);
               else onBack();
             } catch (e) { Alert.alert('Could not delete', String(e.message || e)); }
           } },
-        ])} hitSlop={10} style={st.hBtn}><Text style={st.hIcon}>Delete</Text></Pressable>
-        <View style={st.headerCenter}>
-          <Pressable style={{ flex: 1 }} onPress={() => { setHistQ(''); setHistOpen(true); }}>
-            <Text style={st.htitle} numberOfLines={1}>{botName}</Text>
-            <View style={[st.statusWrap, { backgroundColor: statusColor }]}>
-              <Text style={st.statusText}>{isBusy ? '● ' : ''}{statusText}</Text>
-            </View>
-          </Pressable>
-          {threads && threads.length > 1 && (
-            <Pressable onPress={() => { setHistQ(''); setHistOpen(true); }} hitSlop={8} style={st.switchBtn}>
-              <Text style={st.switchBtnT}>v</Text>
-            </Pressable>
-          )}
-          <Pressable onPress={() => setTheme(theme === 'light' ? 'dark' : 'light')} hitSlop={8} style={[st.themeBtn, theme === 'dark' && { backgroundColor: '#e7e7e7' }]}>
-            <Text style={st.themeBtnT}>{theme === 'light' ? 'Dark' : 'Light'}</Text>
-          </Pressable>
-          {notifCount > 0 && (
-            <View style={st.notifBadge}>
-              <Text style={st.notifBadgeT}>{notifCount > 9 ? '9+' : notifCount}</Text>
-            </View>
-          )}
-        </View>
+          { text: theme === 'light' ? 'Dark mode' : 'Light mode', onPress: () => setTheme(theme === 'light' ? 'dark' : 'light') },
+          { text: 'Chat history', onPress: () => { setHistQ(''); setHistOpen(true); } },
+        ])} hitSlop={8} style={st.hBtn}>
+          <Icon name="more" size={20} color={TEXT} width={2.4} />
+        </Pressable>
       </View>
 
       {/* Feature 7: search within chat */}
@@ -929,15 +898,11 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             onSubmitEditing={() => {}}
             autoFocus
           />
-          <Pressable onPress={() => { setSearchOpen(false); setChatSearch(''); }} style={st.searchClear}>
-            <Text style={st.searchClearT}>Close</Text>
+          <Pressable onPress={() => { setSearchOpen(false); setChatSearch(''); }} hitSlop={8}>
+            <Icon name="back" size={18} color={MUTED} width={2.2} style={{ transform: [{ rotate: '180deg' }] }} />
           </Pressable>
         </View>
-      ) : (
-        <Pressable onPress={() => { setSearchOpen(!searchOpen); if (searchOpen) setChatSearch(''); }} hitSlop={8} style={st.searchBtn}>
-          <Text style={st.searchBtnT}>Search</Text>
-        </Pressable>
-      )}
+      ) : null}
 
       {!!err && (
         <Pressable style={st.errBar} onPress={() => loadWithConn()}>
@@ -989,21 +954,25 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             const isAsk = a.category === 'question' || a.tool === 'ask_code';
             return (
               <View key={a.id || i} style={st.appRow}>
-                <Text style={st.appT}>{asText(a.category).toUpperCase()}{a.tool ? ' · ' + asText(a.tool) : ''}{a.summary ? '\n' + asText(a.summary) : ''}</Text>
+                <View style={st.appHead}>
+                  <View style={st.appDot} />
+                  <Text style={st.appKind}>{asText(a.category).toUpperCase()}{a.tool ? ' · ' + asText(a.tool) : ''}</Text>
+                </View>
+                {!!a.summary && <Text style={st.appT}>{asText(a.summary)}</Text>}
                 {isAsk ? <AnsRow onSend={(t) => decide(a, true, false, t)} placeholder={a.tool === 'ask_code' ? 'Paste the code' : 'Type an answer'} /> : null}
                 <View style={st.appBtns}>
                   {!isAsk && (
                     <>
-                      <Pressable onPress={() => decide(a, true, true)} style={st.appBtn}><Text style={st.appOk}>Always</Text></Pressable>
-                      <Pressable onPress={() => decide(a, true, false)} style={st.appBtn}><Text style={st.appOk}>Approve</Text></Pressable>
+                      <Pressable onPress={() => decide(a, true, true)} style={st.appBtn}><Text style={st.appOkSoft}>Always</Text></Pressable>
+                      <Pressable onPress={() => decide(a, true, false)} style={st.appBtnOk}><Text style={st.appOk}>Approve</Text></Pressable>
                       {(a.category === 'takeover' || a.category === 'login') && (
-                        <Pressable onPress={() => { decide(a, true, false); startBrowserScreen(); }} style={[st.appBtn, { backgroundColor: '#005a9e', borderColor: '#007acc' }]}>
+                        <Pressable onPress={() => { decide(a, true, false); startBrowserScreen(); }} style={st.appBtnOul}>
                           <Text style={st.appOk}>Open browser</Text>
                         </Pressable>
                       )}
                     </>
                   )}
-                  <Pressable onPress={() => decide(a, false, false)} style={st.appBtn}><Text style={st.appNo}>{isAsk ? "Can't do it" : 'Deny'}</Text></Pressable>
+                  <Pressable onPress={() => decide(a, false, false)} style={st.appBtnNo}><Text style={st.appNo}>{isAsk ? "Can't do it" : 'Reject'}</Text></Pressable>
                 </View>
               </View>
             );
@@ -1046,15 +1015,8 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
           </View>
         )}
         <View style={st.composer}>
-          <Pressable onPress={() => setAttachOpen(true)} hitSlop={6} style={[st.uploadBtn, attachments.length > 0 && { backgroundColor: '#00a884' }]}>
-            <Text style={st.uploadT}>Attach{attachments.length > 0 ? ' ' + attachments.length : ''}</Text>
-          </Pressable>
-          <Pressable onPress={() => {
-            const mins = prompt('Send in how many minutes? (e.g. 60)');
-            const m = parseInt(mins || '0', 10);
-            if (m && m > 0) setSchedTime(Date.now() + m * 60000);
-          }} hitSlop={6} style={[st.uploadBtn, { backgroundColor: '#fff3cd', borderColor: '#e0a53a' }]}>
-            <Text style={st.uploadT}>Later</Text>
+          <Pressable onPress={() => setAttachOpen(true)} hitSlop={6} style={st.uploadBtn}>
+            <Icon name="attach" size={19} color={TEXT} width={2.2} />
           </Pressable>
           <TextInput
             style={st.input}
@@ -1067,10 +1029,16 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             onSubmitEditing={send}
             blurOnSubmit={false}
           />
-          <Pressable onPress={send} disabled={!text.trim() && !attachments.length} hitSlop={6}
-            style={[st.sendBtn, !text.trim() && !attachments.length && st.sendBtnOff]}>
-            <Text style={[st.sendT, !text.trim() && !attachments.length && { color: MUTED }]}>Send</Text>
-          </Pressable>
+          {!!busy ? (
+            <Pressable onPress={stop} hitSlop={6} style={st.stopBtn}>
+              <Icon name="stop" size={16} color="#ffffff" width={2.6} />
+            </Pressable>
+          ) : (
+            <Pressable onPress={send} disabled={!text.trim() && !attachments.length} hitSlop={6}
+              style={[st.sendBtn, !text.trim() && !attachments.length && st.sendBtnOff]}>
+              <Icon name="send" size={17} color="#ffffff" width={2.2} />
+            </Pressable>
+          )}
         </View>
       </View>
 
@@ -1084,6 +1052,12 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             </Pressable>
             <Pressable onPress={() => { setAttachOpen(false); pickFile(); }} style={st.sheetBtn}>
               <Text style={st.sheetBtnT}>Files (PDF, docs, zip…)</Text>
+            </Pressable>
+            <Pressable onPress={() => { setAttachOpen(false); setSchedTime(Date.now() + 30 * 60000); }} style={st.sheetBtn}>
+              <Text style={st.sheetBtnT}>Send later — in 30 minutes</Text>
+            </Pressable>
+            <Pressable onPress={() => { setAttachOpen(false); setSchedTime(Date.now() + 2 * 3600000); }} style={st.sheetBtn}>
+              <Text style={st.sheetBtnT}>Send later — in 2 hours</Text>
             </Pressable>
             <Pressable onPress={() => setAttachOpen(false)} style={[st.sheetBtn, { backgroundColor: 'transparent' }]}>
               <Text style={[st.sheetBtnT, { color: MUTED }]}>Cancel</Text>
@@ -1402,30 +1376,37 @@ function MsgFoot({ it, time, outgoing }) {
 }
 
 const st = StyleSheet.create({
-  header: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingBottom: 8, backgroundColor: '#ffffff' },
-  hBtn: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
+  // header — white surface, hairline underline, icon actions
+  header: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingBottom: 8, backgroundColor: '#FFFFFF', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: LINE },
+  hBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
   hIcon: { color: TEXT, fontSize: 19 },
   hIconSm: { color: MUTED, fontSize: 17 },
-  htitle: { color: TEXT, fontSize: 16, fontWeight: '700', textAlign: 'center' },
+  htitle: { color: TEXT, fontSize: 16.5, fontWeight: '800', textAlign: 'center', letterSpacing: -0.2 },
   hstatus: { color: MUTED, fontSize: 11.5, marginTop: 1, textAlign: 'center' },
 
-  errBar: { backgroundColor: '#fdeceb', borderTopWidth: 1, borderBottomWidth: 1, borderColor: '#d92d20', paddingHorizontal: 14, paddingVertical: 8 },
-  errT: { color: '#b00020', fontSize: 12.5 },
+  errBar: { backgroundColor: '#FDECEC', borderTopWidth: 1, borderBottomWidth: 1, borderColor: '#F5C6C8', paddingHorizontal: 14, paddingVertical: 8 },
+  errT: { color: '#B42318', fontSize: 12.5 },
 
-  list: { paddingHorizontal: 14, paddingTop: 8, gap: 2 },
+  list: { paddingHorizontal: 14, paddingTop: 10, gap: 2 },
   empty: { color: MUTED, fontSize: 15, textAlign: 'center', marginTop: 60 },
 
   rowOut: { alignItems: 'flex-end', marginTop: 10 },
-  bubbleOut: { backgroundColor: '#005c4b', borderRadius: 14, borderTopRightRadius: 14, borderBottomRightRadius: 4, paddingHorizontal: 14, paddingVertical: 9, maxWidth: '84%' },
-  bubbleOutT: { color: TEXT, fontSize: 15.5, lineHeight: 22 },
+  bubbleOut: { backgroundColor: '#2563EB', borderRadius: 18, borderTopRightRadius: 6, paddingHorizontal: 14, paddingVertical: 9, maxWidth: '84%' },
+  bubbleOutT: { color: '#FFFFFF', fontSize: 15, lineHeight: 21.5 },
 
-  rowIn: { marginTop: 14, paddingHorizontal: 2 },
+  rowIn: { marginTop: 12, paddingHorizontal: 2 },
   who: { color: MUTED, fontSize: 12, fontWeight: '700', marginBottom: 4, letterSpacing: 0.2 },
   answer: { marginTop: 1 },
-  answerT: { color: TEXT, fontSize: 15.5, lineHeight: 23 },
+  answerT: { color: TEXT, fontSize: 15, lineHeight: 22.5 },
+  bubbleIn: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 18, borderTopLeftRadius: 6, paddingHorizontal: 13, paddingVertical: 10, maxWidth: '92%' },
+  codeWrap: { alignSelf: 'stretch', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, marginTop: 2, maxWidth: '92%' },
+  codeT: { color: TEXT, fontSize: 13, lineHeight: 19 },
+  tbleT: { color: TEXT, fontSize: 13.5, lineHeight: 19.5 },
+  jsonWrap: { alignSelf: 'stretch', backgroundColor: '#0F172A', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, marginTop: 2, maxWidth: '92%' },
+  jsonT: { color: '#D6E3FF', fontSize: 13, lineHeight: 19 },
 
   foot: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 },
-  time: { color: MUTED, fontSize: 10.5 },
+  time: { color: '#9AA3B2', fontSize: 10.5 },
   rx: { color: MUTED, fontSize: 12 },
 
   typingWrap: { marginTop: 14, paddingHorizontal: 2 },
@@ -1440,26 +1421,27 @@ const st = StyleSheet.create({
   noteT: { color: MUTED, fontSize: 12.5, lineHeight: 18, textAlign: 'center', marginVertical: 6 },
 
   dayWrap: { alignItems: 'center', paddingVertical: 10 },
-  dayT: { color: MUTED, fontSize: 11, fontWeight: '600' },
+  dayT: { color: MUTED, fontSize: 11, fontWeight: '700', backgroundColor: PANEL, borderRadius: 999, overflow: 'hidden', paddingHorizontal: 10, paddingVertical: 3 },
 
   busyRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingBottom: 2 },
-  stop: { color: '#b00020', fontWeight: '700', fontSize: 13 },
+  stop: { color: '#B42318', fontWeight: '800', fontSize: 13 },
 
-  replyBar: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 7, backgroundColor: PANEL, borderTopWidth: 1, borderColor: LINE },
+  replyBar: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 7, backgroundColor: PANEL, borderTopWidth: StyleSheet.hairlineWidth, borderColor: LINE },
   replyWho: { color: ACCENT, fontSize: 12, fontWeight: '700' },
   replyTxt: { color: MUTED, fontSize: 12.5 },
   replyX: { color: MUTED, fontSize: 15 },
 
-  composerWrap: { paddingHorizontal: 10, paddingTop: 6, backgroundColor: '#ffffff' },
-  composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 6, backgroundColor: '#f2f2f2', borderWidth: 1, borderColor: '#e7e7e7', borderRadius: 24, paddingLeft: 14, paddingRight: 5, paddingVertical: 5 },
-  uploadBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: '#e7e7e7', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#cccccc' },
+  composerWrap: { paddingHorizontal: 10, paddingTop: 6, backgroundColor: '#FFFFFF', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: LINE },
+  composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 6, backgroundColor: PANEL, borderRadius: 26, paddingLeft: 6, paddingRight: 6, paddingVertical: 5 },
+  uploadBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: 'transparent', alignItems: 'center', justifyContent: 'center' },
   uploadT: { color: TEXT, fontSize: 14, lineHeight: 16 },
-  input: { flex: 1, color: TEXT, fontSize: 15.5, lineHeight: 21, paddingVertical: 9, maxHeight: 120 },
-  sendBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#00a884', alignItems: 'center', justifyContent: 'center' },
-  sendBtnOff: { backgroundColor: '#e7e7e7' },
-  sendT: { color: '#ffffff', fontSize: 17, fontWeight: '800', lineHeight: 19, marginLeft: 1 },
+  input: { flex: 1, color: TEXT, fontSize: 15, lineHeight: 21, paddingVertical: 9, paddingHorizontal: 4, maxHeight: 120 },
+  sendBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#2563EB', alignItems: 'center', justifyContent: 'center' },
+  sendBtnOff: { backgroundColor: '#D7DEEB' },
+  sendT: { color: '#FFFFFF', fontSize: 17, fontWeight: '800', lineHeight: 19, marginLeft: 1 },
+  stopBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#E5484D', alignItems: 'center', justifyContent: 'center' },
   attachRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 4, paddingBottom: 6 },
-  attachChip: { backgroundColor: '#e7e7e7', borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5, borderWidth: 1, borderColor: '#999999' },
+  attachChip: { backgroundColor: PANEL, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6, borderWidth: 1, borderColor: LINE },
   attachChipT: { color: TEXT, fontSize: 12 },
   attachThumb: { width: 56, height: 56, borderRadius: 10 },
 
@@ -1473,92 +1455,100 @@ const st = StyleSheet.create({
   reasonEmpty: { color: MUTED, fontSize: 12.5, paddingVertical: 4 },
 
   live: { backgroundColor: PANEL, borderBottomWidth: 1, borderColor: LINE },
-  liveLbl: { color: '#0066cc', fontSize: 12.5, fontWeight: '600', paddingHorizontal: 14, paddingTop: 7, paddingBottom: 4 },
+  liveLbl: { color: ACCENT, fontSize: 12.5, fontWeight: '700', paddingHorizontal: 14, paddingTop: 7, paddingBottom: 4 },
   liveImgSm: { width: '100%', height: 90 },
 
-  appCard: { backgroundColor: '#f2f2f2', borderTopWidth: 1, borderColor: '#cccccc' },
-  appRow: { paddingHorizontal: 14, paddingVertical: 10, gap: 8 },
-  appT: { color: '#000000', fontSize: 13, lineHeight: 18 },
-  appBtns: { flexDirection: 'row', gap: 8 },
-  appBtn: { backgroundColor: '#e7e7e7', borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
-  appOk: { color: '#006400', fontSize: 13, fontWeight: '800' },
-  appNo: { color: '#b00020', fontSize: 13, fontWeight: '800' },
-  ansIn: { flex: 1, color: TEXT, fontSize: 14, borderWidth: 1, borderColor: '#cccccc', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 8 },
-  ansBtn: { backgroundColor: '#e7e7e7', borderRadius: 12, paddingHorizontal: 14, justifyContent: 'center' },
-  ansBtnT: { color: '#000000', fontSize: 13, fontWeight: '800' },
+  // approval cards above the composer
+  appCard: { backgroundColor: '#FFFFFF', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: LINE },
+  appRow: { paddingHorizontal: 14, paddingTop: 10, paddingBottom: 2, gap: 7 },
+  appHead: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  appDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#D97706' },
+  appKind: { color: '#92580A', fontSize: 10.5, fontWeight: '800', letterSpacing: 0.6 },
+  appT: { color: TEXT, fontSize: 13.5, lineHeight: 18.5, fontWeight: '600' },
+  appBtns: { flexDirection: 'row', gap: 8, flexWrap: 'wrap', paddingBottom: 8 },
+  appBtn: { backgroundColor: PANEL, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
+  appBtnOk: { backgroundColor: '#2563EB', borderRadius: 999, paddingHorizontal: 16, paddingVertical: 8 },
+  appBtnOul: { backgroundColor: 'transparent', borderWidth: 1.4, borderColor: '#2563EB', borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
+  appBtnNo: { backgroundColor: 'transparent', borderWidth: 1.4, borderColor: '#E5484D', borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
+  appOk: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' },
+  appOkSoft: { color: '#44506B', fontSize: 13, fontWeight: '800' },
+  appNo: { color: '#B42318', fontSize: 13, fontWeight: '800' },
+  ansIn: { flex: 1, color: TEXT, fontSize: 14, backgroundColor: PANEL, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 8 },
+  ansBtn: { backgroundColor: '#2563EB', borderRadius: 12, paddingHorizontal: 16, justifyContent: 'center' },
+  ansBtnT: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' },
 
-  scrimM: { position: 'absolute', inset: 0, backgroundColor: 'rgba(0,0,0,.66)', alignItems: 'center', justifyContent: 'flex-end' },
-  sheet: { width: '100%', backgroundColor: '#f2f2f2', borderTopLeftRadius: 22, borderTopRightRadius: 22, padding: 16, gap: 6, borderTopWidth: 1, borderColor: '#e7e7e7' },
-  grabber: { alignSelf: 'center', width: 38, height: 4, borderRadius: 2, backgroundColor: '#999999', marginBottom: 8 },
-  sheetT: { color: TEXT, fontSize: 13, fontWeight: '700' },
+  scrimM: { position: 'absolute', inset: 0, backgroundColor: 'rgba(15,23,42,.55)', alignItems: 'center', justifyContent: 'flex-end' },
+  sheet: { width: '100%', backgroundColor: '#FFFFFF', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 16, gap: 6, borderTopWidth: 1, borderColor: LINE },
+  grabber: { alignSelf: 'center', width: 38, height: 4, borderRadius: 2, backgroundColor: '#D7DEEB', marginBottom: 8 },
+  sheetT: { color: TEXT, fontSize: 14, fontWeight: '800' },
   sheetSub: { color: MUTED, fontSize: 13, lineHeight: 18 },
-  sheetBtn: { borderRadius: 14, padding: 13, alignItems: 'center', backgroundColor: '#e7e7e7', marginTop: 6 },
+  sheetBtn: { borderRadius: 14, padding: 13, alignItems: 'center', backgroundColor: PANEL, marginTop: 6 },
   sheetBtnT: { color: TEXT, fontSize: 14, fontWeight: '700' },
-  histIn: { backgroundColor: '#e7e7e7', borderRadius: 999, color: TEXT, paddingHorizontal: 14, paddingVertical: 10, fontSize: 14, marginBottom: 8 },
+  histIn: { backgroundColor: PANEL, borderRadius: 999, color: TEXT, paddingHorizontal: 14, paddingVertical: 10, fontSize: 14, marginBottom: 8 },
   histRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 12, paddingHorizontal: 8, borderRadius: 10 },
   histT: { color: TEXT, fontSize: 14.5, flex: 1 },
 
   fullScr: { position: 'absolute', inset: 0, backgroundColor: '#000' },
   fullBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingTop: 40, paddingBottom: 8, backgroundColor: BG, gap: 12 },
   fullT: { color: TEXT, fontSize: 15, fontWeight: '800' },
-  fullBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: '#e7e7e7', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#cccccc' },
+  fullBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   fullBtnT: { color: TEXT, fontSize: 13, fontWeight: '600', lineHeight: 15 },
   fullX: { color: TEXT, fontSize: 15, fontWeight: '700' },
   fullErr: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20, gap: 8 },
-  fullErrT: { color: '#b00020', fontSize: 13.5, textAlign: 'center' },
+  fullErrT: { color: '#B42318', fontSize: 13.5, textAlign: 'center' },
   fullErrS: { color: MUTED, fontSize: 12 },
   typeBar: { backgroundColor: BG, borderTopWidth: 1, borderColor: LINE, paddingHorizontal: 10, paddingTop: 6, gap: 6 },
   typeKeys: { flexDirection: 'row', gap: 6 },
-  typeKey: { backgroundColor: '#e7e7e7', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6, borderWidth: 1, borderColor: '#999999' },
+  typeKey: { backgroundColor: PANEL, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6, borderWidth: 1, borderColor: LINE },
   typeKeyT: { color: TEXT, fontSize: 12.5, fontWeight: '600' },
   typeRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
-  typeIn: { flex: 1, backgroundColor: '#f2f2f2', borderRadius: 20, borderWidth: 1, borderColor: '#e7e7e7', color: TEXT, paddingHorizontal: 14, paddingVertical: 9, fontSize: 14 },
-  typeSend: { backgroundColor: '#00a884', borderRadius: 999, paddingHorizontal: 16, paddingVertical: 10 },
+  typeIn: { flex: 1, backgroundColor: PANEL, borderRadius: 20, borderWidth: 1, borderColor: LINE, color: TEXT, paddingHorizontal: 14, paddingVertical: 9, fontSize: 14 },
+  typeSend: { backgroundColor: '#2563EB', borderRadius: 999, paddingHorizontal: 16, paddingVertical: 10 },
   typeSendT: { color: '#fff', fontSize: 13, fontWeight: '800' },
-  fileRow: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#f2f2f2', borderWidth: 1, borderColor: '#e7e7e7', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, marginVertical: 4 },
+  fileRow: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 8, marginVertical: 4 },
   fileIc: { fontSize: 20, width: 32, textAlign: 'center' },
   fileName: { color: TEXT, fontSize: 13, fontWeight: '600', numberOfLines: 1 },
   fileSize: { color: MUTED, fontSize: 11 },
-  fileBtn: { backgroundColor: '#e7e7e7', borderRadius: 8, borderWidth: 1, borderColor: '#999999', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10, paddingVertical: 6 },
-  fileBtnT: { color: '#0066cc', fontSize: 14, fontWeight: '700' },
-  filePrevImg: { width: '100%', height: 300, borderRadius: 12, backgroundColor: '#ffffff' },
-  filePrevDoc: { alignItems: 'center', padding: 24, backgroundColor: '#ffffff', borderRadius: 12 },
-  fpPage: { width: '100%', height: 420, borderRadius: 8, backgroundColor: '#f2f2f2' },
+  fileBtn: { backgroundColor: PANEL, borderRadius: 8, borderWidth: 1, borderColor: LINE, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10, paddingVertical: 6 },
+  fileBtnT: { color: ACCENT, fontSize: 14, fontWeight: '700' },
+  filePrevImg: { width: '100%', height: 300, borderRadius: 12, backgroundColor: '#FFFFFF' },
+  filePrevDoc: { alignItems: 'center', padding: 24, backgroundColor: '#FFFFFF', borderRadius: 12 },
+  fpPage: { width: '100%', height: 420, borderRadius: 8, backgroundColor: PANEL },
   fpPager: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 14, paddingVertical: 8 },
-  fpBtn: { width: 40, height: 32, borderRadius: 8, backgroundColor: '#f2f2f2', alignItems: 'center', justifyContent: 'center' },
+  fpBtn: { width: 40, height: 32, borderRadius: 8, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   fpBtnT: { color: TEXT, fontSize: 18, fontWeight: '700' },
   fpPageLbl: { color: MUTED, fontSize: 13 },
-  fpTextWrap: { maxHeight: 380, backgroundColor: '#f2f2f2', borderRadius: 12 },
+  fpTextWrap: { maxHeight: 380, backgroundColor: PANEL, borderRadius: 12 },
   fpTextPad: { padding: 14 },
-  fpText: { color: '#000000', fontSize: 13.5, lineHeight: 20 },
+  fpText: { color: TEXT, fontSize: 13.5, lineHeight: 20 },
   fpLoading: { padding: 22, alignItems: 'center', gap: 8 },
   fpNote: { color: MUTED, fontSize: 12.5 },
-  toolRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#f2f2f2', borderWidth: 1, borderColor: '#e7e7e7', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginVertical: 5 },
+  toolRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 6, marginVertical: 5 },
   toolName: { color: ACCENT, fontSize: 12, fontWeight: '700' },
   toolStatus: { color: MUTED, fontSize: 11.5 },
   filePrevName: { color: TEXT, fontSize: 16, fontWeight: '600', marginTop: 10 },
   filePrevMime: { color: MUTED, fontSize: 12, marginTop: 4 },
   // ---- new feature styles ----
-  headerCenter: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 4 },
-  statusWrap: { flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 2, marginTop: 2 },
-  statusText: { color: '#ffffff', fontSize: 11, fontWeight: '700' },
-  switchBtn: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#e7e7e7', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#cccccc' },
+  headerCenter: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 3, paddingHorizontal: 6 },
+  statusWrap: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 1 },
+  statusText: { fontSize: 11.5, fontWeight: '700' },
+  switchBtn: { width: 32, height: 32, borderRadius: 16, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   switchBtnT: { color: TEXT, fontSize: 14 },
-  themeBtn: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#e7e7e7', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#cccccc' },
+  themeBtn: { width: 32, height: 32, borderRadius: 16, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   themeBtnT: { fontSize: 16 },
-  notifBadge: { position: 'absolute', top: 2, right: 2, width: 20, height: 20, borderRadius: 10, backgroundColor: '#b00020', alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: '#ffffff' },
-  notifBadgeT: { color: '#ffffff', fontSize: 10, fontWeight: '800' },
+  notifBadge: { position: 'absolute', top: 2, right: 2, width: 20, height: 20, borderRadius: 10, backgroundColor: '#B42318', alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: '#FFFFFF' },
+  notifBadgeT: { color: '#FFFFFF', fontSize: 10, fontWeight: '800' },
   // search within chat
-  searchBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: PANEL, borderBottomWidth: 1, borderColor: LINE },
-  searchInput: { flex: 1, color: TEXT, fontSize: 14, backgroundColor: '#ffffff', borderWidth: 1, borderColor: LINE, borderRadius: 20, paddingHorizontal: 12, paddingVertical: 7 },
-  searchClear: { width: 28, height: 28, borderRadius: 14, backgroundColor: '#e7e7e7', alignItems: 'center', justifyContent: 'center' },
+  searchBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#FFFFFF', borderBottomWidth: StyleSheet.hairlineWidth, borderColor: LINE },
+  searchInput: { flex: 1, color: TEXT, fontSize: 14, backgroundColor: PANEL, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
+  searchClear: { width: 28, height: 28, borderRadius: 14, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   searchClearT: { color: TEXT, fontSize: 14 },
-  searchBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: '#e7e7e7', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#cccccc' },
+  searchBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   searchBtnT: { fontSize: 16 },
-  offlineBanner: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 6, backgroundColor: '#fff3cd', borderBottomWidth: 1, borderColor: '#e0a53a' },
-  offlineText: { color: '#856404', fontSize: 12, fontWeight: '600' },
+  offlineBanner: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 6, backgroundColor: '#FDF3E4', borderBottomWidth: 1, borderColor: '#F1DBB2' },
+  offlineText: { color: '#92580A', fontSize: 12, fontWeight: '600' },
   // scheduled send chip
-  schedChip: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#e7f0ff', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5, marginBottom: 6 },
-  schedChipT: { color: '#1d4ed8', fontSize: 12, fontWeight: '700' },
-  schedClear: { color: '#b00020', fontSize: 11, fontWeight: '700' },
+  schedChip: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#EAF0FE', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5, marginBottom: 6 },
+  schedChipT: { color: '#2563EB', fontSize: 12, fontWeight: '700' },
+  schedClear: { color: '#B42318', fontSize: 11, fontWeight: '700' },
 });

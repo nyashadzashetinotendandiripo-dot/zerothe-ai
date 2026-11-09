@@ -12,6 +12,8 @@ import * as androidControl from './androidControl';
 import * as silentControl from './silentControl';
 import * as hiddenScreen from './hiddenScreen';
 import { C } from './theme';
+import { Icon, Dot, Chip, SectionHead, Card, StatTile, Btn, EmptyState, ExecutionCard, ApprovalBar } from './uikit';
+import { Svg } from 'react-native-svg';
 import Avatar from './Avatar';
 
 // ---------------------------------------------------------------- helpers
@@ -87,42 +89,41 @@ const W = StyleSheet.create({
   screen: { flex: 1, backgroundColor: C.bg },
   body: { flex: 1, backgroundColor: C.bg },
   // -- topbar
-  tb: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, backgroundColor: C.bg },
-  tbTitle: { flex: 1, color: C.text, fontSize: 20, fontWeight: '800', letterSpacing: -0.4 },
+  tb: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, backgroundColor: '#FFFFFF', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line },
+  tbTitle: { flex: 1, color: C.text, fontSize: 21, fontWeight: '800', letterSpacing: -0.5 },
   tbChip: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
   tbChipBox: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: C.panel2, borderRadius: 999, paddingLeft: 3, paddingRight: 12, paddingVertical: 3 },
   tbChipT: { color: C.text, fontSize: 15, fontWeight: '700', flexShrink: 1 },
   dot: { width: 10, height: 10, borderRadius: 5, backgroundColor: C.ok },
   dotOff: { backgroundColor: C.bad },
   hbtn: {
-    width: 40, height: 40, borderRadius: 999, backgroundColor: '#ffffff',
+    width: 38, height: 38, borderRadius: 999, backgroundColor: C.panel,
     alignItems: 'center', justifyContent: 'center', flex: 0,
-    elevation: 4, shadowColor: '#111', shadowOpacity: 0.08, shadowRadius: 6, shadowOffset: { width: 0, height: 1 },
   },
-  hbtnFill: { backgroundColor: C.solid },
+  hbtnFill: { backgroundColor: C.primary },
   hbtnT: { fontSize: 19, color: C.text, marginTop: -2, fontWeight: '600' },
   hbtnTF: { color: '#ffffff' },
-  avatarBtn: { width: 40, height: 40, borderRadius: 999, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' },
-  avatarT: { fontSize: 13, fontWeight: '800', color: C.text },
+  avatarBtn: { width: 38, height: 38, borderRadius: 999, backgroundColor: C.primarySoft, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: C.primaryBorder },
+  avatarT: { fontSize: 13, fontWeight: '800', color: C.primary },
   // -- shared bits
-  section: { color: C.muted, fontSize: 13, fontWeight: '600', marginHorizontal: 16, marginTop: 14, marginBottom: 7 },
-  card: { backgroundColor: C.bg, borderColor: C.line, borderWidth: 1, borderRadius: 16, padding: 14, marginHorizontal: 14, marginBottom: 10 },
-  pillBtn: { backgroundColor: C.soft, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 7, alignItems: 'center' },
-  pillBtnT: { color: C.text, fontSize: 13, fontWeight: '600' },
-  wideBlack: { backgroundColor: C.solid, borderRadius: 999, paddingVertical: 12, paddingHorizontal: 20, alignItems: 'center', justifyContent: 'center' },
+  section: { color: C.text, fontSize: 16.5, fontWeight: '800', letterSpacing: -0.2, marginHorizontal: 18, marginTop: 18, marginBottom: 10 },
+  card: { backgroundColor: C.card, borderColor: C.line, borderWidth: 1, borderRadius: C.radiusL, padding: 14, marginHorizontal: 14, marginBottom: 10 },
+  pillBtn: { backgroundColor: C.panel, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 7, alignItems: 'center' },
+  pillBtnT: { color: C.text, fontSize: 13, fontWeight: '700' },
+  wideBlack: { backgroundColor: C.primary, borderRadius: 999, paddingVertical: 12, paddingHorizontal: 20, alignItems: 'center', justifyContent: 'center' },
   wideBlackT: { color: C.onSolid, fontWeight: '800', fontSize: 15 },
-  input: { backgroundColor: C.panel2, borderRadius: 12, color: C.text, paddingHorizontal: 14, paddingVertical: 11, fontSize: 15 },
-  rowInput: { backgroundColor: C.panel2, borderRadius: 12, color: C.text, paddingHorizontal: 11, paddingVertical: 9, fontSize: 14, flex: 1 },
+  input: { backgroundColor: C.panel, borderRadius: 14, color: C.text, paddingHorizontal: 14, paddingVertical: 11, fontSize: 15 },
+  rowInput: { backgroundColor: C.panel, borderRadius: 12, color: C.text, paddingHorizontal: 11, paddingVertical: 9, fontSize: 14, flex: 1 },
   chip: { fontSize: 11, paddingVertical: 2, paddingHorizontal: 9, borderRadius: 999, backgroundColor: C.panel2, color: C.muted, fontWeight: '600', overflow: 'hidden' },
   chipWork: { backgroundColor: '#e7f0ff', color: C.work },
   chipWait: { backgroundColor: C.warnSoft, color: C.warn },
   muted: { color: C.muted, fontSize: 13 },
   mutedC: { color: C.muted, fontSize: 13, textAlign: 'center', padding: 24 },
-  // -- list rows (bots / inbox / actions)
-  grow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 11, borderBottomWidth: 1, borderColor: C.line, backgroundColor: C.bg },
-  gName: { color: C.text, fontSize: 15, fontWeight: '600' },
-  gSub: { color: C.muted, fontSize: 13, marginTop: 1 },
-  gTime: { color: C.muted, fontSize: 12 },
+  // -- list rows (bots / inbox / actions): card-like rows with breathing room
+  grow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 14, paddingVertical: 12, marginHorizontal: 14, marginBottom: 8, backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: C.radiusL },
+  gName: { color: C.text, fontSize: 15, fontWeight: '700' },
+  gSub: { color: C.muted, fontSize: 12.5, marginTop: 1 },
+  gTime: { color: C.faint, fontSize: 11.5, fontWeight: '600' },
   pillRow: { flexDirection: 'row', alignItems: 'center' },
   // -- tab sheet
   scrim: { flex: 1, backgroundColor: 'rgba(17,17,17,.32)' },
@@ -135,24 +136,24 @@ const W = StyleSheet.create({
   badge: { backgroundColor: C.bad, color: '#ffffff', borderRadius: 999, overflow: 'hidden', paddingHorizontal: 8, paddingVertical: 1, fontSize: 12, fontWeight: '700' },
   dangerT: { color: C.bad },
   // -- banner / tiles (home)
-  banner: { backgroundColor: C.panel, borderRadius: 16, padding: 14, marginHorizontal: 14, marginBottom: 10, flexDirection: 'row', gap: 10, alignItems: 'center' },
-  bannerB: { color: '#FF9500', fontWeight: '800' },
+  banner: { backgroundColor: '#F2F6FF', borderColor: C.primaryBorder, borderWidth: 1, borderRadius: C.radiusL, padding: 13, marginHorizontal: 14, marginBottom: 12, flexDirection: 'row', gap: 10, alignItems: 'center' },
+  bannerB: { color: C.primary, fontWeight: '800', fontSize: 15 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginHorizontal: 14, marginBottom: 10 },
-  tile: { flexGrow: 1, width: '47%', backgroundColor: C.bg, borderColor: C.line, borderWidth: 1, borderRadius: 18, padding: 14, minHeight: 108, justifyContent: 'space-between' },
-  tileCap: { color: C.muted, fontSize: 12, fontWeight: '600', marginBottom: 4 },
-  tileVal: { color: C.text, fontSize: 30, fontWeight: '800', letterSpacing: -1.2 },
-  tileSub: { color: C.muted, fontSize: 12, marginTop: 4 },
-  teamCard: { flexGrow: 1, width: '47%', backgroundColor: C.bg, borderColor: C.line, borderWidth: 1, borderRadius: 14, padding: 10, flexDirection: 'row', gap: 10, alignItems: 'center' },
-  teamEmoji: { width: 36, height: 36, borderRadius: 12, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center', fontSize: 20 },
-  teamName: { color: C.text, fontWeight: '600', fontSize: 13.5, flexShrink: 1 },
+  tile: { flexGrow: 1, width: '47.6%', backgroundColor: C.card, borderColor: 'transparent', borderWidth: 0, borderRadius: C.radiusL, padding: 14, minHeight: 104, justifyContent: 'space-between' },
+  tileCap: { color: C.muted, fontSize: 12, fontWeight: '700', marginBottom: 4 },
+  tileVal: { color: C.text, fontSize: 28, fontWeight: '800', letterSpacing: -0.8 },
+  tileSub: { color: C.faint, fontSize: 11.5, marginTop: 4, fontWeight: '600' },
+  teamCard: { flexGrow: 1, width: '47.6%', backgroundColor: C.card, borderColor: C.line, borderWidth: 1, borderRadius: C.radiusL, padding: 12, flexDirection: 'row', gap: 10, alignItems: 'center' },
+  teamEmoji: { width: 38, height: 38, borderRadius: 13, backgroundColor: C.panel, alignItems: 'center', justifyContent: 'center', fontSize: 20 },
+  teamName: { color: C.text, fontWeight: '700', fontSize: 13.5, flexShrink: 1 },
   teamJob: { color: C.muted, fontSize: 11.5, flexShrink: 1 },
-  appCard: { backgroundColor: '#f6f9ff', borderColor: '#d6e2ff', borderWidth: 1, borderRadius: 12, borderLeftWidth: 3, borderLeftColor: C.warn, padding: 12, marginHorizontal: 14, marginBottom: 8 },
-  appSummary: { color: C.text, fontSize: 14, fontWeight: '600' },
+  appCard: { backgroundColor: '#F2F6FF', borderColor: C.primaryBorder, borderWidth: 1, borderRadius: C.radius, padding: 12, marginHorizontal: 14, marginBottom: 8 },
+  appSummary: { color: C.text, fontSize: 13.5, fontWeight: '700' },
   appMeta: { color: C.muted, fontSize: 12, marginTop: 2 },
-  feedRow: { flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingVertical: 8, borderBottomWidth: 1, borderColor: C.line },
-  feedDot: { width: 6, height: 6, borderRadius: 3, marginTop: 7 },
-  feedWho: { color: C.muted, fontSize: 12, marginBottom: 1 },
-  feedWhen: { color: C.muted, fontSize: 11, marginTop: 1 },
+  feedRow: { flexDirection: 'row', gap: 9, paddingHorizontal: 18, paddingVertical: 9, borderBottomWidth: 0 },
+  feedDot: { width: 7, height: 7, borderRadius: 4, marginTop: 6 },
+  feedWho: { color: C.text, fontSize: 12.5, fontWeight: '700', marginBottom: 1 },
+  feedWhen: { color: C.faint, fontSize: 11.5, marginTop: 1 },
   // -- approval card buttons
   abtn: { backgroundColor: C.panel2, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 7, alignItems: 'center' },
   abtnP: { backgroundColor: C.solid },
@@ -232,7 +233,7 @@ export function WebTopBar({ title, showBack, onBack, conn, showSearch, onSearch,
     <View style={[W.tb, { paddingTop: (ins.top || 0) + 8, paddingBottom: 8 }]}>
       {showBack ? (
         <Pressable onPress={onBack} hitSlop={6} style={W.hbtn}>
-          <Text style={[W.hbtnT, { fontWeight: '800' }]}>‹</Text>
+          <Icon name="back" size={19} color={C.text} width={2.4} />
         </Pressable>
       ) : null}
       {botForTitle ? (
@@ -248,12 +249,12 @@ export function WebTopBar({ title, showBack, onBack, conn, showSearch, onSearch,
       <View style={[W.dot, !conn && W.dotOff]} />
       {showSearch ? (
         <Pressable onPress={onSearch} hitSlop={6} style={({ pressed }) => [W.hbtn, pressed && { opacity: .8 }]}>
-          <Text style={W.hbtnT}>⌕</Text>
+          <Icon name="search" size={19} color={C.text} width={2.2} />
         </Pressable>
       ) : null}
       {showNew ? (
         <Pressable onPress={onNew} hitSlop={6} style={({ pressed }) => [W.hbtn, W.hbtnFill, pressed && { opacity: .85 }]}>
-          <Text style={[W.hbtnTF, { fontSize: 22, marginTop: -4, color: '#fff' }]}>＋</Text>
+          <Icon name="plus" size={19} color="#ffffff" width={2.6} />
         </Pressable>
       ) : null}
       <Pressable onPress={onAvatar} hitSlop={6} style={({ pressed }) => [W.avatarBtn, pressed && { opacity: .85 }]}>
@@ -331,17 +332,75 @@ export function BotsList({ bots, groups, templates, busy, onOpen, onOpenGroup, o
   const favs = (busyBots.length ? busyBots : visible.slice(0, 6)).slice(0, 6);
   const groupList = (groups || []).filter((g) => g && g.id);
 
-  const favRow = (
-    <View style={{ flexDirection: 'row', gap: 14, paddingHorizontal: 14, paddingTop: 6, paddingBottom: 12 }}>
-      {favs.map((b) => (
-        <Pressable key={b.id} onPress={() => onOpen(b)} style={{ width: 78, alignItems: 'center', gap: 6 }}>
-          <Avatar bot={b} size={62} badge={busyIds.includes(b.id)} />
-          <Text style={{ fontSize: 12, fontWeight: '600', color: C.text }} numberOfLines={1}>{b.name}</Text>
-          {busyIds.includes(b.id) && <Text style={{ fontSize: 11, color: C.muted }}>{stateOf(busy, b.id).label}</Text>}
-        </Pressable>
-      ))}
+  const SORT_TIME = (b) => b.updated_at || b.created_at || 0;
+  const featured = visible.find((b) => b.pinned) || busyBots[0] || visible[0] || null;
+  const idleCount = Math.max(0, visible.length - busyBots.length);
+  const [filter, setFilter] = useState('all');
+  const filterChips = [
+    { key: 'all', label: 'All ' + visible.length },
+    { key: 'active', label: 'Working ' + busyBots.length },
+    { key: 'idle', label: 'Idle ' + idleCount },
+  ];
+  const chipRow = (
+    <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 18, marginTop: 12, marginBottom: 4 }}>
+      {filterChips.map((fc) => {
+        const on = filter === fc.key;
+        return (
+          <Pressable key={fc.key} onPress={() => setFilter(fc.key)}
+            style={({ pressed }) => [{
+              backgroundColor: on ? C.primary : 'transparent', borderWidth: 1.4,
+              borderColor: on ? C.primary : C.line, borderRadius: 999,
+              paddingHorizontal: 14, paddingVertical: 7, opacity: pressed ? 0.9 : 1,
+            }]}>
+            <Text style={{ color: on ? '#fff' : C.muted, fontSize: 12.5, fontWeight: on ? '800' : '600' }}>{fc.label}</Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
+  const featCard = featured ? (
+    <Card onPress={() => onOpen(featured)} style={{
+      marginHorizontal: 14, marginBottom: 10, padding: 14, flexDirection: 'row', alignItems: 'center', gap: 12,
+      backgroundColor: '#F2F6FF', borderColor: C.primaryBorder,
+    }}>
+      <Avatar bot={featured} size={54} badge={busyIds.includes(featured.id)} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Text style={{ color: C.text, fontSize: 16.5, fontWeight: '800', letterSpacing: -0.2 }} numberOfLines={1}>{featured.name}</Text>
+          <Chip label="Featured" tint="live" />
+        </View>
+        <Text style={{ color: C.muted, fontSize: 12.5, marginTop: 3 }} numberOfLines={2}>{featured.job || job(featured) || 'Agent'}</Text>
+      </View>
+      <View style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' }}>
+        <Icon name="chevron" size={17} color="#fff" width={2.4} />
+      </View>
+    </Card>
+  ) : null;
+  const stateTint = (key) => key === 'work' ? 'live' : key === 'wait' ? 'warn' : 'soft';
+  const botRow = (b) => {
+    const s = stateOf(busy, b.id);
+    return (
+      <Pressable key={b.id} onPress={() => onOpen(b)} onLongPress={() => onBotLong(b)} delayLongPress={400}
+        style={({ pressed }) => [W.grow, pressed && { backgroundColor: C.panel }]}>
+        <Avatar bot={b} size={46} badge={s.key === 'work' || s.key === 'wait'} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+            <Text style={W.gName} numberOfLines={1}>{b.name}</Text>
+            {b.pinned ? <Chip label="Pinned" tint="soft" /> : null}
+          </View>
+          <Text style={W.gSub} numberOfLines={1}>{job(b)}</Text>
+        </View>
+        <View style={{ alignItems: 'flex-end', gap: 5 }}>
+          {s.chip ? <Chip label={s.label} tint={stateTint(s.key)} /> : <Chip label="Idle" tint="soft" />}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+            <Text style={W.gTime}>{humanTime(b.updated_at)}</Text>
+            <Icon name="chevron" size={14} color={C.faint} width={2.2} />
+          </View>
+        </View>
+      </Pressable>
+    );
+  };
+  const filterable = filter === 'active' ? busyBots : filter === 'idle' ? visible.filter((b) => !busyIds.includes(b.id)) : sorted;
   const empty = (!bots || !bots.length) ? (
     <View style={{ alignItems: 'center', padding: 40, gap: 6 }}>
       <Text style={{ color: C.text, fontSize: 20, fontWeight: '800' }}>Meet your first Bot</Text>
@@ -372,72 +431,53 @@ export function BotsList({ bots, groups, templates, busy, onOpen, onOpenGroup, o
       </View>
     </Pressable>
   ));
-  const botRow = (b) => {
-    const s = stateOf(busy, b.id);
-    return (
-      <Pressable key={b.id} onPress={() => onOpen(b)} onLongPress={() => onBotLong(b)} delayLongPress={400}
-        style={({ pressed }) => [W.grow, pressed && { backgroundColor: C.panel }]}>
-        <Avatar bot={b} size={44} badge={s.key === 'work' || s.key === 'wait'} />
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={W.gName} numberOfLines={1}>{b.pinned ? '📌 ' : ''}{b.name}</Text>
-          <Text style={W.gSub} numberOfLines={1}>{job(b)}</Text>
-        </View>
-        <View style={{ alignItems: 'flex-end', gap: 3 }}>
-          {s.chip ? <Text style={[W.chip, s.chip[0], { color: s.chip[1] }]}>{s.label}</Text> : null}
-          <Text style={W.gTime}>{humanTime(b.updated_at)}</Text>
-        </View>
-      </Pressable>
-    );
-  };
   return (
     <View style={W.screen}>
-      <WebTopBar
-        title="Bots"
-        conn={conn}
-        showSearch
-        onSearch={() => setSearchOpen((s) => { if (s) setQ(''); return !s; })}
-        showNew
-        onNew={onNew}
-        account={account}
-        onAvatar={onAvatar}
-      />
-      {searchOpen ? (
-        <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 14, paddingBottom: 10, alignItems: 'center' }}>
+      <WebTopBar title="Bots" conn={conn} showNew onNew={onNew} account={account} onAvatar={onAvatar} />
+      <View style={{ paddingHorizontal: 14, paddingTop: 12 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9, backgroundColor: C.panel, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 11 }}>
+          <Icon name="search" size={17} color={C.faint} width={2.2} />
           <TextInput
-            style={[W.input, { borderRadius: 999, flex: 1, paddingVertical: 9 }]}
             value={q}
             onChangeText={setQ}
-            placeholder="Search Bots"
-            placeholderTextColor={C.muted}
+            placeholder="Search bots…"
+            placeholderTextColor={C.faint}
             autoCorrect={false}
+            style={{ flex: 1, color: C.text, fontSize: 14.5, fontWeight: '500', padding: 0 }}
           />
-          <Pressable onPress={() => { setQ(''); setSearchOpen(false); }} hitSlop={6}>
-            <Text style={{ color: C.muted, fontSize: 15,fontWeight:'700' }}>✕</Text>
-          </Pressable>
+          {!!q ? (
+            <Pressable onPress={() => setQ('')} hitSlop={6}>
+              <Text style={{ color: C.faint, fontSize: 13, fontWeight: '700' }}>Clear</Text>
+            </Pressable>
+          ) : null}
         </View>
-      ) : null}
+      </View>
+      {chipRow}
       <FlatList
         data={[]}
         renderItem={null}
         ListEmptyComponent={
           <View>
-            {!ql && favs.length > 0 ? favRow : null}
             {empty}
-            {splitBots({ sorted, favs, favRow, botRow, q })}
-            {!!visible.length ? <View style={{ height: 12 }} /> : null}
-            {(!!groupList.length || !!hidden.length || !templates) ? null : null}
+            {filter === 'all' && !ql ? featCard : null}
+            {filterable.map((b) => botRow(b))}
+            {filter !== 'all' && !filterable.length ? (
+              <Text style={W.mutedC}>{filter === 'active' ? 'No Bots are working right now.' : 'No idle Bots.'}</Text>
+            ) : null}
+            {!!filterable.length ? <View style={{ height: 12 }} /> : null}
             {groupList.length > 0 ? (
               <View>
-                <Text style={W.section}>Group chats</Text>
+                <SectionHead title="Group chats" />
                 {groupList.map((g) => (
                   <Pressable key={g.id} onPress={() => onOpenGroup(g)} style={({ pressed }) => [W.grow, pressed && { backgroundColor: C.panel }]}>
-                    <View style={[{ width: 44, height: 44, borderRadius: 14, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }]}>
-                      <Text style={{ fontSize: 20 }}>👥</Text>
+                    <View style={[W.teamEmoji, { width: 46, height: 46, borderRadius: 15 }]}>
+                      <Icon name="inbox" size={20} color={C.muted} width={2} />
                     </View>
                     <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={W.gName} numberOfLines={1}>{g.name}</Text>
                       <Text style={W.gSub} numberOfLines={1}>{(g.members || g.member_names || []).join(', ')}</Text>
                     </View>
+                    <Icon name="chevron" size={15} color={C.faint} width={2.2} />
                   </Pressable>
                 ))}
               </View>
@@ -445,16 +485,16 @@ export function BotsList({ bots, groups, templates, busy, onOpen, onOpenGroup, o
             {!ql ? tpl.concat(tplRows) : null}
             {hidden.length > 0 ? (
               <View>
-                <Text style={W.section}>Hidden Bots ({hidden.length})</Text>
+                <SectionHead title={'Hidden Bots (' + hidden.length + ')'} />
                 {hidden.map((b) => (
                   <Pressable key={b.id} style={W.grow}>
-                    <Avatar bot={b} size={44} />
+                    <Avatar bot={b} size={46} />
                     <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={W.gName}>{b.name}</Text>
                       <Text style={W.gSub}>Hidden from your team</Text>
                     </View>
-                    <Pressable onPress={() => onDecideHidden && onDecideHidden(b)} style={W.pillBtn}>
-                      <Text style={W.pillBtnT}>Unhide</Text>
+                    <Pressable onPress={() => onDecideHidden && onDecideHidden(b)}>
+                      <Chip label="Unhide" tint="live" />
                     </Pressable>
                   </Pressable>
                 ))}
@@ -495,104 +535,143 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
   const workingBots = (bots || []).filter((b) => workingIds.includes(b.id));
   const tok = us && (us.total_tokens || us.total);
   const limit = us && us.limit;
-  const teamCard = (b) => {
-    const s = stateOf(busy, b.id);
-    // Compute basic stats from turns data available via the API
-    // (eng.botsStats is a server-side computation; here we show available indicators)
-    const hasRecentTurns = b.thread_id && b.thread_id !== '';
-    const lastActive = hasRecentTurns ? 'active' : 'idle';
-    const stepsDone = b.grants && b.grants.length ? b.grants.length : undefined;
-    return (
-      <Pressable key={b.id} onPress={() => onOpen(b)} style={({ pressed }) => [W.teamCard, pressed && { opacity: .9 }]}>
-        <View style={W.teamEmoji}><Text style={{ fontSize: 18 }}>{b.emoji || '🤖'}</Text></View>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={W.teamName} numberOfLines={1}>{b.name}{b.paused ? ' ⏸' : ''}</Text>
-          <Text style={W.teamJob} numberOfLines={1}>{b.job || 'No job yet'}</Text>
-        </View>
-        <View style={{ flexDirection: 'row', gap: 6, marginTop: 4, fontSize: 10 }}>
-          <View style={W.statChip}><Text>{stepsDone !== undefined ? stepsDone : '—'}</Text><Text style={C.muted}>steps</Text></View>
-          <View style={W.statChip}><Text>{hasRecentTurns ? 'active' : 'idle'}</Text><Text style={C.muted}>status</Text></View>
-        </View>
-        {s.chip ? <Text style={[W.chip, { color: s.chip[1], backgroundColor: s.chip[0].backgroundColor, fontSize: 10 }]}>{s.label}</Text> : null}
-      </Pressable>
-    );
-  };
+  const firstName = (String(account || 'there').split('@')[0] || 'there');
+  const niceName = firstName.charAt(0).toUpperCase() + firstName.slice(1);
+  const filesRecent = acts.filter((a) => a.tool === 'fs_write' || a.tool === 'fs_move').length;
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const savedApps = (apps || []).filter((a) => a.status !== 'resolved');
   return (
     <View style={W.screen}>
       <WebTopBar title="Home" showBack onBack={onBack} conn={conn} showSearch onSearch={onSearch}
         account={account} onAvatar={onAvatar} />
       <ScrollView contentContainerStyle={{ paddingBottom: 30 + (ins.bottom || 0) }} showsVerticalScrollIndicator={false}>
-        <Text style={W.section}>Today</Text>
-        <View style={W.banner}>
-          <Text style={W.bannerB}>●</Text>
-          <Text style={{ color: C.text, fontSize: 14, flex: 1 }} numberOfLines={2}>
-            {(brief && brief.headline) || ((apps || []).length
-              ? String((apps || []).length) + ' action' + ((apps || []).length === 1 ? '' : 's') + ' waiting for your approval.'
-              : (workingBots.length ? 'Your Bots are working — ' + workingBots.length + ' task' + (workingBots.length === 1 ? '' : 's') + ' in progress.' : 'All quiet — no approvals waiting.'))}
-          </Text>
-        </View>
-        {!!(brief && brief.goals && brief.goals.length) && (
-          <View style={{ paddingHorizontal: 14, marginBottom: 10 }}>
-            {brief.goals.map((g) => (
-              <View key={g.id} style={[W.museCard, { padding: 10, marginBottom: 6, flexDirection: 'row', gap: 8, alignItems: 'center' }]}>
-                <Text style={{ fontSize: 14 }}>{g.emoji || '🎯'}</Text>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={{ color: C.text, fontWeight: '700', fontSize: 12.5 }} numberOfLines={1}>{g.title}</Text>
-                  {!!g.progress && <Text style={{ color: C.muted, fontSize: 11 }} numberOfLines={1}>{g.progress}</Text>}
-                </View>
-                <Text style={{ color: C.ok, fontSize: 10, fontWeight: '800' }}>GOAL</Text>
+        {/* Hero greeting */}
+        <Card style={{
+          marginHorizontal: 14, marginTop: 14, padding: 16, backgroundColor: C.primary,
+          borderColor: 'transparent', shadowOpacity: 0.14,
+        }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={{ color: '#EAF2FF', fontSize: 12.5, fontWeight: '700' }}>{greeting},</Text>
+              <Text style={{ color: '#fff', fontSize: 21, fontWeight: '800', letterSpacing: -0.4, marginTop: 1 }}>{niceName}</Text>
+              <Text style={{ color: '#C7DBFF', fontSize: 12.5, marginTop: 5 }} numberOfLines={2}>
+                {workingBots.length ? `${workingBots.length} agent${workingBots.length === 1 ? '' : 's'} working right now — ${workingBots.map((b) => b.name).slice(0, 2).join(' and ')}${workingBots.length > 2 ? ' and more' : ''}.`
+                  : savedApps.length ? `${savedApps.length} task${savedApps.length === 1 ? '' : 's'} waiting for your approval.`
+                  : 'All agents idle. Everything under control.'}
+              </Text>
+            </View>
+            {workingBots.length ? (
+              <View style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: '#ffffff22', alignItems: 'center', justifyContent: 'center' }}>
+                <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: '#7CF7C4' }} />
               </View>
-            ))}
+            ) : null}
+          </View>
+        </Card>
+        {/* Metric tiles */}
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginHorizontal: 14, marginTop: 12 }}>
+          <StatTile tint="violet" caption="Tasks today" value={String(workingBots.length + savedApps.length)}
+            sub={(workingBots.length + savedApps.length) > 0 ? 'in motion' : 'quiet'} />
+          <StatTile tint="blue" caption="Files written" value={String(filesRecent)} sub="recent" />
+          <StatTile tint="green" caption="Tokens this week" value={tok ? shortNum(tok) : '0'}
+            sub={limit ? Math.min(999, Math.round((Number(tok) || 0) / (Number(limit) || 1) * 100)) + '% of limit' : null} />
+          <StatTile tint="orange" caption="Needs attention" value={String(savedApps.length)}
+            sub={savedApps.length ? 'open the inbox' : 'all clear'} />
+        </View>
+        {/* Active agents strip */}
+        {(bots || []).filter((b) => !b.archived).length > 0 ? (
+          <View>
+            <SectionHead title="Active agents" />
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 18, gap: 16, paddingBottom: 4 }}>
+              {(bots || []).filter((b) => !b.archived).map((b) => {
+                const s = stateOf(busy, b.id);
+                return (
+                  <Pressable key={b.id} onPress={() => onOpen(b)} style={{ width: 64, alignItems: 'center', gap: 5 }}>
+                    <Avatar bot={b} size={56} badge={s.key === 'work' || s.key === 'wait'} />
+                    <Text style={{ color: C.text, fontSize: 11.5, fontWeight: '700' }} numberOfLines={1}>{b.name}</Text>
+                    <Text style={{ color: s.key === 'work' ? C.ok : C.faint, fontSize: 10, fontWeight: '700' }}>{s.key === 'work' ? 'Working' : 'Idle'}</Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        ) : null}
+        {/* Goals */}
+        {!!(brief && brief.goals && brief.goals.length) && (
+          <View>
+            <SectionHead title="Goals in progress" />
+            <View style={{ paddingHorizontal: 14 }}>
+              {brief.goals.map((g) => (
+                <View key={g.id} style={[W.grow, { marginHorizontal: 0 }]}>
+                  <View style={[W.teamEmoji, { width: 40, height: 40, borderRadius: 13, backgroundColor: C.greenSoft }]}>
+                    <View style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: C.greenT }} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={W.gName} numberOfLines={1}>{g.title}</Text>
+                    {!!g.progress && <Text style={W.gSub} numberOfLines={1}>{g.progress}</Text>}
+                  </View>
+                  <Chip label="Goal" tint="ok" />
+                </View>
+              ))}
+            </View>
           </View>
         )}
-        <View style={W.grid}>
-          <View style={W.tile}>
-            <Text style={W.tileCap}>Needs you</Text>
-            <Text style={W.tileVal}>{(apps || []).length ? String((apps || []).length) : '0'}</Text>
-            <Text style={W.tileSub}>open the inbox</Text>
-          </View>
-          <View style={W.tile}>
-            <Text style={W.tileCap}>Working now</Text>
-            <Text style={W.tileVal}>{String(workingBots.length)}</Text>
-            <Text style={W.tileSub} numberOfLines={1}>{workingBots.length ? workingBots.map((b) => b.name).join(', ') : 'nobody is busy'}</Text>
-          </View>
-          <View style={[W.tile, { width: '100%' }]}>
-            <Text style={W.tileCap}>Tokens this week</Text>
-            <Text style={W.tileVal}>{tok ? Number(tok).toLocaleString() : '–'}</Text>
-            <Text style={W.tileSub}>{limit ? Math.min(999, Math.round((Number(tok) || 0) / (Number(limit) || 1) * 100)) + '% of ' + Number(limit).toLocaleString() + ' limit' : 'no weekly limit'}</Text>
-          </View>
-        </View>
-        <Text style={W.section}>Your team</Text>
-        <View style={W.grid}>{(bots || []).filter((b) => !b.archived).map(teamCard)}</View>
-        <Text style={W.section}>Needs you</Text>
-        {(apps || []).filter((a) => a.status !== 'resolved').slice(0, 4).map((a) => (
-          <Pressable key={a.id} onPress={() => onOpenThread(a.thread_id, a.title || (a.bot_name || 'Approval'), a.bot_id)} style={({ pressed }) => [W.appCard, pressed && { opacity: .9 }]}>
-            <Text style={W.appSummary}>{a.summary || a.title}</Text>
-            <Text style={W.appMeta}>{(a.bot_name || (bots || []).find((b) => b.id === a.bot_id)?.name || 'Bot')} · {a.category || a.tool || 'approval'}</Text>
-          </Pressable>
-        ))}
-        {(apps || []).filter((a) => a.status !== 'resolved').length === 0 ? (
-          <Text style={W.mutedC}>Nothing needs your attention. ✓</Text>
-        ) : null}
-        <Text style={W.section}>Recent activity</Text>
-        {!acts.length ? <Text style={W.mutedC}>Nothing yet. Bot actions show up here as they happen.</Text> : (
-          acts.map((a, i) => {
-            const b2 = (bots || []).find((x) => x.id === a.bot_id) || {};
-            const dst = dotColor(a.status);
-            return (
-              <View key={a.id || i} style={W.feedRow}>
-                <View style={[W.feedDot, { backgroundColor: dst }]} />
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={W.feedWho} numberOfLines={1}>{(b2.name || a.bot_name || 'Bot')} · {a.tool || a.category}</Text>
-                  <Text style={W.feedWhen} numberOfLines={1}>{fmtTime(a.ts)}{a.url ? ' · ' + a.url : ''}{a.path ? ' · ' + a.path : ''}{a.summary ? ' · ' + a.summary : ''}</Text>
+        {/* Approvals */}
+        <View>
+          <SectionHead title="Needs you" />
+          {savedApps.length === 0 ? (
+            <View style={{ marginHorizontal: 14, marginBottom: 4 }}>
+              <Card style={{ padding: 13, flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <View style={{ width: 30, height: 30, borderRadius: 15, backgroundColor: C.okSoft, alignItems: 'center', justifyContent: 'center' }}>
+                  <Svg width={15} height={15} viewBox="0 0 24 24"><Path d="M5 12.5 L9.5 17 L18 7.5" stroke={C.greenT} strokeWidth={3} fill="none" strokeLinecap="round" /></Svg>
                 </View>
+                <Text style={{ color: C.text, fontSize: 13, fontWeight: '700', flex: 1 }}>Nothing needs your attention</Text>
+              </Card>
+            </View>
+          ) : savedApps.slice(0, 4).map((a) => (
+            <Pressable key={a.id} onPress={() => onOpenThread(a.thread_id, a.title || (a.bot_name || 'Approval'), a.bot_id)}
+              style={({ pressed }) => [W.grow, pressed && { backgroundColor: C.panel }]}>
+              <View style={[W.teamEmoji, { width: 44, height: 44, borderRadius: 15, backgroundColor: C.orangeSoft }]}>
+                <View style={{ width: 13, height: 13, borderRadius: 4, backgroundColor: C.orangeT }} />
               </View>
-            );
-          })
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={W.gName} numberOfLines={1}>{a.summary || a.title}</Text>
+                <Text style={W.gSub} numberOfLines={1}>{(a.bot_name || (bots || []).find((b) => b.id === a.bot_id)?.name || 'Bot')} · {a.category || a.tool || 'approval'}</Text>
+              </View>
+              <Chip label="Review" tint="warn" />
+              <Icon name="chevron" size={15} color={C.faint} width={2.2} />
+            </Pressable>
+          ))}
+        </View>
+        {/* Recent activity */}
+        <SectionHead title="Recent activity" />
+        {!acts.length ? <Text style={W.mutedC}>Nothing yet. Bot actions show up here as they happen.</Text> : (
+          <View style={{ marginHorizontal: 14, marginBottom: 8, backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: C.radiusL, paddingVertical: 4 }}>
+            {acts.map((a, i) => {
+              const b2 = (bots || []).find((x) => x.id === a.bot_id) || {};
+              const dst = dotColor(a.status);
+              return (
+                <View key={a.id || i} style={W.feedRow}>
+                  <View style={[W.feedDot, { backgroundColor: dst }]} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={W.feedWho} numberOfLines={1}>{(b2.name || a.bot_name || 'Bot')} · {a.tool || a.category}</Text>
+                    <Text style={W.feedWhen} numberOfLines={1}>{fmtTime(a.ts)}{a.url ? ' · ' + a.url : ''}{a.path ? ' · ' + a.path : ''}{a.summary ? ' · ' + a.summary : ''}</Text>
+                  </View>
+                </View>
+              );
+            })}
+          </View>
         )}
       </ScrollView>
     </View>
   );
+}
+
+function shortNum(v) {
+  const f = Number(v) || 0;
+  if (f >= 1e6) return (f / 1e6).toFixed(2) + 'M';
+  if (f >= 1e3) return (f / 1e3).toFixed(1) + 'k';
+  return String(f);
 }
 
 // ---------------------------------------------------------------- inbox

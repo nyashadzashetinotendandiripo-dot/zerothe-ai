@@ -61,7 +61,7 @@ function safeEval(src) {
   return out;
 }
 
-const COLORS = ['#6ea8ff', '#3ecf7a', '#e0a53a'];
+const COLORS = ['#2563EB', '#7C5CFC', '#16A34A'];
 
 function Btn({ label, onPress, primary }) {
   return (
@@ -296,27 +296,27 @@ const st = StyleSheet.create({
   col: { gap: 6, marginVertical: 4 },
   colG: { flexDirection: 'row', gap: 12, marginTop: 6 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  btn: { backgroundColor: C.panel, borderRadius: 12, borderWidth: 1, borderColor: C.line, paddingVertical: 10, paddingHorizontal: 12 },
+  btn: { backgroundColor: C.panel, borderRadius: 999, borderWidth: 1, borderColor: C.line, paddingVertical: 10, paddingHorizontal: 14, alignItems: 'center' },
   btnP: { backgroundColor: C.solid, borderColor: C.solid },
-  btnT: { color: C.text, fontSize: 14.5, fontWeight: '600' },
-  h2: { color: C.text, fontSize: 15, fontWeight: '700' },
+  btnT: { color: C.text, fontSize: 13.5, fontWeight: '800' },
+  h2: { color: C.text, fontSize: 15, fontWeight: '800', letterSpacing: -0.2 },
   lbl: { color: C.muted, fontSize: 12 },
-  in: { backgroundColor: C.bg, borderWidth: 1, borderColor: C.line, borderRadius: 10, padding: 9, color: C.text, fontSize: 14 },
-  card: { backgroundColor: C.panel, borderWidth: 1, borderColor: C.line, borderRadius: 12, padding: 10 },
+  in: { backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: 12, padding: 10, color: C.text, fontSize: 14 },
+  card: { backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: 14, padding: 12 },
   tr: { flexDirection: 'row' },
   th: { color: C.text, fontSize: 12.5, fontWeight: '700', padding: 8 },
   td: { color: C.text, fontSize: 13, padding: 8 },
   cap: { color: C.muted, fontSize: 12 },
-  stat: { flex: 1, backgroundColor: C.panel, borderWidth: 1, borderColor: C.line, borderRadius: 12, padding: 10 },
-  statV: { color: C.text, fontSize: 20, fontWeight: '800' },
-  rowGlyph: { color: C.text, fontSize: 15 },
-  txt: { color: C.text, fontSize: 14.5, flex: 1 },
+  stat: { flex: 1, backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: 14, padding: 12 },
+  statV: { color: C.text, fontSize: 21, fontWeight: '800', letterSpacing: -0.5 },
+  rowGlyph: { color: C.text, fontSize: 15, width: 20, textAlign: 'center' },
+  txt: { color: C.text, fontSize: 14, flex: 1, fontWeight: '600' },
   dot: { width: 10, height: 10, borderRadius: 3 },
-  cardRow: { flexDirection: 'row', gap: 10, backgroundColor: C.panel, borderWidth: 1, borderColor: C.line, borderRadius: 12, padding: 10, alignItems: 'flex-start' },
-  cardRowWrap: { marginBottom: 8, borderRadius: 12 },
+  cardRow: { flexDirection: 'row', gap: 10, backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: 14, padding: 12, alignItems: 'flex-start' },
+  cardRowWrap: { marginBottom: 8, borderRadius: 14 },
   cardLinkRow: { alignItems: 'flex-end', marginTop: 2 },
-  cardLink: { color: C.ok, fontSize: 12, fontWeight: '800', opacity: 0.9 },
-  cardImg: { width: 72, height: 72, borderRadius: 10, backgroundColor: C.panel2 },
+  cardLink: { color: C.work, fontSize: 12, fontWeight: '800', opacity: 0.9 },
+  cardImg: { width: 72, height: 72, borderRadius: 12, backgroundColor: C.panel2 },
   cardT: { color: C.text, fontSize: 14.5, fontWeight: '800' },
   cardP: { color: C.ok, fontSize: 14, fontWeight: '800', marginTop: 1 },
   cardWhy: { color: C.text, fontSize: 12.5, marginTop: 4, opacity: .92 },
