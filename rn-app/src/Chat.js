@@ -5,7 +5,7 @@ import { WebView } from 'react-native-webview';
 import { api, API_BASE, conf, agentMessages, threadExportText } from './session';
 import md from './md';
 import { aiBody, uiPlain, uiStreamText } from './widgets';
-import { Icon, Dot } from './uikit';
+import { Icon, Dot, ExecutionCard } from './uikit';
 import { breadcrumb, note, noteOnce } from './diag';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
@@ -80,6 +80,18 @@ function _fmtSize(n) {
 }
 
 const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+
+// Upload files as multipart data as soon as they are selected.  The message
+// request then carries small file IDs instead of embedding megabytes of base64
+// in JSON (which was the main source of mobile timeouts and duplicate sends).
+async function uploadChatFile(uri, name, mime) {
+  const form = new FormData();
+  form.append('file', { uri, name: name || 'file.bin', type: mime || 'application/octet-stream' });
+  const result = await api('/api/files/upload', { method: 'POST', body: form, timeout: 90000 });
+  const a = result && result.attachment;
+  if (!a || !result.file_id) throw new Error('The server did not register the attachment.');
+  return { ...a, file_id: result.file_id, uri };
+}
 
 function parseDate(it) {
   const v = it && it.ts;
@@ -517,8 +529,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
           try {
             const meta = await FileSystem.getInfoAsync(a.uri);
             if (meta && meta.size > MAX_ATTACHMENT_BYTES) throw new Error('Each attachment must be 12 MB or smaller.');
-            const b64 = await FileSystem.readAsStringAsync(a.uri, { encoding: FileSystem.EncodingType.Base64 });
-            next.push({ data: b64, type: a.mimeType || 'image/jpeg', name: a.fileName || 'file' });
+            next.push(await uploadChatFile(a.uri, a.fileName || 'photo.jpg', a.mimeType || 'image/jpeg'));
           } catch (e) { failed += 1; note('upload', e, 'read attachment'); }
         }
         if (next.length) setAttachments((prev) => [...prev, ...next].slice(0, 6));
@@ -539,8 +550,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       const a = result.assets[0];
       const meta = await FileSystem.getInfoAsync(a.uri);
       if (meta && meta.size > MAX_ATTACHMENT_BYTES) throw new Error('The photo must be 12 MB or smaller.');
-      const b64 = await FileSystem.readAsStringAsync(a.uri, { encoding: FileSystem.EncodingType.Base64 });
-      setAttachments((prev) => [...prev, { data: b64, type: a.mimeType || 'image/jpeg', name: 'camera-photo.jpg' }].slice(0, 6));
+      const uploaded = await uploadChatFile(a.uri, 'camera-photo.jpg', a.mimeType || 'image/jpeg');
+      setAttachments((prev) => [...prev, uploaded].slice(0, 6));
     } catch (e) { note('upload', e, 'camera'); Alert.alert('Could not capture photo', String(e?.message || e)); }
   };
 
@@ -558,8 +569,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         try {
           const meta = await FileSystem.getInfoAsync(a.uri);
           if (meta && meta.size > MAX_ATTACHMENT_BYTES) throw new Error('Each attachment must be 12 MB or smaller.');
-          const b64 = await FileSystem.readAsStringAsync(a.uri, { encoding: FileSystem.EncodingType.Base64 });
-          next.push({ data: b64, type: a.mimeType || 'application/octet-stream', name: a.name || 'file' });
+          next.push(await uploadChatFile(a.uri, a.name || 'file.bin', a.mimeType || 'application/octet-stream'));
         } catch (e) { failed += 1; note('upload', e, 'read file'); }
       }
       if (next.length) setAttachments((prev) => [...prev, ...next].slice(0, 6));
@@ -614,7 +624,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     try {
       // The POST is the one call that must not hang: a stuck request used to
       // leave the bubble saying "sending" with no way out.
-      await api('/api/threads/' + thread.id + '/messages', { method: 'POST', timeout: 60000, body: JSON.stringify({ request_id: requestId, text: snapshot, images: fromWidget ? [] : attachments.map((a) => ({ data: a.data, type: a.type, name: a.name })), parent_id: pid }) });
+      await api('/api/threads/' + thread.id + '/messages', { method: 'POST', timeout: 60000, body: JSON.stringify({
+        request_id: requestId, text: snapshot,
+        file_ids: fromWidget ? [] : attachments.map((a) => a.file_id).filter(Boolean),
+        // Keep compatibility with older servers for attachments selected before
+        // the multipart endpoint was available.
+        images: fromWidget ? [] : attachments.filter((a) => a.data).map((a) => ({ data: a.data, type: a.type, name: a.name })),
+        parent_id: pid,
+      }) });
       failedRequestRef.current = null;
       sendLockRef.current = false;
       breadcrumb('send:ok', snapshot.slice(0, 40));
@@ -1165,15 +1182,20 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         {!loading && turnFailed && !busy ? <View style={{marginHorizontal:14,marginBottom:8,padding:12,borderRadius:14,backgroundColor:'#FDECEC',flexDirection:'row',alignItems:'center',gap:10}}><Text style={{color:'#9F252A',fontSize:12,flex:1}}>The last execution did not complete. Review its messages and retry the latest text request.</Text><Pressable onPress={retryLastTurn} style={{paddingHorizontal:12,paddingVertical:8,borderRadius:18,backgroundColor:'#2563EB'}}><Text style={{color:'#fff',fontWeight:'800',fontSize:12}}>Retry</Text></Pressable></View> : null}
       </View>
 
-      {!!busy && (
-        <View style={st.busyRow}>
-          <Text style={{ color: busy.status === 'waiting_approval' ? '#e0a53a' : MUTED, fontSize: 12.5 }}>
-            {busy.status === 'waiting_approval' ? 'waiting for your approval' : ''}
-          </Text>
-          <View style={{ flex: 1 }} />
-          <Pressable onPress={stop} hitSlop={8}><Text style={st.stop}>Stop</Text></Pressable>
-        </View>
-      )}
+      {!!busy && (() => {
+        const recent = acts.slice(-5);
+        const steps = recent.map((a) => ({
+          label: asText(a.summary || a.label || a.tool || 'Working'),
+          state: a.status === 'error' || a.status === 'failed' ? 'error' : (a.status === 'done' || a.status === 'ok' ? 'done' : 'run'),
+        }));
+        if (!steps.length) steps.push({ label: busy.status === 'waiting_approval' ? 'Waiting for your approval' : 'Working on your request', state: 'run' });
+        return <View style={{ paddingHorizontal: 14, paddingBottom: 8 }}>
+          <ExecutionCard live={busy.status !== 'waiting_approval'} steps={steps}
+            note={busy.status === 'waiting_approval' ? 'Needs your decision to continue.' : 'Details are hidden until you expand this card.'}
+            progress={busy.progress == null ? undefined : Number(busy.progress)} />
+          <Pressable onPress={stop} hitSlop={8} style={{ alignSelf: 'flex-end', paddingTop: 6 }}><Text style={st.stop}>Stop</Text></Pressable>
+        </View>;
+      })()}
 
       {!!apps.length && (
         <View style={st.appCard}>
@@ -1246,7 +1268,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               return (
                 <Pressable key={i} onPress={() => setAttachments((prev) => prev.filter((_x, j) => j !== i))} style={[st.attachChip, isImg && { paddingHorizontal: 0, paddingVertical: 0 }]}>
                   {isImg ? (
-                    <Image source={{ uri: 'data:' + a.type + ';base64,' + a.data }} style={st.attachThumb} />
+                    <Image source={{ uri: a.uri || ('data:' + a.type + ';base64,' + a.data) }} style={st.attachThumb} />
                   ) : null}
                   <Text numberOfLines={1} style={st.attachChipT}>Attach {asText(a.name).slice(0, 18)} Close</Text>
                 </Pressable>

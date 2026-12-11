@@ -1,4 +1,4 @@
-"""The shared computer's browser: Playwright with one persistent profile (shared logins).
+"""The shared computer's browser: Playwright with a persistent profile per account.
 
 All Playwright objects live on a dedicated asyncio loop thread; callers use BrowserHost.call().
 Every Bot gets its own Screen (a tab) in the shared context, so Bots run in parallel while
@@ -10,7 +10,6 @@ import asyncio
 import concurrent.futures
 import math
 import os
-import random
 import re
 import threading
 import time
@@ -41,11 +40,16 @@ SNAPSHOT_JS = r"""
     if (!(r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) continue;
     n++; el.setAttribute('data-gb-id', String(n));
     const tag = el.tagName.toLowerCase(); const type = (el.getAttribute('type') || '').toLowerCase();
-    let label = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.title || el.alt || el.value || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const privatePhone = type === 'tel' || /(^|\s)tel([\s-]|$)/.test(autocomplete);
+    const privateCode = autocomplete === 'one-time-code' || /verification|one[ -]?time|otp|security code|auth code|\bpin\b/i.test([el.name, el.id, el.placeholder, el.getAttribute('aria-label')].join(' '));
+    const privateValue = privatePhone || privateCode || type === 'password';
+    let label = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.title || el.alt || (privateValue ? '' : el.value) || '').trim().replace(/\s+/g, ' ').slice(0, 80);
     if (!label && el.labels && el.labels[0]) label = el.labels[0].innerText.trim().slice(0, 80);
     const isField = tag === 'input' || tag === 'textarea' || tag === 'select';
+    const hideFieldValue = privatePhone || privateCode || /phone|mobile|telephone|verification code|one.time code|security code/i.test(label);
     out.push({id: n, tag, type, role: el.getAttribute('role') || '', label, href: tag === 'a' ? (el.getAttribute('href') || '').slice(0, 100) : '',
-              value: isField && type !== 'password' ? String(el.value || '').slice(0, 60) : '', checked: el.checked === true,
+              value: isField && type !== 'password' ? (hideFieldValue && el.value ? (privatePhone ? '<private: phone number>' : '<private: verification code>') : (hideFieldValue ? '' : String(el.value || '').slice(0, 60))) : '', checked: el.checked === true,
               password: type === 'password', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
     if (n >= MAX) break;
   }
@@ -63,12 +67,17 @@ DESCRIBE_JS = r"""
   const hit = el.closest('button,a,input,select,textarea,summary,[role=button],[role=link],label') || el;
   const form = hit.closest('form');
   const tag = hit.tagName.toLowerCase(); const type = (hit.getAttribute('type') || '').toLowerCase();
+  const autocomplete = (hit.getAttribute('autocomplete') || '').toLowerCase();
+  const privateValue = type === 'password' || /^cc-/i.test(autocomplete) || autocomplete === 'one-time-code' ||
+    type === 'tel' || /phone|mobile|telephone|verification|one[ -]?time|otp|security code|auth code|\bpin\b/i.test([hit.name, hit.id, hit.placeholder, hit.getAttribute('aria-label')].join(' '));
+  const verificationCode = autocomplete === 'one-time-code' || /verification|one[ -]?time|otp|security code|auth code|\bpin\b/i.test([hit.name, hit.id, hit.placeholder, hit.getAttribute('aria-label')].join(' '));
+  const paymentField = /^cc-/i.test(autocomplete) || /card number|credit card|cvv|cvc|security code/i.test([hit.name, hit.id, hit.placeholder, hit.getAttribute('aria-label')].join(' '));
   return {found: true, tag, type, role: hit.getAttribute('role') || '',
-          text: (hit.getAttribute('aria-label') || hit.innerText || hit.value || hit.title || '').trim().replace(/\s+/g, ' ').slice(0, 120),
+          text: (hit.getAttribute('aria-label') || hit.innerText || (!privateValue ? hit.value : '') || hit.placeholder || hit.title || '').trim().replace(/\s+/g, ' ').slice(0, 120),
           inForm: !!form, formAction: form ? (form.getAttribute('action') || location.href) : '',
           formHasPassword: form ? !!form.querySelector('input[type=password]') : false,
           explicitType: hit.hasAttribute('type'), href: hit.getAttribute('href') || '',
-          autocomplete: (hit.getAttribute('autocomplete') || '').toLowerCase(), pageUrl: location.href};
+          autocomplete, verificationCode, paymentField, pageUrl: location.href};
 }
 """
 
@@ -76,8 +85,15 @@ BLOCK_JS = r"""
 () => {
   const t = ((document.title || '') + ' ' + (document.body ? document.body.innerText.slice(0, 3000) : '')).toLowerCase();
   const frames = Array.from(document.querySelectorAll('iframe')).map(f => (f.src || '').toLowerCase()).join(' ');
-  const pw = !!Array.from(document.querySelectorAll('input[type=password]')).find(e => e.getBoundingClientRect().width > 0);
-  return {t: t.slice(0, 3200), frames, pw};
+  const pws = Array.from(document.querySelectorAll('input[type=password]')).filter(e => e.getBoundingClientRect().width > 0);
+  const pw = pws.length > 0;
+  const formBox = pws[0] ? pws[0].closest('form,[role=form]') : null;
+  const ft = ((formBox && formBox.innerText) || '').toLowerCase();
+  const signup = pws.some(e => (e.autocomplete || '').toLowerCase() === 'new-password' || /confirm|repeat|password2/.test(((e.name || '') + ' ' + (e.id || '')).toLowerCase())) ||
+    !!formBox && /create\s+(an?\s+)?account|sign\s*up|register|confirm\s+password/.test(ft);
+  const login = !signup && (/sign\s*in|log\s*in|session\s+expired|welcome\s+back|authenticate/.test(ft) ||
+    pws.some(e => (e.autocomplete || '').toLowerCase() === 'current-password'));
+  return {t: t.slice(0, 3200), frames, pw, login, signup};
 }
 """
 
@@ -92,103 +108,22 @@ RECORDER_JS = r"""
     if (el.id) selector = '#' + el.id; else if (el.getAttribute('name')) selector = tag + '[name="' + el.getAttribute('name') + '"]';
     else if (el.getAttribute('data-testid')) selector = '[data-testid="' + el.getAttribute('data-testid') + '"]';
     else selector = tag + ((typeof el.className === 'string' && el.className.trim()) ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : '');
-    return {tag, type, label, selector, href: (el.getAttribute('href') || '').slice(0, 120), name: el.getAttribute('name') || ''};
+    return {tag, type, label, selector, href: (el.getAttribute('href') || '').slice(0, 120), name: el.getAttribute('name') || '',
+      id: el.getAttribute('id') || '', autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase()};
   };
   const send = (o) => { try { window.__gbRecord(Object.assign({pageUrl: location.href}, o)); } catch (e) {} };
   addEventListener('click', e => { const el = e.target.closest('a,button,input,select,textarea,[role],label,summary') || e.target; send(Object.assign({action: 'click'}, desc(el))); }, true);
   addEventListener('change', e => { const el = e.target; const d = desc(el);
-    const secret = d.type === 'password' || /^cc-/.test(el.getAttribute('autocomplete') || '');
+    const autocomplete = el.getAttribute('autocomplete') || '';
+    const privatePhone = d.type === 'tel' || /(^|\s)tel([\s-]|$)/i.test(autocomplete) || /phone|mobile|telephone/i.test(d.label);
+    const privateCode = autocomplete.toLowerCase() === 'one-time-code' || /verification|one[ -]?time|otp|security code|auth code|\bpin\b/i.test([d.label, d.name, d.id, autocomplete].join(' '));
+    const secret = d.type === 'password' || /^cc-/i.test(autocomplete) || privatePhone || privateCode;
     send(Object.assign({action: d.tag === 'select' ? 'select' : (d.type === 'checkbox' || d.type === 'radio' ? 'toggle' : 'type'),
-      value: secret ? '<secret: user typed it>' : String(el.value || '').slice(0, 200)}, d)); }, true);
+      value: secret ? (privatePhone ? '<private: phone number>' : (privateCode ? '<secret: verification code>' : '<secret: user typed it>')) : String(el.value || '').slice(0, 200)}, d)); }, true);
   addEventListener('keydown', e => { if (['Enter', 'Escape', 'Tab'].includes(e.key)) send(Object.assign({action: 'press', key: e.key}, desc(e.target))); }, true);
   addEventListener('submit', e => send(Object.assign({action: 'submit'}, desc(e.target))), true);
 })();
 """
-
-# Un-flag the Playwright automation basics + full fingerprint stealth.
-# Runs before any page script. Patches the signals anti-bot systems check first.
-STEALTH_JS = r"""
-(() => {
-  try { Object.defineProperty(navigator, 'webdriver', {get: () => undefined}); } catch (e) {}
-  try { if (!window.chrome) window.chrome = {runtime: {}}; } catch (e) {}
-  try {
-    Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
-    Object.defineProperty(navigator, 'plugins', {get: () => [
-      {name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format'},
-      {name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format'},
-      {name: 'Native Client', filename: 'internal-nacl-plugin', description: 'Native Client Executable'}
-    ]});
-  } catch (e) {}
-  try {
-    Object.defineProperty(navigator, 'permissions', {get: () => ({query: () => Promise.resolve({state: 'granted'})})});
-  } catch (e) {}
-  try {
-    const getParameter = WebGLRenderingContext.prototype.getParameter;
-    WebGLRenderingContext.prototype.getParameter = function(a) {
-      if (a === 37445) return 'Intel Inc.';
-      if (a === 37446) return 'Intel Iris OpenGL Engine';
-      return getParameter.call(this, a);
-    };
-  } catch (e) {}
-  try {
-    Object.defineProperty(navigator, 'deviceMemory', {get: () => 8});
-    Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 8});
-  } catch (e) {}
-})();
-"""
-
-# Human-like behavior helpers -------------------------------------------------
-
-async def _human_type(page, text: str, delay_min: float = 0.05, delay_max: float = 0.3) -> None:
-    """Type character by character with human-like variance between keystrokes.
-
-    WhatsApp (and most anti-spam systems) can detect metronomic typing. This
-    types each character with a random pause, plus occasional longer 'thinking'
-    pauses, so the timing looks like a real person at the keyboard.
-    """
-    for ch in text:
-        await page.keyboard.type(ch, delay=0)
-        await asyncio.sleep(random.uniform(delay_min, delay_max))
-        if random.random() < 0.08:  # occasional longer pause (thinking)
-            await asyncio.sleep(random.uniform(0.5, 2.0))
-
-
-async def _human_click(page, x: float, y: float) -> None:
-    """Click with a bezier-curve mouse movement + micro-jitter.
-
-    Real humans don't teleport the cursor to exact coordinates and click instantly;
-    they move along a curved path with small corrections. This makes the click
-    look like a human operated the mouse.
-    """
-    # Approximate current mouse position (Playwright doesn't expose it directly;
-    # start from a sensible default and curve toward the target).
-    cur_x, cur_y = 400.0, 300.0
-    cp1x = cur_x + random.uniform(-120, 120)
-    cp1y = cur_y + random.uniform(-120, 120)
-    cp2x = x + random.uniform(-60, 60)
-    cp2y = y + random.uniform(-60, 60)
-
-    steps = random.randint(8, 16)
-    for i in range(steps + 1):
-        t = i / steps
-        # Cubic bezier interpolation
-        bx = ((1 - t) ** 3 * cur_x
-              + 3 * (1 - t) ** 2 * t * cp1x
-              + 3 * (1 - t) * t ** 2 * cp2x
-              + t ** 3 * x)
-        by = ((1 - t) ** 3 * cur_y
-              + 3 * (1 - t) ** 2 * t * cp1y
-              + 3 * (1 - t) * t ** 2 * cp2y
-              + t ** 3 * y)
-        # Micro-jitter so the path isn't mathematically perfect
-        bx += random.uniform(-2, 2)
-        by += random.uniform(-2, 2)
-        await page.mouse.move(bx, by)
-        await asyncio.sleep(random.uniform(0.008, 0.025))
-
-    await page.mouse.click(x, y)
-    await asyncio.sleep(random.uniform(0.1, 0.4))
-
 
 BLOCK_MARKERS = [
     ("captcha", "a CAPTCHA"), ("verify you are human", "a human-verification check"), ("are you a robot", "a bot check"),
@@ -198,14 +133,18 @@ BLOCK_MARKERS = [
     ("two-factor", "a two-factor prompt (2FA)"), ("2-step verification", "a 2-step verification prompt"),
     ("enter the code", "a code prompt (2FA)"), ("session expired", "an expired session"),
     ("your session has expired", "an expired session"), ("too many requests", "rate limiting"),
+    ("verify your email", "email verification required"), ("confirm your email", "email verification required"),
+    ("email verification", "email verification required"), ("verify your phone", "phone verification required"),
+    ("phone verification", "phone verification required"), ("verify your account", "account verification required"),
+    ("confirm your account", "account verification required"), ("identity verification", "identity verification required"),
 ]
 
 
 class Screen:
     """One Bot's screen: its own tab in the shared browser."""
 
-    def __init__(self, host: "BrowserHost", bot_id: str):
-        self.host, self.bot_id = host, bot_id
+    def __init__(self, host: "BrowserHost", bot_id: str, owner: str = ""):
+        self.host, self.bot_id, self.owner = host, bot_id, owner
         self.page: Any = None
         self.pages: list[Any] = []
         self.takeover = False
@@ -215,17 +154,33 @@ class Screen:
         self.last_status = 0
         self.busy = False
         self.last_shot: str = ""
+        self.snapshot_valid = False
+        self.snapshot_page: Any = None
+        # Set only after the user-approved login form has been filled. A later
+        # observation confirms that the login page has actually been left.
+        self.pending_login_domain = ""
+        self.pending_auth_credentials: dict[str, str] | None = None
+        self.pending_auth_credentials_at = 0.0
 
     # -- page management ------------------------------------------------------
     async def ensure_page(self):
-        ctx = await self.host._context()
-        if self.page is None or self.page.is_closed():
-            self.pages = [p for p in self.pages if not p.is_closed()]
+        ctx = await self.host._context(self.owner)
+        if not self._page_is_usable(self.page, ctx):
+            self.pages = [p for p in self.pages if self._page_is_usable(p, ctx)]
             if self.pages:
                 self.page = self.pages[-1]
             else:
                 await self._adopt(await ctx.new_page())
         return self.page
+
+    @staticmethod
+    def _page_is_usable(page, ctx) -> bool:
+        if page is None or getattr(page, "_gb_crashed", False):
+            return False
+        try:
+            return not page.is_closed() and page.context is ctx
+        except Exception:  # a closed browser can make even is_closed() raise
+            return False
 
     async def _adopt(self, page) -> None:
         self.page = page
@@ -235,14 +190,27 @@ class Screen:
         page.on("popup", lambda p: asyncio.ensure_future(self._adopt(p)))
         page.on("dialog", lambda d: asyncio.ensure_future(self._dialog(d)))
         page.on("close", lambda *_: self._closed(page))
+        page.on("crash", lambda *_: self._crashed(page))
         page.on("response", self._response)
         page.on("download", lambda d: asyncio.ensure_future(self._download(d)))
         page.on("framenavigated", lambda f: self._navigated(page, f))
 
     def _closed(self, page) -> None:
         self.pages = [p for p in self.pages if p is not page]
+        self.host._page_owner.pop(id(page), None)
         if self.page is page:
             self.page = self.pages[-1] if self.pages else None
+
+    def _crashed(self, page) -> None:
+        # Chromium can kill a renderer while the persistent browser context is
+        # still alive (WhatsApp Web is particularly memory intensive). Do not
+        # keep returning that dead page to tools: the next operation should
+        # open a fresh tab in the surviving context.
+        try:
+            page._gb_crashed = True
+        except Exception:
+            pass
+        self._closed(page)
 
     async def _route(self, route, request=None):
         req = route.request
@@ -291,8 +259,15 @@ class Screen:
             self.last_dialog = f"Download failed: {e}"
 
     def _navigated(self, page, frame) -> None:
+        if frame == page.main_frame:
+            self.snapshot_valid = False
+            self.snapshot_page = None
         if self.recording is not None and frame == page.main_frame and not self.takeover_input_pending():
             self._record({"action": "navigate", "url": frame.url})
+
+    def _invalidate_snapshot(self) -> None:
+        self.snapshot_valid = False
+        self.snapshot_page = None
 
     def takeover_input_pending(self) -> bool:
         return False
@@ -313,6 +288,7 @@ class Screen:
 
     # -- navigation and observation -----------------------------------------
     async def goto(self, url: str) -> dict:
+        self._invalidate_snapshot()
         page = await self.ensure_page()
         if not re.match(r"^[a-z][a-z0-9+.-]*://", url, re.I):
             url = "https://" + url
@@ -323,6 +299,24 @@ class Screen:
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         except Exception as e:  # noqa: BLE001
+            # If Chromium lost this renderer during navigation, reopen a tab
+            # and retry the idempotent navigation once. Ordinary network
+            # failures and timeouts retain their existing handling below.
+            try:
+                ctx = await self.host._context(self.owner)
+                crashed = not self._page_is_usable(page, ctx)
+            except Exception:
+                crashed = False
+            if crashed:
+                try:
+                    page = await self.ensure_page()
+                    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    e = None
+                except Exception as retry_error:  # noqa: BLE001
+                    e = retry_error
+            if e is None:
+                await self._settle()
+                return await self.state()
             msg = str(e)
             if "ERR_BLOCKED_BY_CLIENT" in msg:
                 raise BrowserError(self.last_dialog or "Blocked by network policy.") from e
@@ -334,6 +328,7 @@ class Screen:
         return await self.state()
 
     async def back(self) -> dict:
+        self._invalidate_snapshot()
         page = await self.ensure_page()
         try:
             await page.go_back(wait_until="domcontentloaded", timeout=15000)
@@ -343,6 +338,7 @@ class Screen:
         return await self.state()
 
     async def reload(self) -> dict:
+        self._invalidate_snapshot()
         page = await self.ensure_page()
         await page.reload(wait_until="domcontentloaded", timeout=30000)
         await self._settle()
@@ -353,11 +349,28 @@ class Screen:
         if page is None:
             return
         try:
-            await page.wait_for_load_state("domcontentloaded", timeout=4000)
-            await page.wait_for_load_state("networkidle", timeout=1200)
+            # Persistent connections make network-idle a poor signal for SPAs.
+            # Wait briefly for the DOM to stop changing instead, with a hard
+            # bound so animations and live dashboards cannot stall a turn.
+            await page.wait_for_load_state("domcontentloaded", timeout=2500)
         except Exception:
             pass
-        await asyncio.sleep(extra)
+        try:
+            await page.evaluate("""() => new Promise(resolve => {
+              let done = false, quietTimer;
+              const finish = () => { if (done) return; done = true; observer.disconnect(); resolve(); };
+              const observer = new MutationObserver(() => {
+                clearTimeout(quietTimer);
+                quietTimer = setTimeout(finish, 350);
+              });
+              observer.observe(document.documentElement || document, {
+                subtree: true, childList: true, characterData: true, attributes: true
+              });
+              quietTimer = setTimeout(finish, 350);
+              setTimeout(finish, 1600);
+            })""")
+        except Exception:
+            await asyncio.sleep(max(0.0, min(float(extra), 0.8)))
 
     async def state(self) -> dict:
         page = await self.ensure_page()
@@ -381,8 +394,10 @@ class Screen:
                 reasons.append(name)
         if any(k in info["frames"] for k in ("recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare.com", "arkoselabs")):
             reasons.append("a CAPTCHA widget")
-        if info["pw"]:
+        if info["pw"] and info.get("login"):
             reasons.append("a login form (needs the user to sign in)")
+        if info.get("pw") and info.get("signup"):
+            reasons.append("an account-creation form")
         if self.last_status in (403, 429):
             reasons.append(f"HTTP {self.last_status} (the site is refusing automated access)")
         return list(dict.fromkeys(reasons))
@@ -390,6 +405,8 @@ class Screen:
     async def snapshot(self, text_chars: int = 5000) -> dict:
         page = await self.ensure_page()
         elements = await page.evaluate(SNAPSHOT_JS)
+        self.snapshot_page = page
+        self.snapshot_valid = True
         try:
             text = await page.evaluate("() => (document.body ? document.body.innerText : '')")
         except Exception:
@@ -431,6 +448,8 @@ class Screen:
     # -- actions ---------------------------------------------------------------
     async def describe(self, *, element: int | None = None, x: int | None = None, y: int | None = None) -> dict:
         page = await self.ensure_page()
+        if element and (not self.snapshot_valid or self.snapshot_page is not page):
+            return {"found": False, "stale": True}
         arg: dict[str, Any] = {}
         if element:
             arg["id"] = element
@@ -444,20 +463,24 @@ class Screen:
     async def click(self, *, element: int | None = None, x: int | None = None, y: int | None = None,
                     double: bool = False, right: bool = False) -> dict:
         page = await self.ensure_page()
+        if element and (not self.snapshot_valid or self.snapshot_page is not page):
+            raise BrowserError("That page element is stale. Take a fresh browser_snapshot and choose the element again.")
         before = page.url
         try:
             if element:
                 loc = page.locator(f'[data-gb-id="{int(element)}"]').first
+                if await loc.count() == 0:
+                    raise BrowserError("That page element is stale. Take a fresh browser_snapshot and choose the element again.")
                 await loc.click(timeout=8000, click_count=2 if double else 1, button="right" if right else "left")
-                await asyncio.sleep(random.uniform(0.1, 0.4))
             elif x is not None and y is not None:
-                    await _human_click(page, x, y)
+                await page.mouse.click(x, y, click_count=2 if double else 1, button="right" if right else "left")
             else:
                 raise BrowserError("Provide element (from browser_snapshot) or x and y.")
         except BrowserError:
             raise
         except Exception as e:  # noqa: BLE001
             raise BrowserError(f"Click failed: {str(e).splitlines()[0]}. Take a fresh browser_snapshot; the page may have changed.") from e
+        self._invalidate_snapshot()
         await self._settle()
         st = await self.state()
         st["navigated"] = st["url"] != before
@@ -465,51 +488,127 @@ class Screen:
 
     async def type_text(self, text: str, *, element: int | None = None, clear: bool = True, submit: bool = False) -> dict:
         page = await self.ensure_page()
+        if element and (not self.snapshot_valid or self.snapshot_page is not page):
+            raise BrowserError("That field is stale. Take a fresh browser_snapshot and choose it again.")
         info = await self.describe(element=element)
         if info.get("found") and (info.get("type") == "password" or info.get("autocomplete", "").startswith(("current-password", "new-password", "cc-"))):
-            raise BrowserError("This is a password/payment field. Bots never type secrets; call request_takeover so the user can enter it.")
+            raise BrowserError("This is a password/payment field. Bots never type secrets; use login_fill for sign-in or request_takeover for payment entry.")
+        if info.get("paymentField"):
+            raise BrowserError("This is a payment field. The user must enter payment details through request_takeover.")
+        if info.get("verificationCode"):
+            raise BrowserError("This is a one-time-code field. Use ask_code only after confirming the page is asking for a verification code.")
+        if not element and not info.get("found"):
+            raise BrowserError("There is no focused field. Take a browser_snapshot and choose the field to type into.")
         try:
+            loc = page.locator(f'[data-gb-id="{int(element)}"]').first if element else page.locator(":focus").first
+            if await loc.count() == 0:
+                raise BrowserError("That field is no longer on the page. Take a fresh browser_snapshot and choose it again.")
             if element:
-                loc = page.locator(f'[data-gb-id="{int(element)}"]').first
                 await loc.click(timeout=6000)
-                if clear:
-                    await page.keyboard.press("Control+A")
-                    await page.keyboard.press("Delete")
-                await _human_type(page, text)
+            if not await loc.is_editable(timeout=3000):
+                raise BrowserError("The selected element is not an editable field. Choose a text box, search field, or editable area.")
+            # fill() replaces values and dispatches the input events that
+            # React-style forms expect. It also works on an already-focused
+            # custom combobox when the model omits an element number.
+            if clear:
+                await loc.fill(str(text), timeout=6000)
+            else:
+                await loc.focus(timeout=3000)
+                await page.keyboard.insert_text(str(text))
             if submit:
                 await page.keyboard.press("Enter")
+        except BrowserError:
+            raise
         except Exception as e:  # noqa: BLE001
             raise BrowserError(f"Typing failed: {str(e).splitlines()[0]}") from e
+        self._invalidate_snapshot()
         await self._settle(0.3)
         return await self.state()
 
     async def fill_credentials(self, username: str, password: str,
-                               username_selector: str | None = None, password_selector: str | None = None) -> dict:
+                               username_selector: str | None = None, password_selector: str | None = None,
+                               signup: bool = False) -> dict:
         """Fill a login form with credentials the user typed in chat. Never logged, never returned to the model."""
         page = await self.ensure_page()
         p_sel = (password_selector or "").strip() or "input[type=password]"
-        u_sel = (username_selector or "").strip() or "input[type=email], input[type=text], input:not([type]), input[type=tel]"
         ok_user = ok_pass = False
-        if username:
-            try:
-                await page.locator(u_sel).first.fill(username, timeout=3000)
-                ok_user = True
-            except Exception:  # noqa: BLE001 - fall through; password box is the critical one
-                pass
+        pass_group = page.locator(p_sel)
         try:
-            await page.locator(p_sel).first.fill(password, timeout=3000)
-            ok_pass = True
-        except Exception:  # noqa: BLE001 - non-standard input: click it and keyboard-type
-            el = await page.query_selector(p_sel)
-            if el is not None:
+            pass_field = None
+            for idx in range(await pass_group.count()):
+                candidate = pass_group.nth(idx)
+                if await candidate.is_visible(timeout=500) and await candidate.is_editable(timeout=500):
+                    pass_field = candidate
+                    break
+            if pass_field is None:
+                return {"filled": False, "username_filled": False, "password_required": True}
+        except Exception:
+            return {"filled": False, "username_filled": False, "password_required": True}
+
+        # Restrict the username search to the same form as the password when
+        # possible. Many pages place a global search box before the login form.
+        scope = page
+        try:
+            form = pass_field.locator("xpath=ancestor::form[1]")
+            if await form.count():
+                scope = form
+        except Exception:
+            pass
+        password_targets = [pass_field]
+        if signup and not password_selector:
+            try:
+                form_passwords = scope.locator('input[type="password"]')
+                password_targets = []
+                for idx in range(await form_passwords.count()):
+                    candidate = form_passwords.nth(idx)
+                    if await candidate.is_visible(timeout=500) and await candidate.is_editable(timeout=500):
+                        password_targets.append(candidate)
+                if not password_targets:
+                    password_targets = [pass_field]
+            except Exception:
+                password_targets = [pass_field]
+        if username:
+            if username_selector:
+                candidates = [scope.locator(username_selector).first]
+            else:
+                selectors = (
+                    'input[autocomplete="username"]:visible', 'input[type="email"]:visible',
+                    'input[name*="user" i]:visible', 'input[id*="user" i]:visible',
+                    'input[name*="email" i]:visible', 'input[id*="email" i]:visible',
+                    'input[placeholder*="email" i]:visible', 'input[placeholder*="user" i]:visible',
+                    'input[type="text"]:visible', 'input:not([type]):visible',
+                )
+                candidates = [scope.locator(sel).first for sel in selectors]
+            for candidate in candidates:
                 try:
-                    await el.click(timeout=3000)
+                    if await candidate.count() and await candidate.is_visible(timeout=500) and await candidate.is_editable(timeout=500):
+                        info = await candidate.evaluate("e => ({type:(e.type||'').toLowerCase(), autocomplete:(e.autocomplete||'').toLowerCase(), name:(e.name||'').toLowerCase(), id:(e.id||'').toLowerCase()})")
+                        if info.get("type") in ("password", "search", "hidden") or info.get("autocomplete", "").startswith(("current-password", "new-password", "cc-")):
+                            continue
+                        if info.get("type") == "tel" and not username_selector:
+                            continue
+                        await candidate.fill(username, timeout=2500)
+                        ok_user = True
+                        break
+                except Exception:
+                    continue
+        filled_passwords = 0
+        for target in password_targets:
+            try:
+                await target.fill(password, timeout=3000)
+                filled_passwords += 1
+            except Exception:  # noqa: BLE001 - non-standard input: click it and keyboard-type
+                try:
+                    await target.click(timeout=3000)
                     await page.keyboard.type(password, delay=15)
-                    ok_pass = True
-                except Exception:  # noqa: BLE001
-                    pass
+                    filled_passwords += 1
+                except Exception:
+                    continue
+        ok_pass = filled_passwords == len(password_targets) and filled_passwords > 0
         await self._settle(0.2)
-        return {"filled": ok_pass, "username_filled": ok_user}
+        self._invalidate_snapshot()
+        return {"filled": ok_pass, "username_filled": ok_user, "password_required": not ok_pass,
+                "password_fields_filled": filled_passwords}
 
     async def otp_fill(self, code: str, press_enter: bool = True) -> dict:
         """Type a one-time code the user sent in chat. The value goes straight into the page,
@@ -518,41 +617,39 @@ class Screen:
         code = (code or "").strip()
         if not code:
             return {"filled": False, "field": "", "pressed": False}
-        # Most structured shape first, most generic last. One-time-code boxes are
-        # often split into per-digit inputs, so fill() falls back to keyboard typing.
+        # Match fields that identify themselves as verification inputs. Never
+        # guess at an arbitrary text/password/tel field: that can corrupt a
+        # login form or put a code into the wrong account field.
         sels = [
             'input[autocomplete="one-time-code"]:visible',
+            'input[aria-label*="code" i]:visible', 'input[placeholder*="code" i]:visible',
             'input[name*="code" i]:visible', 'input[id*="code" i]:visible',
             'input[name*="otp" i]:visible', 'input[id*="otp" i]:visible',
             'input[name*="verif" i]:visible, input[name*="pin" i]:visible',
             'input[id*="verif" i]:visible, input[id*="pin" i]:visible',
-            'input[type=tel]:visible',
         ]
         field = ""
         for sel in sels:
             try:
-                loc = page.locator(sel).first
-                try:
-                    await loc.fill(code, timeout=2500)
-                except Exception:  # noqa: BLE001 - per-digit boxes: click + type
-                    await loc.click(timeout=2500)
-                    await page.keyboard.type(code, delay=50)
+                group = page.locator(sel)
+                count = await group.count()
+                if not count:
+                    continue
+                if count > 1 and count == len(code):
+                    # Common OTP UIs render one input per digit.
+                    for idx, digit in enumerate(code):
+                        await group.nth(idx).fill(digit, timeout=2500)
+                    await group.nth(0).focus(timeout=1000)
+                    field = sel + " (segmented)"
+                    break
+                loc = group.first
+                if not await loc.is_editable(timeout=1500):
+                    continue
+                await loc.fill(code, timeout=2500)
                 field = sel
                 break
             except Exception:  # noqa: BLE001 - wrong shape: try the next
                 continue
-        if not field:   # some portals keep the code box password-typed
-            try:
-                await page.locator("input[type=password]:visible").first.fill(code, timeout=2000)
-                field = "input[type=password]"
-            except Exception:  # noqa: BLE001
-                pass
-        if not field:   # last resort: the first plain text/number box on the page
-            try:
-                await page.locator("input[type=text]:visible, input[type=number]:visible").first.fill(code, timeout=2000)
-                field = "first visible text input"
-            except Exception:  # noqa: BLE001
-                pass
         pressed = False
         if field and press_enter:
             try:
@@ -561,18 +658,49 @@ class Screen:
             except Exception:  # noqa: BLE001
                 pass
         await self._settle(0.5)
+        self._invalidate_snapshot()
         return {"filled": bool(field), "field": field, "pressed": pressed}
+
+    async def otp_prompt_present(self) -> bool:
+        """Confirm a visible code prompt before asking the user for a code."""
+        page = await self.ensure_page()
+        selectors = (
+            'input[autocomplete="one-time-code"]:visible',
+            'input[aria-label*="code" i]:visible', 'input[placeholder*="code" i]:visible',
+            'input[name*="code" i]:visible', 'input[id*="code" i]:visible',
+            'input[name*="otp" i]:visible', 'input[id*="otp" i]:visible',
+            'input[name*="verif" i]:visible', 'input[id*="verif" i]:visible',
+            'input[name*="pin" i]:visible', 'input[id*="pin" i]:visible',
+        )
+        for selector in selectors:
+            try:
+                group = page.locator(selector)
+                for idx in range(await group.count()):
+                    field = group.nth(idx)
+                    if await field.is_visible(timeout=300) and await field.is_editable(timeout=300):
+                        return True
+            except Exception:
+                continue
+        return False
 
     async def select_option(self, element: int, value: str) -> dict:
         page = await self.ensure_page()
+        if not self.snapshot_valid or self.snapshot_page is not page:
+            raise BrowserError("That dropdown is stale. Take a fresh browser_snapshot and choose it again.")
         loc = page.locator(f'[data-gb-id="{int(element)}"]').first
         try:
+            if await loc.count() == 0:
+                raise BrowserError("That dropdown is stale. Take a fresh browser_snapshot and choose it again.")
             try:
                 await loc.select_option(label=value, timeout=5000)
             except Exception:
                 await loc.select_option(value=value, timeout=5000)
+        except BrowserError:
+            raise
         except Exception as e:  # noqa: BLE001
             raise BrowserError(f"Select failed: {str(e).splitlines()[0]}") from e
+        self._invalidate_snapshot()
+        await self._settle(0.3)
         return await self.state()
 
     async def press(self, key: str) -> dict:
@@ -582,12 +710,14 @@ class Screen:
             await page.keyboard.press(key)
         except Exception as e:  # noqa: BLE001
             raise BrowserError(f"Key press failed: {str(e).splitlines()[0]}") from e
+        self._invalidate_snapshot()
         await self._settle(0.4)
         st = await self.state()
         st["navigated"] = st["url"] != before
         return st
 
     async def scroll(self, direction: str = "down", amount: int = 600) -> dict:
+        self._invalidate_snapshot()
         page = await self.ensure_page()
         dy = amount if direction == "down" else -amount if direction == "up" else 0
         dx = amount if direction == "right" else -amount if direction == "left" else 0
@@ -598,17 +728,23 @@ class Screen:
 
     async def wait_for(self, text: str | None, seconds: float) -> dict:
         page = await self.ensure_page()
+        matched = not bool(text)
         if text:
             try:
                 await page.get_by_text(text).first.wait_for(timeout=int(seconds * 1000))
+                matched = True
             except Exception:
-                pass
+                matched = False
         else:
             await asyncio.sleep(min(seconds, 30))
-        return await self.state()
+        state = await self.state()
+        state["wait_matched"] = matched
+        state["wait_text"] = str(text or "")[:160]
+        return state
 
     # -- takeover remote-desktop input -----------------------------------------
     async def user_input(self, ev: dict) -> dict:
+        self._invalidate_snapshot()
         page = await self.ensure_page()
         t = ev.get("type")
         if t == "click":
@@ -638,6 +774,10 @@ class Screen:
         return await self.state()
 
     async def close(self) -> None:
+        self._invalidate_snapshot()
+        self.pending_auth_credentials = None
+        self.pending_auth_credentials_at = 0.0
+        self.pending_login_domain = ""
         for p in list(self.pages):
             try:
                 await p.close()
@@ -653,10 +793,15 @@ class BrowserHost:
         self.thread = threading.Thread(target=self._run_loop, name="browser-host", daemon=True)
         self.thread.start()
         self._pw: Any = None
+        # Each account gets its own persistent browser profile. Keep contexts
+        # lazy so an account only consumes browser resources after using it.
+        self._contexts: dict[str, Any] = {}
         self._ctx: Any = None
         self._ctx_lock: asyncio.Lock | None = None
         self.screens: dict[str, Screen] = {}
         self._page_owner: dict[int, str] = {}
+        self.owner_for_bot: Callable[[str], str] | None = None
+        self.profile_key_for_owner: Callable[[str], str] | None = None
         self._screens_lock = threading.Lock()
         self.on_event: Callable[[str, dict], None] | None = None
         self.last_error = ""
@@ -677,18 +822,29 @@ class BrowserHost:
             fut.cancel()
             raise BrowserError("The browser operation timed out.") from e
 
-    async def _context(self):
+    async def _context(self, owner: str = ""):
         if self._ctx_lock is None:
             self._ctx_lock = asyncio.Lock()
         async with self._ctx_lock:
-            if self._ctx is not None:
+            owner = str(owner or "").strip().lower()
+            profile_key = self.profile_key_for_owner(owner) if self.profile_key_for_owner else owner
+            profile_key = str(profile_key or "").strip().lower()
+            ctx = self._contexts.get(profile_key)
+            if ctx is not None:
                 try:
-                    _ = self._ctx.pages
-                    if not getattr(self._ctx, "_gb_dead", False):
-                        return self._ctx
+                    _ = ctx.pages
+                    if not getattr(ctx, "_gb_dead", False):
+                        self._ctx = ctx
+                        return ctx
                 except Exception:
                     pass
-                self._ctx = None
+                self._contexts.pop(profile_key, None)
+                if self._ctx is ctx:
+                    self._ctx = None
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
             try:
                 from playwright.async_api import async_playwright
             except ImportError as e:  # pragma: no cover
@@ -699,58 +855,52 @@ class BrowserHost:
             which = str(comp.get("browser", "chromium") or "chromium").lower()
             if which not in ("chromium", "chrome"):
                 which = "chromium"
-            # channel="chromium" = the full bundled build (NOT the stripped headless-shell that
-            # renders some modern pages blank); channel="chrome" = the PC's installed Google Chrome,
-            # same version sites expect, sharing the same persistent profile (logins carry over).
+            # Chromium is the stable default; installed Chrome remains an optional
+            # local choice. Playwright supplies a user agent matching the engine.
             launch_kw: dict[str, Any] = dict(
-                headless=bool(comp.get("headless", False)),
+                headless=bool(comp.get("headless", True)),
                 viewport={"width": int(comp.get("viewport_w", 1280)), "height": int(comp.get("viewport_h", 800))},
-                # Sites nag headless user-agents to "update Chrome" (the bundled build is current):
-                # identify as ordinary desktop Chrome so pages render and behave normally.
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
                 accept_downloads=True, locale="en-US", channel="chrome" if which == "chrome" else "chromium",
                 args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-features=IsolateOrigins,site-per-process,AudioServiceOutOfProcess",
                     "--disable-dev-shm-usage",
                     "--no-first-run",
                     "--no-default-browser-check",
-                    "--disable-accelerated-2d-canvas",
-                    "--autoplay-policy=no-user-gesture-required",
-                    # WhatsApp Web is a heavy React SPA: give it enough JS heap and
-                    # renderer processes so it doesn't OOM-crash on load or mid-task.
-                    "--renderer-process-limit=6",
-                    "--js-flags=--max-old-space-size=1024",
-                    "--disk-cache-size=209715200",
-                    "--media-cache-size=104857600",
-                    "--disable-gpu-shader-disk-cache",
+                    # Keep hosted Android/Linux sandboxes responsive when a
+                    # provider page creates many renderer processes. These are
+                    # conservative stability flags; website behavior remains
+                    # unchanged while idle/background work uses less RAM.
+                    "--renderer-process-limit=4",
+                    "--disable-background-networking",
                     "--disable-component-update",
+                    "--disable-features=Translate,OptimizationHints,MediaRouter",
                 ],
             )
-            # Optional egress route for hostile ecosystems
-            # host IP is a datacenter pool): settings -> computer.proxy = "http://host:port".
+            # Optional egress proxy configured by the account administrator.
             proxy_url = str(comp.get("proxy") or "").strip()
             if proxy_url:
                 launch_kw["proxy"] = {"server": proxy_url}
+            profile_dir = paths.browser_profile_dir(profile_key or None)
             try:
-                self._ctx = await self._pw.chromium.launch_persistent_context(str(paths.browser_profile_dir()), **launch_kw)
+                ctx = await self._pw.chromium.launch_persistent_context(str(profile_dir), **launch_kw)
             except Exception as e:  # noqa: BLE001
                 msg = str(e)
                 if which == "chrome" and ("Executable doesn't exist" in msg or "Channel" in msg or "chrome" in msg.lower()):
                     try:  # installed Chrome unusable: fall back to the bundled build and say so
                         launch_kw.pop("channel", None)
-                        self._ctx = await self._pw.chromium.launch_persistent_context(str(paths.browser_profile_dir()), **launch_kw)
+                        ctx = await self._pw.chromium.launch_persistent_context(str(profile_dir), **launch_kw)
                         self.last_error = "Google Chrome could not be started, using the bundled Chromium instead."
                     except Exception as e2:  # noqa: BLE001
                         msg = str(e2)
                     else:
-                        await self._finish_context()
+                        self._contexts[profile_key] = ctx
+                        self._ctx = ctx
+                        await self._finish_context(ctx, profile_key)
                         self.last_error = "Google Chrome could not be started, using the bundled Chromium instead."
-                        return self._ctx
+                        return ctx
                 if "Executable doesn't exist" in msg or "playwright install" in msg:
                     self.last_error = "The browser engine is not installed. Run:  python -m playwright install chromium"
                 elif "ProcessSingleton" in msg or "user data directory is already in use" in msg:
-                    self.last_error = "The shared browser profile is locked by another process. Close other ZerotheBot services."
+                    self.last_error = "This account's browser profile is locked by another process. Close other ZerotheBot services using this data directory."
                 else:
                     if ("shared librar" in msg or ".so" in msg) and "playwright install" not in msg:
                         # Rootless Linux host (Docker, hosted runners): fetch the missing
@@ -761,21 +911,34 @@ class BrowserHost:
                         if libdir:
                             os.environ["LD_LIBRARY_PATH"] = libdir + (":" + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else "")
                             try:
-                                self._ctx = await self._pw.chromium.launch_persistent_context(str(paths.browser_profile_dir()), **launch_kw)
-                                return await self._finish_context()
+                                ctx = await self._pw.chromium.launch_persistent_context(str(profile_dir), **launch_kw)
+                                self._contexts[profile_key] = ctx
+                                self._ctx = ctx
+                                return await self._finish_context(ctx, profile_key)
                             except Exception as e2:  # noqa: BLE001
                                 msg = str(e2)
                     self.last_error = "Could not start the browser: " + msg.splitlines()[0]
                 raise BrowserError(self.last_error) from e
-            return await self._finish_context()
+            self._contexts[profile_key] = ctx
+            self._ctx = ctx
+            return await self._finish_context(ctx, profile_key)
 
-    async def _finish_context(self) -> Any:
+    async def _finish_context(self, ctx: Any, profile_key: str) -> Any:
         self.last_error = ""
-        self._ctx.on("close", lambda *_: setattr(self._ctx, "_gb_dead", True) if self._ctx else None)
-        await self._ctx.expose_binding("__gbRecord", self._on_record)
-        await self._ctx.add_init_script(STEALTH_JS)   # un-flag the automation basics before any page script runs
-        await self._ctx.add_init_script(RECORDER_JS)
-        return self._ctx
+
+        def _context_closed(*_):
+            # Capture this context. A delayed close event from an old browser
+            # process must never mark a newly launched context as dead.
+            setattr(ctx, "_gb_dead", True)
+            if self._contexts.get(profile_key) is ctx:
+                self._contexts.pop(profile_key, None)
+            if self._ctx is ctx:
+                self._ctx = None
+
+        ctx.on("close", _context_closed)
+        await ctx.expose_binding("__gbRecord", self._on_record)
+        await ctx.add_init_script(RECORDER_JS)
+        return ctx
 
     async def _on_record(self, source, data) -> None:
         page = source.get("page") if isinstance(source, dict) else getattr(source, "page", None)
@@ -784,11 +947,14 @@ class BrowserHost:
         if scr and scr.recording is not None:
             scr._record({k: v for k, v in data.items() if v not in (None, "")})
 
-    def screen(self, bot_id: str) -> Screen:
+    def screen(self, bot_id: str, owner: str | None = None) -> Screen:
+        owner = str(owner if owner is not None else (self.owner_for_bot(bot_id) if self.owner_for_bot else "") or "").strip().lower()
         with self._screens_lock:
             scr = self.screens.get(bot_id)
             if scr is None:
-                scr = self.screens[bot_id] = Screen(self, bot_id)
+                scr = self.screens[bot_id] = Screen(self, bot_id, owner)
+            elif scr.owner != owner:
+                raise BrowserError("This Bot's browser session belongs to a different account.")
             return scr
 
     def status(self) -> dict:
@@ -808,16 +974,21 @@ class BrowserHost:
                 pass
 
     def restart(self) -> None:
-        """Re-launch the shared browser (e.g. after toggling headless)."""
+        """Restart account browser sessions while preserving their profile data."""
         async def _stop():
-            if self._ctx is not None:
+            for ctx in list(self._contexts.values()):
                 try:
-                    await self._ctx.close()
+                    await ctx.close()
                 except Exception:
                     pass
+            self._contexts.clear()
             self._ctx = None
             for s in self.screens.values():
                 s.page, s.pages = None, []
+                s._invalidate_snapshot()
+                s.pending_auth_credentials = None
+                s.pending_auth_credentials_at = 0.0
+                s.pending_login_domain = ""
         try:
             self.call(_stop, timeout=20)
         except Exception:
@@ -826,8 +997,13 @@ class BrowserHost:
     def shutdown(self) -> None:
         async def _stop():
             try:
-                if self._ctx is not None:
-                    await self._ctx.close()
+                for ctx in list(self._contexts.values()):
+                    try:
+                        await ctx.close()
+                    except Exception:
+                        pass
+                self._contexts.clear()
+                self._ctx = None
                 if self._pw is not None:
                     await self._pw.stop()
             except Exception:

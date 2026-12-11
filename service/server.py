@@ -712,6 +712,31 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                 eng.db.insert("files", row)
                 queue_attachment_processing(info, owner)
             attachment_rows.append(info)
+        # Preferred mobile path: files are uploaded with multipart/form-data
+        # before the message is sent. Resolve and attach those records here so
+        # message JSON stays small and retries never re-upload large payloads.
+        for fid in list(dict.fromkeys(str(x).strip() for x in (body.get("file_ids") or []) if str(x).strip()))[:attachments_mod.MAX_FILES]:
+            row = eng.db.one("SELECT * FROM files WHERE id=? AND owner=?", (fid, owner))
+            if not row:
+                raise HTTPException(404, "One of the selected attachments is no longer available.")
+            rel = str(row.get("path") or "")
+            full = paths.workspace_dir() / rel
+            if not full.is_file():
+                raise HTTPException(404, "One of the selected attachments is missing from storage.")
+            info = {"name": row.get("name") or full.name, "path": rel, "size": int(row.get("size") or full.stat().st_size),
+                    "mime": row.get("mime") or "application/octet-stream", "kind": row.get("kind") or "binary",
+                    "sha256": row.get("sha256") or attachments_mod.sha256_file(full), "status": row.get("status") or "stored",
+                    "preview": str(row.get("preview") or "")[:attachments_mod.MAX_PREVIEW_CHARS]}
+            notes.append(attachments_mod.manifest(info))
+            attachment_rows.append(info)
+            if info["kind"] == "image":
+                paths_.append(str(full))
+                ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(str(info["mime"]), ".bin")
+                shot = paths.screenshots_dir() / f"upload-{info['sha256'][:16]}{ext}"
+                try:
+                    if not shot.exists(): shutil.copyfile(full, shot)
+                except OSError as exc:
+                    raise HTTPException(500, f"Could not store image attachment: {exc}") from exc
         text = body.get("text", "")
         if notes:
             text = (text + "\n\n" if text.strip() else "") + "\n\n".join(notes)
@@ -738,6 +763,12 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         run_at = float(body.get("run_at") or 0)
         if not text or run_at <= time.time() or run_at > time.time() + 366 * 86400:
             raise HTTPException(400, "Provide message text and a future run_at timestamp.")
+        duplicate = eng.db.one(
+            "SELECT * FROM scheduled_jobs WHERE owner=? AND thread_id=? AND kind='message' AND enabled=1 AND command=? AND ABS(run_at-?) < 1",
+            (owner, tid, text, run_at),
+        )
+        if duplicate:
+            return {"ok": True, "job_id": duplicate["id"], "run_at": duplicate.get("run_at"), "deduplicated": True}
         jid = new_id()
         eng.db.insert("scheduled_jobs", {"id": jid, "owner": owner, "bot_id": th.get("bot_id") or "",
                                           "thread_id": tid, "command": text, "run_at": run_at,
