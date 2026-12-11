@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 
 from .db import new_id, now
 
@@ -69,6 +70,8 @@ class Routines:
             self._schedule(r)
             if r["catch_up"]:
                 self._catch_up(r)
+        for job in self.db.query("SELECT * FROM scheduled_jobs WHERE enabled=1 AND kind='message' AND run_at>0"):
+            self._schedule_message(job)
 
     def stop(self) -> None:
         try:
@@ -82,6 +85,24 @@ class Routines:
         except RoutineError:
             return
         self.sched.add_job(self._fire, trig, args=[r["id"]], id=r["id"], replace_existing=True)
+
+    def _schedule_message(self, job: dict) -> None:
+        """Restore a one-off chat message after a service restart."""
+        run_at = float(job.get("run_at") or 0)
+        if run_at <= time.time():
+            return
+        self.sched.add_job(self._fire_message, DateTrigger(run_date=datetime.fromtimestamp(run_at).astimezone()),
+                           args=[str(job["id"])], id="message:" + str(job["id"]), replace_existing=True)
+
+    def _fire_message(self, job_id: str) -> None:
+        job = self.db.one("SELECT * FROM scheduled_jobs WHERE id=? AND enabled=1 AND kind='message'", (job_id,))
+        if not job:
+            return
+        try:
+            self.engine.send_user_message(str(job.get("thread_id") or ""), str(job.get("command") or ""))
+            self.db.update("scheduled_jobs", job_id, {"enabled": 0, "last_run": now()})
+        except Exception as exc:
+            self.engine.log.exception("scheduled message %s failed: %s", job_id, exc)
 
     def _catch_up(self, r: dict) -> None:
         try:

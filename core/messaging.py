@@ -35,28 +35,37 @@ class Messaging:
         g["member_names"] = [names.get(m, {}).get("name", m) for m in g["members"]]
         return g
 
-    def create_group(self, name: str, members: list[str], lead: str = "", goal: str = "", kind: str = "group") -> dict:
+    def create_group(self, name: str, members: list[str], lead: str = "", goal: str = "", kind: str = "group", owner: str | None = None) -> dict:
         members = list(dict.fromkeys(m for m in members if self.engine.bots.get(m)))
         if len(members) < 1:
             raise ValueError("A group needs at least one Bot.")
         gid = new_id()
-        th = self.engine.threads.create(None, name, kind="group", group_id=gid)
+        th = self.engine.threads.create(None, name, kind="group", group_id=gid, owner=owner)
         self.db.insert("groups", {"id": gid, "name": name.strip() or "Group", "goal": goal, "lead_bot": lead if lead in members else "",
-                                  "members": jdump(members), "thread_id": th["id"], "kind": kind, "created_at": now()})
+                                  "members": jdump(members), "thread_id": th["id"], "kind": kind, "owner": owner or "", "created_at": now()})
         self.engine.events.publish("groups", change="created", group_id=gid)
         return self.get_group(gid)  # type: ignore
 
-    def get_group(self, gid: str) -> dict | None:
-        return self._group_out(self.db.one("SELECT * FROM groups WHERE id=?", (gid,)))
+    def get_group(self, gid: str, owner: str | None = None) -> dict | None:
+        row = self.db.one("SELECT * FROM groups WHERE id=?" + (" AND owner=?" if owner is not None else ""),
+                          (gid, owner) if owner is not None else (gid,))
+        return self._group_out(row)
 
     def group_by_thread(self, thread_id: str) -> dict | None:
         return self._group_out(self.db.one("SELECT * FROM groups WHERE thread_id=?", (thread_id,)))
 
-    def list_groups(self, include_pairs: bool = False) -> list[dict]:
-        rows = self.db.query("SELECT * FROM groups" + ("" if include_pairs else " WHERE kind='group'") + " ORDER BY created_at")
+    def list_groups(self, include_pairs: bool = False, owner: str | None = None) -> list[dict]:
+        where = []
+        params = []
+        if not include_pairs:
+            where.append("kind='group'")
+        if owner is not None:
+            where.append("owner=?")
+            params.append(owner)
+        rows = self.db.query("SELECT * FROM groups" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY created_at", params)
         return [self._group_out(r) for r in rows]  # type: ignore
 
-    def update_group(self, gid: str, **f) -> dict:
+    def update_group(self, gid: str, owner: str | None = None, **f) -> dict:
         patch = {}
         if f.get("name"):
             patch["name"] = f["name"]
@@ -67,17 +76,18 @@ class Messaging:
         if "lead_bot" in f and f["lead_bot"] is not None:
             patch["lead_bot"] = f["lead_bot"]
         self.db.update("groups", gid, patch)
-        g = self.get_group(gid)
+        g = self.get_group(gid, owner=owner)
         if g and f.get("name"):
             self.engine.threads.rename(g["thread_id"], f["name"])
         self.engine.events.publish("groups", change="updated", group_id=gid)
         return g  # type: ignore
 
-    def delete_group(self, gid: str) -> None:
-        g = self.get_group(gid)
+    def delete_group(self, gid: str, owner: str | None = None) -> None:
+        g = self.get_group(gid, owner=owner)
         if g:
             self.engine.threads.delete(g["thread_id"])
-            self.db.execute("DELETE FROM groups WHERE id=?", (gid,))
+            self.db.execute("DELETE FROM groups WHERE id=?" + (" AND owner=?" if owner is not None else ""),
+                            (gid, owner) if owner is not None else (gid,))
             self.engine.events.publish("groups", change="deleted", group_id=gid)
 
     def pair_thread(self, a: str, b: str) -> dict:

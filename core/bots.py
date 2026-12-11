@@ -58,11 +58,15 @@ class Bots:
 
     # -- CRUD ------------------------------------------------------------------
     def _owner_clause(self, owner: str | None) -> tuple[str, list]:
-        """SQL + params to scope bots by owner. owner=None -> no filter (admin view).
-        owner='' matches legacy/global bots; owner=email matches that user's bots."""
+        """SQL + params to scope bots by owner.
+
+        ``owner=None`` is the explicit unscoped/admin view.  A normal account
+        must never inherit legacy rows whose owner is empty; those rows are
+        reachable only through the service-token compatibility path.
+        """
         if owner is None:
             return "", []
-        return " AND (owner = ? OR owner = '')", [owner]
+        return " AND owner = ?", [owner]
 
     def get(self, bot_id: str, owner: str | None = None) -> dict | None:
         clause, params = self._owner_clause(owner)
@@ -83,7 +87,10 @@ class Bots:
         rows = self.db.query("SELECT * FROM bots WHERE archived=0" + clause + " ORDER BY pinned DESC, created_at",
                              params)
         if include_archived:
-            rows = self.db.query("SELECT * FROM bots" + clause + " ORDER BY pinned DESC, created_at", params)
+            # The owner clause begins with AND, so preserve a valid WHERE when
+            # including archived records. This path is used by account-scoped
+            # system analytics and previously failed for non-admin accounts.
+            rows = self.db.query("SELECT * FROM bots WHERE 1=1" + clause + " ORDER BY pinned DESC, created_at", params)
         return [self._out(r) for r in rows]  # type: ignore
 
     def create(self, name: str, job: str = "", instructions: str = "", emoji: str = "🤖",

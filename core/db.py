@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS threads(
 );
 CREATE INDEX IF NOT EXISTS idx_threads_bot ON threads(bot_id, updated_at);
 CREATE TABLE IF NOT EXISTS groups(
-  id TEXT PRIMARY KEY, name TEXT, goal TEXT DEFAULT '', lead_bot TEXT DEFAULT '',
+  id TEXT PRIMARY KEY, name TEXT, goal TEXT DEFAULT '', lead_bot TEXT DEFAULT '', owner TEXT DEFAULT '',
   members TEXT DEFAULT '[]', thread_id TEXT, kind TEXT DEFAULT 'group', created_at REAL
 );
 CREATE TABLE IF NOT EXISTS messages(
@@ -109,14 +109,15 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage(ts);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS mcp_servers(
   id TEXT PRIMARY KEY, name TEXT, transport TEXT DEFAULT 'stdio', command TEXT DEFAULT '', args TEXT DEFAULT '[]',
-  env TEXT DEFAULT '{}', url TEXT DEFAULT '', headers TEXT DEFAULT '{}', enabled INTEGER DEFAULT 1, trust TEXT DEFAULT 'ask'
+  env TEXT DEFAULT '{}', url TEXT DEFAULT '', headers TEXT DEFAULT '{}', enabled INTEGER DEFAULT 1, trust TEXT DEFAULT 'ask',
+  auth_mode TEXT DEFAULT 'none', oauth_redirect_uri TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS plugins(
   id TEXT PRIMARY KEY, source TEXT, path TEXT, enabled INTEGER DEFAULT 1, installed_at REAL, version TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS notifications(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, bot_id TEXT, thread_id TEXT, title TEXT, body TEXT,
-  read INTEGER DEFAULT 0
+  read INTEGER DEFAULT 0, owner TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_notif_ts ON notifications(ts);
 CREATE TABLE IF NOT EXISTS known_logins(domain TEXT PRIMARY KEY, added_at REAL);
@@ -127,6 +128,12 @@ CREATE TABLE IF NOT EXISTS goals(
   created_at REAL, updated_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, next_run_at);
+CREATE TABLE IF NOT EXISTS spaces(
+  id TEXT PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', bot_id TEXT DEFAULT '', thread_id TEXT DEFAULT '',
+  title TEXT NOT NULL, description TEXT DEFAULT '', components TEXT DEFAULT '[]', pinned INTEGER DEFAULT 0,
+  created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_spaces_owner_pin ON spaces(owner, pinned, updated_at);
 CREATE TABLE IF NOT EXISTS push_tokens(
   token TEXT PRIMARY KEY, owner TEXT, platform TEXT DEFAULT 'android', created_at REAL, updated_at REAL
 );
@@ -168,7 +175,8 @@ CREATE TABLE IF NOT EXISTS email_templates(
 );
 CREATE TABLE IF NOT EXISTS scheduled_jobs(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', cron TEXT DEFAULT '',
-  command TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at REAL, last_run REAL DEFAULT 0
+  command TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at REAL, last_run REAL DEFAULT 0,
+  thread_id TEXT DEFAULT '', run_at REAL DEFAULT 0, kind TEXT DEFAULT 'cron'
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_bot ON scheduled_jobs(bot_id);
 CREATE TABLE IF NOT EXISTS files(
@@ -207,12 +215,25 @@ CREATE TABLE IF NOT EXISTS api_keys(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', name TEXT DEFAULT '', secret TEXT DEFAULT '',
   active INTEGER DEFAULT 1, created_at REAL, last_used REAL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS message_requests(
+  request_id TEXT PRIMARY KEY, owner TEXT DEFAULT '', thread_id TEXT NOT NULL,
+  response TEXT DEFAULT '{}', created_at REAL
+);
 CREATE TABLE IF NOT EXISTS exports(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', data TEXT DEFAULT '', created_at REAL
 );
 CREATE TABLE IF NOT EXISTS backups(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', status TEXT DEFAULT 'completed', created_at REAL
 );
+CREATE TABLE IF NOT EXISTS engineering_bots(
+  bot_id TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS engineering_tasks(
+  id TEXT PRIMARY KEY, owner TEXT NOT NULL, bot_id TEXT NOT NULL, title TEXT NOT NULL,
+  workspace TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL,
+  updated_at REAL NOT NULL, last_check TEXT DEFAULT '', last_check_status TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_engineering_tasks_owner ON engineering_tasks(owner, updated_at);
 """
 
 
@@ -224,8 +245,11 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("bots", "hidden", "INTEGER DEFAULT 0"),
               ("bots", "owner", "TEXT DEFAULT ''"),
               ("threads", "owner", "TEXT DEFAULT ''"),
+              ("groups", "owner", "TEXT DEFAULT ''"),
               ("usage", "owner", "TEXT DEFAULT ''"),
               ("mcp_servers", "owner", "TEXT DEFAULT ''"),
+              ("mcp_servers", "auth_mode", "TEXT DEFAULT 'none'"),
+              ("mcp_servers", "oauth_redirect_uri", "TEXT DEFAULT ''"),
               ("messages", "parent_id", "INTEGER DEFAULT 0"),
               ("routines", "ceiling_items", "INTEGER DEFAULT 0"),
               ("routines", "anomaly_pct", "INTEGER DEFAULT 0"),
@@ -234,7 +258,19 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("projects", "owner", "TEXT DEFAULT ''"),
               ("projects", "description", "TEXT DEFAULT ''"),
               ("projects", "status", "TEXT DEFAULT 'active'"),
-              ("projects", "created_at", "REAL DEFAULT 0")]
+              ("projects", "created_at", "REAL DEFAULT 0"),
+              ("notifications", "owner", "TEXT DEFAULT ''"),
+              ("engineering_tasks", "thread_id", "TEXT DEFAULT ''"),
+              ("files", "sha256", "TEXT DEFAULT ''"),
+              ("files", "kind", "TEXT DEFAULT 'binary'"),
+              ("files", "status", "TEXT DEFAULT 'stored'"),
+              ("files", "preview", "TEXT DEFAULT ''"),
+              ("files", "processing_error", "TEXT DEFAULT ''"),
+              ("files", "source", "TEXT DEFAULT 'upload'"),
+              ("files", "updated_at", "REAL DEFAULT 0"),
+              ("scheduled_jobs", "thread_id", "TEXT DEFAULT ''"),
+              ("scheduled_jobs", "run_at", "REAL DEFAULT 0"),
+              ("scheduled_jobs", "kind", "TEXT DEFAULT 'cron'" )]
 
 
 def new_id(n: int = 12) -> str:
@@ -256,6 +292,8 @@ class Database:
                 have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
                 if col not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_owner_sha ON files(owner, sha256)")
+            self.conn.execute("UPDATE notifications SET owner=COALESCE((SELECT owner FROM bots WHERE bots.id=notifications.bot_id),'') WHERE owner='' AND bot_id!=''")
             self.conn.commit()
 
     @property

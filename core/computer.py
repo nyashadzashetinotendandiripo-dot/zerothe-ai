@@ -161,10 +161,11 @@ class Computer:
                 return Risk("command", f"Run program '{prog}': {seg[:300]}", {"command": command, "pattern": prog})
             for tok in toks[1:]:
                 t = tok.strip("\"'")
-                looks_abs = bool(re.match(r"^[A-Za-z]:[\\/]", t)) or t.startswith(("\\\\", "~", "..", "$env:")) \
+                windows_abs = bool(re.match(r"^[A-Za-z]:[\\/]", t))
+                looks_abs = windows_abs or t.startswith(("\\\\", "~", "..", "$env:")) \
                     or (t.startswith("/") and not IS_WIN) or bool(re.search(r"%\w+%", t))
                 if looks_abs:
-                    full, ins = self.resolve(t) if not t.startswith("$env:") and "%" not in t else (Path(t), False)
+                    full, ins = (Path(t), False) if windows_abs else (self.resolve(t) if not t.startswith("$env:") and "%" not in t else (Path(t), False))
                     if not ins:
                         return Risk("outside_workspace", f"Touches a path outside the workspace: {t}", {"command": command, "path": t, "pattern": t}, never_auto=True)
             m = re.search(r">{1,2}\s*([^\s|&<>]+)", seg)

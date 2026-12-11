@@ -21,6 +21,7 @@ vname, vcode, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 m = {"code": vcode, "version": vname, "apk": "https://8888-agquljzsz7k42vgoenj7qr6fim.instabox.tech/ZerotheBot.apk",
      "sha256": sha, "notes": ""}
 open("/tmp/apkserve/update.json", "w").write(json.dumps(m))
+open("/tmp/apkserve/release.json", "w").write(json.dumps({"version": vname, "code": vcode, "sha256": sha, "published_at": __import__('time').time()}))
 print("manifest:", json.dumps(m))
 PY
 

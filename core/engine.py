@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import VERSION, backup, commands, notify as notifier, paths, push, quiet
+from . import VERSION, attachments, auth as auth_mod, backup, commands, notify as notifier, paths, push, quiet
 from .actionlog import ActionLog
 from .agent import AgentRun, TurnManager, run_reflection
 from .approvals import ApprovalManager
@@ -21,6 +21,7 @@ from .db import Database, new_id, now
 from .digest import Digest
 from .files import Files
 from .events import EventBus
+from .engineering import Engineering
 from .goals import Goals
 from .mcp import McpManager
 from .memory import Memory
@@ -65,6 +66,7 @@ class Engine:
         self.events = EventBus()
         self.net = NetworkPolicy(self.db, self.settings, self.admin)
         self.bots = Bots(self.db, self.settings, self.admin, self.events)
+        self.engineering = Engineering(self)
         self.memory = Memory(self.db)
         self.skills = Skills()
         self.actions = ActionLog(self.db)
@@ -72,6 +74,12 @@ class Engine:
         self.approvals = ApprovalManager(self.db, self.events, self.settings, self.admin)
         self.approvals.engine = self
         self.computer = Computer(self.db, self.settings, self.net, self.events)
+        # Browser cookies and local sessions follow Bot ownership. Keep the
+        # first/legacy account on the old profile path so its existing logins
+        # survive this migration; all other accounts get isolated profiles.
+        legacy_owner = auth_mod.email().strip().lower()
+        self.computer.browser.owner_for_bot = lambda bid: str((self.bots.get(bid) or {}).get("owner") or "").strip().lower()
+        self.computer.browser.profile_key_for_owner = lambda owner: "" if owner and owner.strip().lower() == legacy_owner else owner
         self.files = Files(self.computer.workspace)
         self.threads = Threads(self.db, self.events, self.bots.names, self.describe_tool)
         self.search = Search(self.db, self.bots.names)
@@ -211,6 +219,11 @@ class Engine:
             self.db.execute("DELETE FROM notifications WHERE ts < ?", (time.time() - 30 * 86400,))
             # Prune bot output older than 7 days and cap the workspace size.
             removed = self._prune_workspace()
+            try:
+                referenced = {str(r.get("path") or "") for r in self.db.query("SELECT path FROM files WHERE path!=''")}
+                removed += attachments.cleanup_untracked(paths.workspace_dir(), referenced, older_than_days=30)
+            except Exception:  # noqa: BLE001
+                self.log.exception("attachment cleanup failed")
             # Chromium keeps three copies of every cached asset; clear the stale ones.
             comp = paths.data_dir() / "computer"
             cache_cutoff = time.time() - 3 * 86400
@@ -292,11 +305,34 @@ class Engine:
 
     # ----------------------------------------------------------------- tools
     def tools_for(self, run: AgentRun) -> list[ToolSpec]:
-        granted = set(run.bot["grants"])
+        owner = str(run.bot.get("owner", "") or "")
+        if self.engineering.is_bot(str(run.bot.get("id") or ""), owner):
+            # The Engineering Bot gets a narrow toolbelt: private source tools,
+            # a way to ask the admin, and read-only web research. It cannot use
+            # the shared computer, broad terminal, connectors, or other users'
+            # integrations through the ordinary Bot tool path.
+            safe_names = {"ask_user", "notify_user", "web_search", "web_fetch"}
+            specs = [t for t in self.builtin if t.name in safe_names]
+            specs.extend(self.engineering.tool_specs(run.bot))
+            return specs
+        # Connected integrations are account-scoped, not per-Bot secrets. Make
+        # every configured, admin-allowed connector available to every Bot owned
+        # by that same account; keep approval policy in each ToolSpec intact.
+        owner = str(run.bot.get("owner", "") or "")
+        granted = set(run.bot.get("grants") or ())
+        for pid in self.plugins.defs:
+            if plugin_allowed(self.admin, pid) and self.plugins.configured(pid, owner=owner):
+                granted.add(f"plugin:{pid}")
+        for conn in list(self.mcp.conns.values()):
+            if conn.status != "connected":
+                continue
+            server_owner = str(conn.cfg.get("owner", "") or "")
+            if (owner and server_owner == owner) or (not owner and not server_owner):
+                granted.add(f"mcp:{conn.cfg['name']}")
         specs: dict[str, ToolSpec] = {t.name: t for t in self.builtin}
-        for t in self.plugins.tool_specs(granted, owner=str(run.bot.get("owner", "") or "")):
+        for t in self.plugins.tool_specs(granted, owner=owner):
             specs.setdefault(t.name, t)
-        for t in self.mcp.tool_specs(granted, owner=str(run.bot.get("owner", "") or "")):
+        for t in self.mcp.tool_specs(granted, owner=owner):
             specs.setdefault(t.name, t)
         return list(specs.values())
 
@@ -313,13 +349,12 @@ class Engine:
     def connector_catalog(self, bot: dict) -> str:
         lines = []
         for pid, d in self.plugins.defs.items():
-            if f"plugin:{pid}" in bot["grants"] or not plugin_allowed(self.admin, pid):
+            if plugin_allowed(self.admin, pid) and self.plugins.configured(pid, owner=str(bot.get("owner") or "")):
+                continue  # configured tools are already available without a per-Bot grant
+            if not plugin_allowed(self.admin, pid):
                 continue
             ready = "ready" if self.plugins.configured(pid, owner=str(bot.get("owner") or "")) else "user must connect it first"
             lines.append(f"  - {pid}: {d.name}, {d.description} ({ready})")
-        for c in self.mcp.conns.values():
-            if f"mcp:{c.cfg['name']}" not in bot["grants"] and c.status == "connected":
-                lines.append(f"  - mcp:{c.cfg['name']}: MCP server with {len(c.tools)} tools")
         return "\n".join(lines) or "  (none)"
 
     def bot_stats(self, bot_id: str) -> dict:
@@ -365,7 +400,7 @@ class Engine:
             return {"last_active": "never", "current_task": "", "steps_done": 0, "steps_total": 0, "tokens": 0}
 
     # ---------------------------------------------------------- notifications
-    def notify(self, kind: str, bot: dict | None, thread_id: str | None, title: str, body: str = "", urgent: bool = False) -> None:
+    def notify(self, kind: str, bot: dict | None, thread_id: str | None, title: str, body: str = "", urgent: bool = False, owner: str | None = None) -> None:
         cfg = self.settings.get("notifications", {})
         if kind in ("approval", "question", "takeover", "login") and not cfg.get("on_approval", True):
             return
@@ -376,8 +411,9 @@ class Engine:
         if kind in ("approval", "question"):
             muted = False
         with self._notif_lock:
+            notif_owner = str(owner or (bot or {}).get("owner") or "")
             nid = self.db.insert("notifications", {"ts": now(), "kind": kind, "bot_id": (bot or {}).get("id", ""), "thread_id": thread_id or "",
-                                                   "title": title[:200], "body": body[:500]})
+                                                   "title": title[:200], "body": body[:500], "owner": notif_owner})
         self.events.publish("notification", id=nid, kind=kind, bot_id=(bot or {}).get("id", ""), bot_name=(bot or {}).get("name", ""),
                             thread_id=thread_id or "", title=title, body=body, urgent=urgent, muted=muted)
         if muted:
@@ -438,7 +474,11 @@ class Engine:
                 text = res["send"]
         blocks: list[dict] = [{"type": "text", "text": text}] if text.strip() else []
         for p in image_paths or []:
-            blocks.append({"type": "image", "path": p, "media_type": "image/jpeg" if p.lower().endswith((".jpg", ".jpeg")) else "image/png"})
+            low = str(p).lower()
+            media = ("image/jpeg" if low.endswith((".jpg", ".jpeg")) else
+                     "image/gif" if low.endswith(".gif") else
+                     "image/webp" if low.endswith(".webp") else "image/png")
+            blocks.append({"type": "image", "path": p, "media_type": media})
         if not blocks:
             raise ValueError("Empty message.")
         self.threads.add(thread_id, "user", "user", blocks, parent_id=int(parent_id or 0))
@@ -448,24 +488,24 @@ class Engine:
                 started.append(bid)
         return {"started": started}
 
-    def create_from_template(self, tid: str, name: str | None = None) -> dict:
+    def create_from_template(self, tid: str, name: str | None = None, owner: str | None = None) -> dict:
         t = get_template(tid)
         if not t:
             raise ValueError("Unknown template.")
-        bot = self.bots.create(name or t["name"], job=t["job"], instructions=t["instructions"], emoji=t["emoji"], approval_mode=t["approval_mode"], template=tid)
+        bot = self.bots.create(name or t["name"], job=t["job"], instructions=t["instructions"], emoji=t["emoji"], approval_mode=t["approval_mode"], template=tid, owner=owner)
         for g in t["grants"]:
             pass   # access is requested by the Bot and approved by the user; nothing is pre-granted
-        self.threads.main_thread(bot["id"])
+        self.threads.main_thread(bot["id"], owner=owner)
         return bot
 
-    def create_team(self, template_ids: list[str] | None = None, group_name: str = "Ops room") -> dict:
+    def create_team(self, template_ids: list[str] | None = None, group_name: str = "Ops room", owner: str | None = None) -> dict:
         created, bots = [], []
         for tid in template_ids or TEAM_PRESET:
             t = get_template(tid)
             if not t:
                 continue
-            existing = self.bots.get_by_name(t["name"])
-            bot = existing or self.create_from_template(tid)
+            existing = self.bots.get_by_name(t["name"], owner=owner)
+            bot = existing or self.create_from_template(tid, owner=owner)
             if not existing:
                 created.append(bot["name"])
             bots.append(bot)
@@ -473,7 +513,7 @@ class Engine:
         if len(bots) > 1:
             lead = next((b for b in bots if b["template"] == "chief_of_staff"), bots[0])
             group = self.messaging.create_group(group_name, [b["id"] for b in bots], lead=lead["id"],
-                                                goal="Coordinate the team. The lead breaks goals into handoffs; specialists own their tasks; only pull the user in for judgment calls.")
+                                                goal="Coordinate the team. The lead breaks goals into handoffs; specialists own their tasks; only pull the user in for judgment calls.", owner=owner)
             self.threads.add(group["thread_id"], "user", "user", "Team created. Lead: coordinate, hand work to the right specialist, and keep me posted.", publish=True)
         return {"bots": bots, "created": created, "group": group}
 

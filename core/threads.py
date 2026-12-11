@@ -76,7 +76,7 @@ class Threads:
     def get(self, tid: str, owner: str | None = None) -> dict | None:
         if owner is None:
             return self.db.one("SELECT * FROM threads WHERE id=?", (tid,))
-        return self.db.one("SELECT * FROM threads WHERE id=? AND (owner = ? OR owner = '')", (tid, owner))
+        return self.db.one("SELECT * FROM threads WHERE id=? AND owner=?", (tid, owner))
 
     def list_for_bot(self, bot_id: str, kinds: tuple[str, ...] = ("dm", "routine"),
                      owner: str | None = None) -> list[dict]:
@@ -84,14 +84,14 @@ class Threads:
         if owner is None:
             return self.db.query(f"SELECT * FROM threads WHERE bot_id=? AND kind IN ({marks}) AND archived=0 ORDER BY updated_at DESC",
                                  (bot_id, *kinds))
-        return self.db.query(f"SELECT * FROM threads WHERE bot_id=? AND (owner = ? OR owner = '') AND kind IN ({marks}) AND archived=0 "
+        return self.db.query(f"SELECT * FROM threads WHERE bot_id=? AND owner=? AND kind IN ({marks}) AND archived=0 "
                              "ORDER BY updated_at DESC", (bot_id, owner, *kinds))
 
     def main_thread(self, bot_id: str, owner: str | None = None) -> dict:
         if owner is None:
             t = self.db.one("SELECT * FROM threads WHERE bot_id=? AND kind='dm' AND archived=0 ORDER BY created_at LIMIT 1", (bot_id,))
         else:
-            t = self.db.one("SELECT * FROM threads WHERE bot_id=? AND kind='dm' AND (owner = ? OR owner = '') AND archived=0 "
+            t = self.db.one("SELECT * FROM threads WHERE bot_id=? AND kind='dm' AND owner=? AND archived=0 "
                             "ORDER BY created_at LIMIT 1", (bot_id, owner))
         return t or self.create(bot_id, "Main", owner=owner)
 

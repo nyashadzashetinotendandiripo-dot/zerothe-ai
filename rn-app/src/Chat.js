@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { View, Text, TextInput, Pressable, FlatList, StyleSheet, KeyboardAvoidingView, Platform, Image, ActivityIndicator, ScrollView, Clipboard, Alert, Linking, Animated, Easing } from 'react-native';
+import { View, Text, TextInput, Pressable, FlatList, StyleSheet, KeyboardAvoidingView, Platform, Image, ActivityIndicator, ScrollView, Alert, Linking, Animated, Easing } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { api, API_BASE, conf, agentMessages, threadExportText } from './session';
 import md from './md';
@@ -11,28 +11,36 @@ import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
+import * as Clipboard from 'expo-clipboard';
 
 // Chat theme: light default, dark toggle (feature 9).
 const C = {
-  light: { BG: '#F6F7FB', PANEL: '#EFF2F8', BUBBLE: '#FFFFFF', TEXT: '#0F172A', MUTED: '#6B7280', LINE: '#E5E9F2', ACCENT: '#2563EB' },
-  dark:  { BG: '#0a0a0a', PANEL: '#121212', BUBBLE: '#2b2b2b', TEXT: '#ececec', MUTED: '#8f8f8f', LINE: '#1f1f1f', ACCENT: '#ffffff' },
+  light: { BG: '#F6F7FB', PANEL: '#EFF2F8', BUBBLE: '#FFFFFF', CARD: '#FFFFFF', TEXT: '#0F172A', MUTED: '#6B7280', LINE: '#E5E9F2', ACCENT: '#2563EB', OFF: '#D7DEEB', SOFT: '#EAF0FF', BORDER: '#C9D8FF' },
+  dark:  { BG: '#0B1120', PANEL: '#151E31', BUBBLE: '#1A2437', CARD: '#141C2B', TEXT: '#E8EDF7', MUTED: '#94A3B8', LINE: '#2A3549', ACCENT: '#7DA2FF', OFF: '#334155', SOFT: '#1E2A42', BORDER: '#2C3B57' },
 };
 // Status ink (fixed, both palettes): online green, working blue, attention amber, error red.
 const ST_OK = '#16A34A', ST_WORK = '#2563EB', ST_WARN = '#D97706', ST_BAD = '#E5484D';
 // Module constants must not reference the component's `theme` state from any
-// place inline (module scope) — use the light palette here. Otherwise the
+// place inline (module scope) â€” use the light palette here. Otherwise the
 // bundle crashes at require time: ReferenceError: Property 'theme' doesn't exist.
-const themeKey = 'light';
+// The palette is mutable so the in-chat theme toggle can repaint the screen.
+// Every binding below is re-assigned by applyTheme(), and the stylesheet is
+// rebuilt so surfaces (cards, bubbles, composer) follow the theme too.
+let themeKey = 'light';
 const t = (key) => C[themeKey][key];
-const BG = t('BG');
-const PANEL = t('PANEL');
-const BUBBLE = t('BUBBLE');
-const TEXT = t('TEXT');
-const MUTED = t('MUTED');
-const LINE = t('LINE');
-const ACCENT = t('ACCENT');
+let BG = t('BG');
+let PANEL = t('PANEL');
+let BUBBLE = t('BUBBLE');
+let CARD = t('CARD');
+let TEXT = t('TEXT');
+let MUTED = t('MUTED');
+let LINE = t('LINE');
+let ACCENT = t('ACCENT');
+let OFF = t('OFF');
+let SOFT = t('SOFT');
+let BORDER = t('BORDER');
 
-function AnsRow({ onSend, placeholder }) {
+function AnsRow({ onSend, placeholder, secure = false }) {
   const [v, setV] = useState('');
   const go = () => { const t = v.trim(); if (t) { onSend(t); setV(''); } };
   return (
@@ -45,6 +53,8 @@ function AnsRow({ onSend, placeholder }) {
         style={st.ansIn}
         autoCapitalize="none"
         autoCorrect={false}
+        secureTextEntry={secure}
+        accessibilityHint={secure ? 'This value is hidden and sent once for the current action.' : undefined}
         returnKeyType="send"
         onSubmitEditing={go}
       />
@@ -69,6 +79,8 @@ function _fmtSize(n) {
   return n.toFixed(2) + ' TB';
 }
 
+const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+
 function parseDate(it) {
   const v = it && it.ts;
   if (v == null) return null;
@@ -82,23 +94,53 @@ function parseDate(it) {
   return isNaN(d.getTime()) ? null : d;
 }
 
-const REACTS = ['👍', '❤️', '🎉', '😄', '🚀', '👀'];
+const REACTS = ['ðŸ‘', 'â¤ï¸', 'ðŸŽ‰', 'ðŸ˜„', 'ðŸš€', 'ðŸ‘€'];
 
-// Replies should read as raw text: strip decorative rules, heading hashes and
-// runaway blank lines that models add on their own. Keeps lists, links and code.
+// extra separators and blank lines while leaving Markdown headings for the renderer.
 function plainText(src) {
   const clean = (part) => {
     let t = part;
     t = t.replace(/^[ \t]*([-*_])\1{2,}[ \t]*$/gm, '');        // ---, ***, ___ rules
-    t = t.replace(/^[ \t]{0,3}#{1,6}[ \t]*/gm, '');            // ### heading hashes
     t = t.replace(/^[ \t]*>[ \t]?/gm, '');                     // block quotes
     t = t.replace(/[ \t]+$/gm, '');                            // trailing spaces
     t = t.replace(/\n{3,}/g, '\n\n');                          // extra blank lines
     return t;
   };
   const parts = String(src == null ? '' : src).split(/```/);
-  // Odd segments are fenced code — leave them byte-for-byte alone.
+  // Odd segments are fenced code â€” leave them byte-for-byte alone.
   return parts.map((p, i) => (i % 2 ? '```' + p + '```' : clean(p))).join('').trim();
+}
+
+// If a model forgets a UI block while explicitly asking the user to choose,
+// turn its short bullet choices into safe, ordinary chat replies automatically.
+function suggestedReplies(src) {
+  const text = uiPlain(String(src || '')).trim();
+  if (!text || !/(\?|choose|pick one|which option|which would|would you prefer|select one|reply with|tell me which)/i.test(text)) return [];
+  const lines = text.split(/\r?\n/).map((line) => line.trim());
+  const options = lines.map((line) => line.replace(/^(?:[-*â€¢]|\d+[.)])\s+/, '').replace(/[.!?]+$/, '').trim())
+    .filter((line, i) => line && line !== lines[i] && line.length <= 100 && !/^https?:\/\//i.test(line));
+  if (options.length) return [...new Set(options)].slice(0, 4).map((label) => ({ label, reply: label }));
+
+  // Turn natural either/or questions into taps too. This gives users a clear
+  // next step when a provider asks in prose and forgets to emit a ui block.
+  const eitherOr = text.match(/\b(?:want me to|would you like me to|do you want me to|should i|choose|pick)\s+(.+?)\s*,?\s+or\s+(.+?)(?:\?|$)/i);
+  if (eitherOr) {
+    const first = eitherOr[1].replace(/[.!?]+$/, '').trim();
+    const other = eitherOr[2].replace(/[.!?]+$/, '').trim();
+    const firstLabel = first ? first.charAt(0).toUpperCase() + first.slice(1) : '';
+    const secondLabel = /specific|something else|another request|different task/i.test(other)
+      ? 'I have a specific request'
+      : (other ? other.charAt(0).toUpperCase() + other.slice(1) : '');
+    return [firstLabel, secondLabel].filter((label) => label && label.length <= 80).map((label) => ({ label, reply: label }));
+  }
+
+  const yesNo = text.match(/\b(?:want me to|would you like me to|do you want me to|should i)\s+(.+?)\?/i);
+  if (yesNo && yesNo[1].length <= 70) {
+    const action = yesNo[1].replace(/[.!?]+$/, '').trim();
+    const label = action.charAt(0).toUpperCase() + action.slice(1);
+    return [{ label: 'Yes, ' + label, reply: 'Yes, ' + action }, { label: 'No, thanks', reply: 'No, thanks' }];
+  }
+  return [];
 }
 
 // Living backdrop: two slow aurora glows over near-black. Cheap (native driver),
@@ -135,9 +177,10 @@ function ChatBackdrop() {
 const TOOL_GLYPH = { running: 'running', ok: 'done', error: 'error', denied: 'denied', blocked: 'blocked' };
 
 // One assistant message can carry several rows (the text plus each tool call), and
-// they share the message id — so identity needs the type and the tool call id.
+// they share the message id â€” so identity needs the type and the tool call id.
 // Never index-based: keys must stay stable across polls or the list re-mounts.
 const asText = (v) => (v == null ? '' : (typeof v === 'string' ? v : (typeof v === 'number' ? String(v) : '')));
+const visibleMessageText = (v) => asText(v).replace(/\s*<untrusted_attachment>[\s\S]*?<\/untrusted_attachment>\s*/g, '\n').trim();
 const asList = (v) => (Array.isArray(v) ? v : []);
 const keyOf = (i) => asText(i && i.id) + '|' + asText(i && i.type) + '|' + asText(i && i.call_id);
 
@@ -155,13 +198,13 @@ class ChatBoundary extends React.Component {
     if (this.state.err) {
       return (
         <View style={{ flex: 1, backgroundColor: BG, alignItems: 'center', justifyContent: 'center', padding: 26, gap: 10 }}>
-          <Text style={{ fontSize: 34 }}>🛠</Text>
+          <Icon name="wrench" size={34} color={C.muted} />
           <Text style={{ color: TEXT, fontSize: 17, fontWeight: '800' }}>This chat hit a snag</Text>
           <Text style={{ color: MUTED, fontSize: 13, textAlign: 'center' }}>{String((this.state.err && this.state.err.message) || 'Unknown error')}</Text>
           <Pressable onPress={() => this.setState({ err: null })} style={{ backgroundColor: '#00a884', borderRadius: 999, paddingHorizontal: 22, paddingVertical: 11, marginTop: 6 }}>
             <Text style={{ color: '#fff', fontWeight: '800' }}>Reload the chat</Text>
           </Pressable>
-          <Text style={{ color: MUTED, fontSize: 11.5, textAlign: 'center' }}>Your Bots keep running on the server — nothing was lost.</Text>
+          <Text style={{ color: MUTED, fontSize: 11.5, textAlign: 'center' }}>Your Bots keep running on the server â€” nothing was lost.</Text>
         </View>
       );
     }
@@ -169,16 +212,26 @@ class ChatBoundary extends React.Component {
   }
 }
 
-function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, onEvent, onMenu, modalOpenRef, onNewChat, onThreadsRefresh }) {
+function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: propsBotName, onSwitch, onBack, onEvent, onMenu, modalOpenRef, onNewChat, onThreadsRefresh }) {
   const ins = useSafeAreaInsets();
+  // The app passes the active bot separately from the minimal thread object.
+  // Keep one authoritative ID for browser takeover and screen input requests.
+  const activeBotId = asText(botId || (thread && (thread.botId || thread.bot_id)) || '');
+  const [approvalModeLocal, setApprovalModeLocal] = useState(approvalMode);
+  useEffect(() => { setApprovalModeLocal(approvalMode || 'ask'); }, [botId, approvalMode]);
   const [items, setItems] = useState([]);
   const [apps, setApps] = useState([]);              // pending approvals on this thread
+  const [accessSelection, setAccessSelection] = useState({});
   const [streams, setStreams] = useState({});        // stream_id -> accumulated text
   const [busy, setBusy] = useState(null);            // {status, steps}
   const [replyTo, setReplyTo] = useState(null);
   const [pick, setPick] = useState(null);            // bubble long-pressed for react/reply
   const [quickActions, setQuickActions] = useState(null);  // {item, x, y} for quick-action menu
   const [text, setText] = useState('');
+  const composerRef = useRef(null);
+  const sendLockRef = useRef(false);
+  const failedRequestRef = useRef(null);
+  const [spaceSaving, setSpaceSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [liveFull, setLiveFull] = useState(false);
   const [liveUrl, setLiveUrl] = useState('');
@@ -207,6 +260,9 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   const [renVal, setRenVal] = useState('');
   const [expBusy, setExpBusy] = useState(false);     // export/share in flight
   const [err, setErr] = useState('');
+  const [turnFailed, setTurnFailed] = useState(false);
+  const [deletePending, setDeletePending] = useState(false);
+  const deleteTimerRef = useRef(null);
   const [attachments, setAttachments] = useState([]);
   const listRef = useRef(null);
   const liveRef = useRef(null);
@@ -216,6 +272,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   const atBottom = useRef(true);        // only auto-scroll when the user is already at the bottom
   // ---- new frontend feature state ----
   const [theme, setTheme] = useState('light');   // 'light' | 'dark'
+  const pickTheme = (next) => { applyTheme(next); setTheme(next); };
   const [online, setOnline] = useState(true);    // SSE / poll connection state
   const [notifCount, setNotifCount] = useState(0); // unread notification count
   const [chatSearch, setChatSearch] = useState(''); // filter messages in this thread
@@ -225,12 +282,21 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   const [proactiveLoaded, setProactiveLoaded] = useState(false);
   // Tell the hardware back button to close open sheets/modals instead of quitting.
   useEffect(() => {
-    const open = !!histOpen || !!pick || !!attachOpen || liveFull || browserOpen;
-    if (modalOpenRef) modalOpenRef.current = open;
+    if (!modalOpenRef) return;
+    // BackHandler must invoke the actual dismiss action. A boolean only consumed
+    // the hardware event and left the overlay visible, making Back feel stuck.
+    if (browserOpen) modalOpenRef.current = stopBrowserScreen;
+    else if (liveFull) modalOpenRef.current = closeLive;
+    else if (attachOpen) modalOpenRef.current = () => setAttachOpen(false);
+    else if (histOpen) modalOpenRef.current = () => setHistOpen(false);
+    else if (pick) modalOpenRef.current = () => setPick(null);
+    else modalOpenRef.current = false;
+    return () => { if (modalOpenRef.current) modalOpenRef.current = false; };
   }, [histOpen, pick, attachOpen, liveFull, browserOpen, modalOpenRef]);
   useEffect(() => {
     return () => {
       if (browserPoll.current) { clearInterval(browserPoll.current); browserPoll.current = null; }
+      if (deleteTimerRef.current) { clearTimeout(deleteTimerRef.current); deleteTimerRef.current = null; }
     };
   }, []);
   // scrollToEnd can throw when the list has no rows yet (or is mid-measure), and
@@ -268,7 +334,9 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     const running = !!(d && d.running && d.running.length);
     if (!running) setStreams({});
     const next = running ? 'running' : ((asList(d && d.approvals).length) ? 'waiting_approval' : null);
-    setBusy((prev) => ((prev && prev.status === next) ? prev : (next ? { status: next } : null)));
+    const nextBusy = next ? { status: next } : null;
+    busyRef.current = nextBusy;
+    setBusy((prev) => ((prev && prev.status === next) ? prev : nextBusy));
     setErr('');
   }, []);
 
@@ -277,7 +345,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
       const d = await api('/api/threads/' + thread.id, { timeout: 15000 });
       apply(d, !!quiet);
     } catch (e) {
-      // Keep the screen usable even if the first load is slow — polling will
+      // Keep the screen usable even if the first load is slow â€” polling will
       // retry automatically, so "stuck on loading" never happens.
       noteOnce('load', 'net', e, 'thread ' + thread.id);
       if (!quiet) setErr(String(e.message || e));
@@ -288,6 +356,15 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   // Show cached items immediately if available (from SSE delta), then load fresh.
   useEffect(() => {
     let cancelled = false;
+    // Reset conversation-scoped state before loading a different thread. Without
+    // this, the previous Bot's execution card/approvals briefly survive a switch.
+    setLoading(true);
+    setItems([]);
+    setApps([]);
+    setStreams({});
+      busyRef.current = null;
+    setBusy(null);
+    setErr('');
     (async () => {
       // First, try a fast load with a short timeout so the screen isn't blank.
       try {
@@ -343,7 +420,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
 
   // Safety net: the phone's SSE can be blocked by a proxy or killed by the OS, and
   // then the answer never appeared while the screen kept saying "working". Poll the
-  // thread as well — every 1.5 s while a turn runs (or just after you send), then
+  // thread as well â€” every 1.5 s while a turn runs (or just after you send), then
   // back off to 15 s when idle: SSE already pushes live updates, so a fast idle
   // poll only burned battery and server time.
   useEffect(() => {
@@ -396,7 +473,13 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
       // uncaught and used to close the app. Keep it contained.
       try {
         if (!ev || typeof ev !== 'object') return;
-        if (ev.thread_id && ev.thread_id !== thread.id) return;
+        const eventThread = ev.thread_id == null ? '' : String(ev.thread_id);
+        const eventBot = ev.bot_id == null ? '' : String(ev.bot_id);
+        const threadScoped = ['message', 'delta', 'delta_reset', 'turn'].includes(String(ev.type || ''));
+        if (eventThread && eventThread !== String(thread.id)) return;
+        if (eventBot && activeBotId && eventBot !== String(activeBotId)) return;
+        // Never let an unscoped stream/turn update change this chat's execution UI.
+        if (threadScoped && !eventThread) return;
         if (ev.type === 'message' && Array.isArray(ev.items)) {
           setItems((prev) => {
             const known = new Set(prev.map(keyOf));
@@ -409,20 +492,20 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
         } else if (ev.type === 'delta_reset') {
           setStreams((s) => { const o = { ...s }; delete o[ev.stream_id]; return o; });
         } else if (ev.type === 'turn') {
-          if (['done', 'stopped', 'error', 'limit', 'skipped'].includes(ev.status)) { setBusy(null); loadWithConn(); }
-          else setBusy({ status: ev.status, steps: ev.steps });
+          if (['done', 'stopped', 'error', 'limit', 'skipped'].includes(ev.status)) { busyRef.current = null; setBusy(null); setTurnFailed(['error','limit','skipped'].includes(ev.status)); loadWithConn(); }
+          else { const next = { status: ev.status, steps: ev.steps }; busyRef.current = next; setBusy(next); }
         }
       } catch (e) {
         note('event', e, 'chat event ' + asText(ev && ev.type));
       }
     };
     return () => { onEvent.current = null; };
-  }, [thread.id, load]);
+  }, [thread.id, activeBotId, load]);
 
   const pickImage = async () => {
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images', 'videos'],
+        mediaTypes: ['images'],
         allowsMultipleSelection: true,
         maxResults: 5,
         quality: 0.7,
@@ -432,17 +515,33 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
         let failed = 0;
         for (const a of result.assets) {
           try {
+            const meta = await FileSystem.getInfoAsync(a.uri);
+            if (meta && meta.size > MAX_ATTACHMENT_BYTES) throw new Error('Each attachment must be 12 MB or smaller.');
             const b64 = await FileSystem.readAsStringAsync(a.uri, { encoding: FileSystem.EncodingType.Base64 });
             next.push({ data: b64, type: a.mimeType || 'image/jpeg', name: a.fileName || 'file' });
           } catch (e) { failed += 1; note('upload', e, 'read attachment'); }
         }
-        if (next.length) setAttachments((prev) => [...prev, ...next]);
+        if (next.length) setAttachments((prev) => [...prev, ...next].slice(0, 6));
         if (failed) Alert.alert('Could not add file', failed + ' file(s) could not be read. Try a different file.');
       }
     } catch (e) {
       note('upload', e, 'image picker');
       Alert.alert('Could not open files', (e && e.message) || 'The file picker failed to open.');
     }
+  };
+
+  const captureImage = async () => {
+    try {
+      const permission = await ImagePicker.requestCameraPermissionsAsync();
+      if (!permission.granted) { Alert.alert('Camera permission needed', 'Allow camera access to attach a photo.'); return; }
+      const result = await ImagePicker.launchCameraAsync({ quality: 0.65, allowsEditing: false });
+      if (result.canceled || !result.assets?.length) return;
+      const a = result.assets[0];
+      const meta = await FileSystem.getInfoAsync(a.uri);
+      if (meta && meta.size > MAX_ATTACHMENT_BYTES) throw new Error('The photo must be 12 MB or smaller.');
+      const b64 = await FileSystem.readAsStringAsync(a.uri, { encoding: FileSystem.EncodingType.Base64 });
+      setAttachments((prev) => [...prev, { data: b64, type: a.mimeType || 'image/jpeg', name: 'camera-photo.jpg' }].slice(0, 6));
+    } catch (e) { note('upload', e, 'camera'); Alert.alert('Could not capture photo', String(e?.message || e)); }
   };
 
   const pickFile = async () => {
@@ -457,11 +556,13 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
       let failed = 0;
       for (const a of result.assets) {
         try {
+          const meta = await FileSystem.getInfoAsync(a.uri);
+          if (meta && meta.size > MAX_ATTACHMENT_BYTES) throw new Error('Each attachment must be 12 MB or smaller.');
           const b64 = await FileSystem.readAsStringAsync(a.uri, { encoding: FileSystem.EncodingType.Base64 });
           next.push({ data: b64, type: a.mimeType || 'application/octet-stream', name: a.name || 'file' });
         } catch (e) { failed += 1; note('upload', e, 'read file'); }
       }
-      if (next.length) setAttachments((prev) => [...prev, ...next]);
+      if (next.length) setAttachments((prev) => [...prev, ...next].slice(0, 6));
       if (failed) Alert.alert('Could not add file', failed + ' file(s) could not be read. Try a different file.');
     } catch (e) {
       note('upload', e, 'document picker');
@@ -469,54 +570,127 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     }
   };
 
-  const send = async () => {
-    const t = text.trim();
-    if (!t && !attachments.length) return;
-    if (!thread?.id) return;
-    // Feature 12: scheduled send — if a time is set and we haven't reached it,
-    // stash the message and fire again at the scheduled time.
-    if (schedTime && Date.now() < schedTime) {
-      const tmp = 'tmp' + Date.now() + Math.random().toString(36).slice(2, 6);
-      setItems((prev) => [...prev, { id: tmp, type: 'user', text: t, ts: Date.now() / 1000, pending: true, scheduled: true }]);
-      const delay = schedTime - Date.now();
-      setTimeout(() => {
-        setItems((prev) => prev.filter((i) => i.id !== tmp));
-        send();
-      }, delay);
-      setText(''); setAttachments([]); setSchedTime(null);
+  const send = async (widgetText, retryRequestId = '') => {
+    const fromWidget = typeof widgetText === 'string';
+    const t = fromWidget ? widgetText.trim() : text.trim();
+    if (!t && (!attachments.length || fromWidget)) return;
+    if (!fromWidget && attachments.length > 6) {
+      Alert.alert('Too many attachments', 'A message can contain up to 6 files.');
       return;
     }
+    if (!fromWidget) {
+      const bytes = attachments.reduce((sum, a) => sum + Math.floor(String(a.data || '').length * 0.75), 0);
+      if (bytes > 48 * 1024 * 1024) {
+        Alert.alert('Attachments are too large', 'Keep the combined attachments under 48 MB.');
+        return;
+      }
+    }
+    if (!thread?.id || sendLockRef.current || busyRef.current) return;
+    // Feature 12: scheduled send â€” if a time is set and we haven't reached it,
+    // stash the message and fire again at the scheduled time.
+    if (!fromWidget && schedTime && Date.now() < schedTime) {
+      try {
+        await api('/api/threads/' + thread.id + '/schedule', { method: 'POST', body: JSON.stringify({ text: t, run_at: schedTime / 1000 }) });
+        setText(''); setAttachments([]); setSchedTime(null);
+        Alert.alert('Scheduled', 'The backend will send this message even if the app is closed.');
+      } catch (e) { Alert.alert('Could not schedule', String(e?.message || e)); }
+      return;
+    }
+    sendLockRef.current = true;
+    const requestId = retryRequestId || ('msg-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
     const pid = replyTo ? replyTo.id : 0;
     const snapshot = t;
+    setTurnFailed(false);
     breadcrumb('send', snapshot.slice(0, 80));
-    setText(''); setReplyTo(null); setErr('');
+    if (!fromWidget) setText('');
+    setReplyTo(null); setErr('');
     fastRef.current = Date.now() + 120000;     // poll fast until the answer lands
-    setBusy({ status: 'running' });            // show "working" at once, start fast polling
+    busyRef.current = { status: 'running' };
+    setBusy(busyRef.current);                   // show "working" at once, start fast polling
     // Show the message immediately (WhatsApp does), then replace it with the
     // server's row as soon as the POST returns or a poll sees it.
     const tmp = 'tmp' + Date.now() + Math.random().toString(36).slice(2, 6);
-    setItems((prev) => [...prev, { id: tmp, type: 'user', text: snapshot, ts: Date.now() / 1000, pending: true }]);
+    setItems((prev) => [...prev, { id: tmp, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }]);
     try {
       // The POST is the one call that must not hang: a stuck request used to
       // leave the bubble saying "sending" with no way out.
-      await api('/api/threads/' + thread.id + '/messages', { method: 'POST', timeout: 60000, body: JSON.stringify({ text: snapshot, images: attachments.map((a) => ({ data: a.data, type: a.type, name: a.name })), parent_id: pid }) });
+      await api('/api/threads/' + thread.id + '/messages', { method: 'POST', timeout: 60000, body: JSON.stringify({ request_id: requestId, text: snapshot, images: fromWidget ? [] : attachments.map((a) => ({ data: a.data, type: a.type, name: a.name })), parent_id: pid }) });
+      failedRequestRef.current = null;
+      sendLockRef.current = false;
       breadcrumb('send:ok', snapshot.slice(0, 40));
       await loadWithConn();
-      setAttachments([]);                            // show it immediately even if SSE lags
+      if (!fromWidget) setAttachments([]);            // keep draft attachments when a widget is used
     } catch (e) {
+      sendLockRef.current = false;
+      busyRef.current = null;
       breadcrumb('send:fail', String(e && e.message || e));
       note('send', e, 'thread ' + thread.id);
       setText(snapshot);                       // never lose the message
       setBusy(null);
       setErr(String(e.message || e));
+      failedRequestRef.current = { requestId, text: snapshot };
       setItems((prev) => prev.filter((i) => i.id !== tmp));
     }
+  };
+
+  const copyMessage = async (value) => {
+    try {
+      await Clipboard.setStringAsync(plainText(uiPlain(asText(value))));
+      Alert.alert('Copied', 'Message copied to the clipboard.');
+    } catch (e) {
+      Alert.alert('Could not copy', String(e && e.message || e));
+    }
+  };
+  const editPrompt = (value) => {
+    setText(asText(value));
+    setTimeout(() => composerRef.current && composerRef.current.focus(), 100);
+  };
+
+  const deleteConversation = async () => {
+    try {
+      await api('/api/threads/' + thread.id, { method: 'DELETE' });
+      setItems([]); setStreams({}); setApps([]); setErr('');
+      setText(''); setAttachments([]); setReplyTo(null);
+      busyRef.current = null; setBusy(null); setTurnFailed(false);
+      if (!activeBotId) { if (onThreadsRefresh) await onThreadsRefresh(); onBack(); return; }
+      if (onNewChat) { onNewChat(); return; }
+      let rows = [];
+      try { rows = await api('/api/bots/' + encodeURIComponent(activeBotId) + '/threads'); } catch (e) { /* create a new chat below */ }
+      if (onThreadsRefresh) await onThreadsRefresh();
+      const main = rows.find((row) => row.main) || rows[0];
+      if (main && main.id) onSwitch(main.id);
+      else if (onNewChat) onNewChat();
+      else onBack();
+    } catch (e) {
+      Alert.alert('Could not delete', String(e.message || e));
+    }
+  };
+
+  // Delay the destructive request briefly so an accidental tap can be undone.
+  const queueDeleteConversation = () => {
+    if (deletePending) return;
+    setDeletePending(true);
+    deleteTimerRef.current = setTimeout(async () => {
+      deleteTimerRef.current = null;
+      setDeletePending(false);
+      await deleteConversation();
+    }, 5000);
+  };
+  const undoDeleteConversation = () => {
+    if (deleteTimerRef.current) clearTimeout(deleteTimerRef.current);
+    deleteTimerRef.current = null;
+    setDeletePending(false);
   };
 
   // Download URL for a workspace file (uses the same auth token as the API).
   const fileUrl = (p) => {
     const { base, token } = conf();
     return base + '/api/computer/file?path=' + encodeURIComponent(p) + '&download=1&token=' + encodeURIComponent(token || '');
+  };
+
+  const shotUrl = (name) => {
+    const { base, token } = conf();
+    return base + '/api/files/shots/' + encodeURIComponent(String(name || '')) + '?token=' + encodeURIComponent(token || '');
   };
 
   // A file attachment row with an icon and a download button.
@@ -526,9 +700,11 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     const kind = isImage ? 'image'
       : /\.pdf$/.test((f && f.name || '').toLowerCase()) ? 'pdf'
       : /\.docx$/.test((f && f.name || '').toLowerCase()) ? 'docx'
+      : /\.(xlsx|xlsm)$/.test((f && f.name || '').toLowerCase()) ? 'spreadsheet'
+      : /\.pptx$/.test((f && f.name || '').toLowerCase()) ? 'presentation'
       : /\.(txt|md|csv|json|log|py|xml|html|yaml|yml)$/.test((f && f.name || '').toLowerCase()) || mime.startsWith('text/') ? 'text'
       : 'binary';
-    const icon = kind === 'image' ? '🖼' : kind === 'pdf' ? '📕' : kind === 'docx' ? '📘' : kind === 'text' ? '📄' : '📦';
+    const icon = kind === 'image' ? 'image' : kind === 'pdf' ? 'doc' : kind === 'docx' ? 'doc' : kind === 'text' ? 'file' : 'file';
     return (
       <Pressable onPress={() => {
         const { base, token } = conf();
@@ -541,13 +717,13 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
         });
         setAttachOpen(false);
       }} style={st.fileRow}>
-        <View style={st.fileIc}>{icon}</View>
+        <View style={st.fileIc}><Icon name={icon} size={17} color={MUTED} /></View>
         <View style={{ flex: 1 }}>
           <Text style={st.fileName} numberOfLines={1}>{asText(f && f.name) || 'file'}</Text>
           <Text style={st.fileSize}>{f && f.size ? _fmtSize(f.size) : ''}</Text>
         </View>
         <Pressable onPress={(e) => { e.stopPropagation(); Linking.openURL(fileUrl(f && f.path)).catch(() => {}) }} style={st.fileBtn}>
-          <Text style={st.fileBtnT}>↓</Text>
+          <Text style={st.fileBtnT}>â†“</Text>
         </Pressable>
       </Pressable>
     );
@@ -556,6 +732,16 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   const stop = async () => {
     try { await api('/api/threads/' + thread.id + '/stop', { method: 'POST', body: '{}' }); } catch (e) { /* already done */ }
     setTimeout(() => loadWithConn(), 600);
+  };
+  const retryLastTurn = () => {
+    if (failedRequestRef.current) {
+      const retry = failedRequestRef.current;
+      failedRequestRef.current = null;
+      send(retry.text, retry.requestId);
+      return;
+    }
+    const lastUser = [...items].reverse().find((item) => item && item.type === 'user' && !item.pending && String(item.text || '').trim());
+    if (lastUser) send(visibleMessageText(lastUser.text), lastUser.requestId || '');
   };
 
   // ---- history drawer: rename + export + new chat -------------------------
@@ -618,7 +804,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   // instead of the machine's X-desktop VNC stream, so taps land inside the Bot's browser tab.
   const browserUrl = () => {
     const { base, token } = conf();
-    return base + '/api/bots/' + encodeURIComponent(thread && (thread.botId || thread.bot_id || '') || '') + '/screen.jpg?q=55&token=' + encodeURIComponent(token || '') + '&t=' + Date.now();
+    return base + '/api/bots/' + encodeURIComponent(activeBotId) + '/screen.jpg?q=55&token=' + encodeURIComponent(token || '') + '&t=' + Date.now();
   };
   const fetchBrowserShot = async () => {
     try {
@@ -632,10 +818,11 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     } catch (e) { setBrowserErr(String(e.message || e)); }
   };
   const startBrowserScreen = async () => {
+    if (!activeBotId) { setBrowserErr('This conversation is not linked to a bot.'); return; }
     setBrowserErr('');
     setControlling(true);
     try {
-      await api('/api/bots/' + encodeURIComponent(thread && (thread.botId || thread.bot_id || '')) + '/takeover', {
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', {
         method: 'POST', body: JSON.stringify({ action: 'start' })
       });
     } catch (e) {
@@ -649,7 +836,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     setBrowserOpen(false);
     if (browserPoll.current) { clearInterval(browserPoll.current); browserPoll.current = null; }
     try {
-      await api('/api/bots/' + encodeURIComponent(thread && (thread.botId || thread.bot_id || '')) + '/takeover', {
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', {
         method: 'POST', body: JSON.stringify({ action: 'handback' })
       });
     } catch (e) { /* best effort */ }
@@ -663,12 +850,12 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     const x = Math.round((e.nativeEvent.locationX - offX) / sc);
     const y = Math.round((e.nativeEvent.locationY - offY) / sc);
     if (x < 0 || y < 0 || x >= browserW || y >= browserH) return;
-    api('/api/bots/' + encodeURIComponent(thread && (thread.botId || thread.bot_id || '')) + '/screen/input', {
+    api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', {
       method: 'POST', body: JSON.stringify({ type: 'click', x, y, button: 'left', count: 1 })
     }).catch(() => {});
   };
   const onBrowserScroll = (g) => {
-    api('/api/bots/' + encodeURIComponent(thread && (thread.botId || thread.bot_id || '')) + '/screen/input', {
+    api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', {
       method: 'POST', body: JSON.stringify({ type: 'scroll', x: 640, y: 400, dx: 0, dy: g && (g.translationY || 0) * 2 })
     }).catch(() => {});
   };
@@ -695,7 +882,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     try {
       if (liveRef.current) {
         // CSS zoom (not transform) so the VNC client's own click/pointer mapping
-        // stays valid at reduced zoom — transform:scale() makes taps land wrong.
+        // stays valid at reduced zoom â€” transform:scale() makes taps land wrong.
         liveRef.current.injectJavaScript(
           "(function(){var b=document.body;if(!b)return;b.style.transform='';b.style.transformOrigin='';"
           + "b.style.width='';b.style.height='';b.style.zoom=" + z + ";})();true;");
@@ -703,13 +890,53 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     } catch (e) { /* view not ready yet */ }
   };
   const react = async (mid, emoji) => { try { await api('/api/messages/' + mid + '/reactions', { method: 'POST', body: JSON.stringify({ emoji, author: 'user' }) }); loadWithConn(); } catch (e) { /* ignore */ } };
-  const decide = async (a, approve, remember, answer) => {
+  const decide = async (a, approve, remember, answer, fullAccess = false) => {
+    const previous = apps;
     setApps((cur) => cur.filter((x) => x.id !== a.id));
-    const body = { approve, remember };
+    const body = { approve, remember, full_access: !!fullAccess };
     if (answer) body.answer = answer;
-    try { await api('/api/approvals/' + a.id + '/decide', { method: 'POST', body: JSON.stringify(body) }); } catch (e) { /* ignore */ }
+    try { await api('/api/approvals/' + a.id + '/decide', { method: 'POST', body: JSON.stringify(body) }); }
+    catch (e) { setApps(previous); Alert.alert('Approval was not saved', String(e.message || e)); }
     loadWithConn();
   };
+  const toggleAccessResource = (approvalId, resource, selected) => {
+    setAccessSelection((prev) => {
+      const cur = Array.isArray(prev[approvalId]) ? prev[approvalId] : [];
+      const next = selected ? cur.filter((x) => x !== resource) : [...cur, resource];
+      return { ...prev, [approvalId]: next };
+    });
+  };
+  const saveSpace = async (app) => {
+    if (spaceSaving) return;
+    setSpaceSaving(true);
+    try {
+      await api('/api/spaces', { method: 'POST', body: JSON.stringify({
+        title: app.title || 'Saved Space', description: app.description || '',
+        components: Array.isArray(app.components) ? app.components : [],
+        bot_id: activeBotId, thread_id: thread.id, pinned: true,
+      }) });
+      Alert.alert('Space saved', 'It is pinned in your Spaces list and can be reopened from the app menu.');
+    } catch (e) { Alert.alert('Could not save Space', String(e.message || e)); }
+    finally { setSpaceSaving(false); }
+  };
+  const changeFullAccess = (enable) => Alert.alert(enable ? 'Enable Full Access?' : 'Turn off Full Access?',
+    enable
+      ? 'This bot will stop asking for routine approvals. Protected actions such as purchases or logins, and untrusted or tainted turns, can still require approval.'
+      : 'This bot will return to asking before actions that require approval.',
+    [
+      { text: 'Cancel', style: 'cancel' },
+      { text: enable ? 'Enable' : 'Turn off', style: enable ? 'destructive' : 'default', onPress: async () => {
+        try {
+          await api('/api/bots/' + encodeURIComponent(botId) , { method: 'PUT', body: JSON.stringify({ approval_mode: enable ? 'full_access' : 'ask' }) });
+          setApprovalModeLocal(enable ? 'full_access' : 'ask');
+          Alert.alert('Approval mode updated', enable ? 'Full Access is on for ' + botName + '.' : 'Ask mode is back on for ' + botName + '.');
+        } catch (e) { Alert.alert('Could not update approval mode', String(e.message || e)); }
+      } },
+    ]);
+  const accessMenuItem = botId ? {
+    text: approvalModeLocal === 'full_access' ? 'Turn off Full Access' : 'Enable Full Access',
+    onPress: () => changeFullAccess(approvalModeLocal !== 'full_access'),
+  } : null;
 
   const renderRow = ({ item }) => {
     if (!item || typeof item !== 'object') return null;
@@ -720,9 +947,14 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
     if (item.type === 'user') return (
       <View style={st.rowOut}>
         <Pressable onLongPress={() => item.id && setPick(item)} delayLongPress={350} style={st.bubbleOut}>
-          <Text selectable style={st.bubbleOutT}>{asText(item.text)}</Text>
+          {!!(item.images || []).length && <View style={st.userImageRow}>{(item.images || []).map((name, i) => <Image key={i} source={{ uri: shotUrl(name) }} style={st.userImageThumb} />)}</View>}
+          <Text selectable style={st.bubbleOutT}>{visibleMessageText(item.text)}</Text>
           <MsgFoot it={item} time={fmtT(item)} outgoing />
         </Pressable>
+        {!item.pending && <View style={st.messageActions}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Copy message" onPress={() => copyMessage(item.text)} style={st.messageAction}><Text style={st.messageActionT}>Copy</Text></Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel="Edit and resend message" onPress={() => editPrompt(item.text)} style={st.messageAction}><Text style={st.messageActionT}>Edit & resend</Text></Pressable>
+        </View>}
       </View>
     );
     if (item.type === 'assistant') {
@@ -730,8 +962,11 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
       // Special-case bodies keep their plain presentation; everything else is a
       // proper bubble with markdown rendering + files. All paths share one
       // returned wrapper so long-press, footer timestamps and quick actions work.
-      const isCode = text.includes('```') || text.match(/^\s*\w+\s*::/m);
-      const isTable = text.includes('|') && (text.match(/\|.+\|/g) || []).length > 2;
+      // UI fences are structured widgets, not code samples. Let aiBody split
+      // them before considering the legacy whole-message code/table views.
+      const hasUiBlocks = /```ui[ \t]*\r?\n[\s\S]*?```/.test(text);
+      const suggestions = hasUiBlocks ? [] : suggestedReplies(text);
+      const isCode = !hasUiBlocks && (text.includes('```') || text.match(/^\s*\w+\s*::/m));
       let special = null;
       if (isCode) {
         special = (
@@ -739,13 +974,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             <Text style={st.codeT} selectable>{text}</Text>
           </View>
         );
-      } else if (isTable) {
-        special = (
-          <View style={st.codeWrap}>
-            <Text style={st.tbleT} selectable>{text}</Text>
-          </View>
-        );
-      } else if (/^\{/.test(text.trim()) || /^\[/.test(text.trim())) {
+      } else if (!hasUiBlocks && (/^\{/.test(text.trim()) || /^\[/.test(text.trim()))) {
         try {
           const parsed = JSON.parse(text);
           special = (
@@ -760,7 +989,8 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
           <Pressable onLongPress={() => item.id && setPick(item)} delayLongPress={350}>
             {special || (
               <View style={st.bubbleIn}>
-                {aiBody(text, (t) => md(plainText(t), st.answerT), (r) => { setText(r); })}
+                {aiBody(text, (t) => md(plainText(t), st.answerT), (r) => { send(r); }, String(item.id || 'message'), saveSpace)}
+                {!!suggestions.length && <View style={{ marginTop: 8 }}><Text style={{ color: MUTED, fontSize: 11, fontWeight: '700', marginBottom: 5 }}>Suggested replies</Text><View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{suggestions.map((s, i) => <Pressable key={i} accessibilityRole="button" onPress={() => send(s.reply)} style={{ borderRadius: 999, paddingVertical: 7, paddingHorizontal: 11, backgroundColor: '#EAF0FF', borderWidth: 1, borderColor: '#C9D8FF' }}><Text style={{ color: ACCENT, fontSize: 12, fontWeight: '700' }} numberOfLines={2}>{s.label}</Text></Pressable>)}</View></View>}
                 {(item.files || []).length ? (
                   <View style={{ marginTop: 6 }}>
                     {(item.files || []).map((f, i) => <FileRow key={i} f={f} />)}
@@ -770,13 +1000,16 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             )}
             <MsgFoot it={item} time={fmtT(item)} />
           </Pressable>
+          {!item.pending && <View style={[st.messageActions, { alignSelf: 'flex-start', paddingLeft: 8 }]}>
+            <Pressable accessibilityRole="button" accessibilityLabel="Copy response" onPress={() => copyMessage(text)} style={st.messageAction}><Text style={st.messageActionT}>Copy</Text></Pressable>
+          </View>}
         </View>
       );
     }
     if (item.type === 'tool') {
       // Compact tool row so the phone chat actually shows "working" per bot: what the bot
-      // is doing right now, its status, and how long it took — Claude-style tool evidence.
-      const dur = item.duration_ms ? ` · ${(item.duration_ms / 1000).toFixed(1)}s` : '';
+      // is doing right now, its status, and how long it took â€” Claude-style tool evidence.
+      const dur = item.duration_ms ? ` Â· ${(item.duration_ms / 1000).toFixed(1)}s` : '';
       return (
         <View style={st.toolRow}>
           <Text style={st.toolName}>{asText(item.tool || item.label || 'tool')}</Text>
@@ -792,7 +1025,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   };
 
   // A single unrenderable row (bad widget, odd markup) must not take the screen
-  // down with it — report it and draw a placeholder instead.
+  // down with it â€” report it and draw a placeholder instead.
   const renderItem = (args) => {
     try {
       return renderRow(args);
@@ -808,7 +1041,6 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
 
   const streamRows = Object.entries(streams).filter(([, t]) => t);
   const acts = items.filter((i) => i.type === 'tool');
-  const lastAct = acts[acts.length - 1] || null;
   const shotItems = acts.filter((i) => (i.images || []).length);
   const lastShot = shotItems.length ? String(shotItems[shotItems.length - 1].images.slice(-1)[0]) : null;
   const { base, token } = conf();
@@ -818,7 +1050,9 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   const disp = [];
   { let lastDay = '';
     items.forEach((it, idx) => {
-      // feature 7: search within chat — hide items that don't match
+      // Tool events are summarized by the Bot status beside its name.
+      if (it.type === 'tool') return;
+      // feature 7: search within chat â€” hide items that don't match
       if (cs && it.type !== 'day') {
         const haystack = (asText(it.text || '') + ' ' + (it.tool || '') + ' ' + (it.label || '')).toLowerCase();
         if (!haystack.includes(cs)) return;
@@ -839,8 +1073,8 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   const threadLabel = curThread && !curThread.main ? asText(curThread.title) : '';
   const isBusy = !!busy;
   const statusText = busy
-    ? (busy.status === 'waiting_approval' ? 'needs your approval' : 'typing…')
-    : (err ? 'offline — tap to retry' : (threadLabel ? 'online · ' + threadLabel : 'online'));
+    ? (busy.status === 'waiting_approval' ? 'needs your approval' : 'working on your request')
+    : (err ? 'offline â€” tap to retry' : (threadLabel ? 'online Â· ' + threadLabel : 'online'));
   const statusColor = busy
     ? (busy.status === 'waiting_approval' ? ST_WARN : ST_WORK)
     : (err ? ST_BAD : ST_OK);
@@ -848,14 +1082,18 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
   // Offline banner (feature 4)
   const offlineBanner = !online && (
     <View style={st.offlineBanner}>
-      <Text style={st.offlineText}>You're offline — messages will send when reconnected</Text>
+      <Text style={st.offlineText}>You're offline â€” messages will send when reconnected</Text>
     </View>
   );
 
   return (
     <KeyboardAvoidingView style={{ flex: 1, backgroundColor: BG }} behavior="padding" keyboardVerticalOffset={10}>
       {offlineBanner}
-      {/* Compact header: back · name + live status · search · more */}
+      {deletePending && <View style={st.undoBar} accessibilityRole="alert">
+        <Text style={st.undoText}>Conversation will be deleted</Text>
+        <Pressable onPress={undoDeleteConversation} accessibilityRole="button" accessibilityLabel="Undo delete conversation" style={st.undoBtn}><Text style={st.undoBtnT}>Undo</Text></Pressable>
+      </View>}
+      {/* Compact header: back Â· name + live status Â· search Â· more */}
       <View style={[st.header, { paddingTop: (ins?.top || 0) + 6 }]}>
         <Pressable onPress={onBack} hitSlop={10} style={st.hBtn}>
           <Icon name="back" size={20} color={TEXT} width={2.4} />
@@ -871,15 +1109,9 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
           <Icon name="search" size={20} color={TEXT} width={2.2} />
         </Pressable>
         <Pressable onPress={() => Alert.alert(botName, undefined, [
-          { text: 'Delete conversation', style: 'destructive', onPress: async () => {
-            try {
-              await api('/api/threads/' + thread.id, { method: 'DELETE' });
-              const mainThread = (threads || []).find((t) => t.main);
-              if (mainThread) onSwitch(mainThread.id);
-              else onBack();
-            } catch (e) { Alert.alert('Could not delete', String(e.message || e)); }
-          } },
-          { text: theme === 'light' ? 'Dark mode' : 'Light mode', onPress: () => setTheme(theme === 'light' ? 'dark' : 'light') },
+          ...(accessMenuItem ? [accessMenuItem] : []),
+          { text: 'Delete conversation', style: 'destructive', onPress: queueDeleteConversation },
+          { text: theme === 'light' ? 'Dark mode' : 'Light mode', onPress: () => pickTheme(theme === 'light' ? 'dark' : 'light') },
           { text: 'Chat history', onPress: () => { setHistQ(''); setHistOpen(true); } },
         ])} hitSlop={8} style={st.hBtn}>
           <Icon name="more" size={20} color={TEXT} width={2.4} />
@@ -893,7 +1125,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             style={st.searchInput}
             value={chatSearch}
             onChangeText={setChatSearch}
-            placeholder="Search messages…"
+            placeholder="Search messagesâ€¦"
             placeholderTextColor={MUTED}
             onSubmitEditing={() => {}}
             autoFocus
@@ -905,15 +1137,8 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
       ) : null}
 
       {!!err && (
-        <Pressable style={st.errBar} onPress={() => loadWithConn()}>
-          <Text style={st.errT} numberOfLines={2}>{err} · tap to retry</Text>
-        </Pressable>
-      )}
-
-      {!!busy && busy.status !== 'waiting_approval' && lastAct && (
-        <Pressable style={st.live} onPress={openLive}>
-          <Text style={st.liveLbl} numberOfLines={1}>{lastAct.label || 'Working on the screen'}  ·  tap to watch live</Text>
-          {!!shotUri && <Image style={st.liveImgSm} source={{ uri: shotUri }} resizeMode="contain" />}
+        <Pressable style={st.errBar} onPress={() => text.trim() ? send() : loadWithConn()}>
+          <Text style={st.errT} numberOfLines={2}>{err} Â· tap to retry send</Text>
         </Pressable>
       )}
 
@@ -921,10 +1146,11 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
         {loading ? <ActivityIndicator style={{ marginTop: 28 }} color={MUTED} /> : (
           <FlatList
             ref={listRef}
+            style={{ flex: 1 }}
             data={[...disp, ...streamRows.map(([sid, t]) => ({ id: 's' + sid, stream: t }))]}
             keyExtractor={keyOf}
-            renderItem={renderStreamAware(renderItem)}
-            contentContainerStyle={[st.list, { paddingBottom: 16 }]}
+            renderItem={renderStreamAware(renderItem, (r) => send(r))}
+            contentContainerStyle={st.list}
             keyboardShouldPersistTaps="handled"
             initialNumToRender={14}
             maxToRenderPerBatch={10}
@@ -936,6 +1162,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             ListEmptyComponent={!busy ? <Text style={st.empty}>Ask {botName} anything.</Text> : null}
           />
         )}
+        {!loading && turnFailed && !busy ? <View style={{marginHorizontal:14,marginBottom:8,padding:12,borderRadius:14,backgroundColor:'#FDECEC',flexDirection:'row',alignItems:'center',gap:10}}><Text style={{color:'#9F252A',fontSize:12,flex:1}}>The last execution did not complete. Review its messages and retry the latest text request.</Text><Pressable onPress={retryLastTurn} style={{paddingHorizontal:12,paddingVertical:8,borderRadius:18,backgroundColor:'#2563EB'}}><Text style={{color:'#fff',fontWeight:'800',fontSize:12}}>Retry</Text></Pressable></View> : null}
       </View>
 
       {!!busy && (
@@ -952,22 +1179,42 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
         <View style={st.appCard}>
           {apps.map((a, i) => {
             const isAsk = a.category === 'question' || a.tool === 'ask_code';
+            const isAccess = a.category === 'access';
+            const accessItems = isAccess && a.details && Array.isArray(a.details.resources) ? a.details.resources : [];
+            const hasSelection = Object.prototype.hasOwnProperty.call(accessSelection, a.id);
+            const selectedAccess = hasSelection ? accessSelection[a.id] : accessItems.map((item) => item.resource);
             return (
               <View key={a.id || i} style={st.appRow}>
                 <View style={st.appHead}>
                   <View style={st.appDot} />
-                  <Text style={st.appKind}>{asText(a.category).toUpperCase()}{a.tool ? ' · ' + asText(a.tool) : ''}</Text>
+                  <Text style={st.appKind}>{asText(a.category).toUpperCase()}{a.tool ? ' Â· ' + asText(a.tool) : ''}</Text>
                 </View>
                 {!!a.summary && <Text style={st.appT}>{asText(a.summary)}</Text>}
-                {isAsk ? <AnsRow onSend={(t) => decide(a, true, false, t)} placeholder={a.tool === 'ask_code' ? 'Paste the code' : 'Type an answer'} /> : null}
+                {!!accessItems.length && <View style={{ gap: 6, marginTop: 8, marginBottom: 4 }}>
+                  <Text style={{ color: MUTED, fontSize: 11.5, fontWeight: '700' }}>Choose which access to grant</Text>
+                  {accessItems.map((item) => {
+                    const on = selectedAccess.includes(item.resource);
+                    return <Pressable key={item.resource} onPress={() => toggleAccessResource(a.id, item.resource, on)} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 }} accessibilityRole="checkbox" accessibilityState={{ checked: on }}>
+                      <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 1.5, borderColor: on ? ACCENT : '#B9C1CC', backgroundColor: on ? ACCENT : '#fff', alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: '#fff', fontSize: 13, fontWeight: '900' }}>{on ? '✓' : ''}</Text></View>
+                      <View style={{ flex: 1 }}><Text style={{ color: TEXT, fontSize: 12.5, fontWeight: '700' }}>{asText(item.title || item.resource)}</Text><Text style={{ color: MUTED, fontSize: 11 }}>{item.configured ? 'Connected' : 'Needs account setup'}</Text></View>
+                    </Pressable>;
+                  })}
+                </View>}
+                {isAsk ? <AnsRow onSend={(t) => decide(a, true, false, t)} secure={a.tool === 'ask_code' || a.tool === 'whatsapp_link_phone'} placeholder={a.tool === 'ask_code' ? 'Enter the one-time code' : a.tool === 'whatsapp_link_phone' ? 'Enter number, e.g. +27821234567' : 'Type an answer'} /> : null}
                 <View style={st.appBtns}>
                   {!isAsk && (
-                    <>
+                    isAccess ? (
+                      <Pressable disabled={accessItems.length > 0 && !selectedAccess.length} onPress={() => decide(a, true, false, JSON.stringify(selectedAccess))} style={[st.appBtnOk, accessItems.length > 0 && !selectedAccess.length && { opacity: .45 }]}><Text style={st.appOk}>{accessItems.length ? 'Allow selected once' : 'Allow once'}</Text></Pressable>
+                    ) : <>
                       <Pressable onPress={() => decide(a, true, true)} style={st.appBtn}><Text style={st.appOkSoft}>Always</Text></Pressable>
                       <Pressable onPress={() => decide(a, true, false)} style={st.appBtnOk}><Text style={st.appOk}>Approve</Text></Pressable>
+                      <Pressable onPress={() => Alert.alert('Enable Full Access for this bot?', 'This approves this action and switches this bot to Full Access for future tasks. Purchasing, login and other protected actions can still request approval.', [
+                        { text: 'Cancel', style: 'cancel' },
+                        { text: 'Approve & enable', onPress: () => decide(a, true, false, undefined, true) },
+                      ])} style={st.appBtn}><Text style={st.appOkSoft}>Full Access</Text></Pressable>
                       {(a.category === 'takeover' || a.category === 'login') && (
-                        <Pressable onPress={() => { decide(a, true, false); startBrowserScreen(); }} style={st.appBtnOul}>
-                          <Text style={st.appOk}>Open browser</Text>
+                        <Pressable onPress={startBrowserScreen} style={st.appBtnOul}>
+                          <Text style={st.appOk}>Take control</Text>
                         </Pressable>
                       )}
                     </>
@@ -990,7 +1237,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
         </View>
       )}
 
-      {/* WhatsApp-style composer: attach · input · round send */}
+      {/* WhatsApp-style composer: attach Â· input Â· round send */}
       <View style={[st.composerWrap, { paddingBottom: 8 + (ins?.bottom || 0) }]}>
         {!!attachments.length && (
           <View style={st.attachRow}>
@@ -1011,7 +1258,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
         {schedTime && (
           <View style={st.schedChip}>
             <Text style={st.schedChipT}>Sends at {new Date(schedTime).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</Text>
-            <Pressable onPress={() => setSchedTime(null)} style={st.schedClear}><Text style={st.schedClearT}>✕</Text></Pressable>
+            <Pressable onPress={() => setSchedTime(null)} style={st.schedClear}><Text style={st.schedClearT}>âœ•</Text></Pressable>
           </View>
         )}
         <View style={st.composer}>
@@ -1019,6 +1266,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             <Icon name="attach" size={19} color={TEXT} width={2.2} />
           </Pressable>
           <TextInput
+            ref={composerRef}
             style={st.input}
             value={text}
             onChangeText={setText}
@@ -1026,7 +1274,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             placeholderTextColor={MUTED}
             multiline
             returnKeyType="send"
-            onSubmitEditing={send}
+            onSubmitEditing={() => send()}
             blurOnSubmit={false}
           />
           {!!busy ? (
@@ -1050,14 +1298,17 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             <Pressable onPress={() => { setAttachOpen(false); pickImage(); }} style={st.sheetBtn}>
               <Text style={st.sheetBtnT}>Photos & videos</Text>
             </Pressable>
+            <Pressable onPress={() => { setAttachOpen(false); captureImage(); }} style={st.sheetBtn}>
+              <Text style={st.sheetBtnT}>Camera</Text>
+            </Pressable>
             <Pressable onPress={() => { setAttachOpen(false); pickFile(); }} style={st.sheetBtn}>
-              <Text style={st.sheetBtnT}>Files (PDF, docs, zip…)</Text>
+              <Text style={st.sheetBtnT}>Files (PDF, docs, zipâ€¦)</Text>
             </Pressable>
             <Pressable onPress={() => { setAttachOpen(false); setSchedTime(Date.now() + 30 * 60000); }} style={st.sheetBtn}>
-              <Text style={st.sheetBtnT}>Send later — in 30 minutes</Text>
+              <Text style={st.sheetBtnT}>Send later â€” in 30 minutes</Text>
             </Pressable>
             <Pressable onPress={() => { setAttachOpen(false); setSchedTime(Date.now() + 2 * 3600000); }} style={st.sheetBtn}>
-              <Text style={st.sheetBtnT}>Send later — in 2 hours</Text>
+              <Text style={st.sheetBtnT}>Send later â€” in 2 hours</Text>
             </Pressable>
             <Pressable onPress={() => setAttachOpen(false)} style={[st.sheetBtn, { backgroundColor: 'transparent' }]}>
               <Text style={[st.sheetBtnT, { color: MUTED }]}>Cancel</Text>
@@ -1075,7 +1326,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             <View style={{ flexDirection: 'row', gap: 14, marginTop: 12, flexWrap: 'wrap' }}>
               {REACTS.map((e, i) => (
                 <Pressable key={i} onPress={() => { react(pick.id, e); setPick(null); }} hitSlop={4}>
-                  <Text style={{ fontSize: 26 }}>{e === '👍' ? 'Like' : e === '❤️' ? 'Love' : e === '🎉' ? 'Celebrate' : e === '😄' ? 'Laugh' : e === '🚀' ? 'Rocket' : 'Look'}</Text>
+                  <Text style={{ fontSize: 26 }}>{e === 'ðŸ‘' ? 'Like' : e === 'â¤ï¸' ? 'Love' : e === 'ðŸŽ‰' ? 'Celebrate' : e === 'ðŸ˜„' ? 'Laugh' : e === 'ðŸš€' ? 'Rocket' : 'Look'}</Text>
                 </Pressable>
               ))}
             </View>
@@ -1084,7 +1335,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
               {pick.type === 'user' && (
                 <>
                   <Pressable onPress={() => { setText(asText(pick.text)); setPick(null); }} style={st.sheetBtn}><Text style={st.sheetBtnT}>Edit & resend</Text></Pressable>
-                  <Pressable onPress={() => { Clipboard.setString(asText(pick.text)); setPick(null); }} style={st.sheetBtn}><Text style={st.sheetBtnT}>Copy text</Text></Pressable>
+                  <Pressable onPress={() => { copyMessage(pick.text); setPick(null); }} style={st.sheetBtn}><Text style={st.sheetBtnT}>Copy text</Text></Pressable>
                 </>
               )}
             </View>
@@ -1098,7 +1349,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
           <View style={[st.sheet, { paddingBottom: 16 + (ins?.bottom || 0) }]}>
             <View style={st.grabber} />
             <Pressable onPress={() => { setHistOpen(false); if (onNewChat) onNewChat(); }} style={st.sheetBtn}>
-              <Text style={st.sheetBtnT}>＋ New chat</Text>
+              <Text style={st.sheetBtnT}>ï¼‹ New chat</Text>
             </Pressable>
             <TextInput style={st.histIn} value={histQ} onChangeText={setHistQ} placeholder="Search chats" placeholderTextColor={MUTED} autoCorrect={false} />
             <ScrollView style={{ maxHeight: 320 }} nestedScrollEnabled>
@@ -1120,11 +1371,11 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
                 <TextInput style={[st.histIn, { flex: 1 }]} value={renVal} onChangeText={setRenVal} placeholder="Chat name"
                   placeholderTextColor={MUTED} autoFocus onSubmitEditing={saveRename} />
                 <Pressable onPress={saveRename} style={st.sheetBtn}><Text style={st.sheetBtnT}>Save</Text></Pressable>
-                <Pressable onPress={() => { setRenId(null); setRenVal(''); }} style={st.sheetBtn}><Text style={st.sheetBtnT}>✕</Text></Pressable>
+                <Pressable onPress={() => { setRenId(null); setRenVal(''); }} style={st.sheetBtn}><Text style={st.sheetBtnT}>âœ•</Text></Pressable>
               </View>
             ) : null}
             <Pressable onPress={exportChat} disabled={expBusy} style={st.sheetBtn}>
-              <Text style={st.sheetBtnT}>{expBusy ? 'Exporting…' : 'Export chat (.md)'}</Text>
+              <Text style={st.sheetBtnT}>{expBusy ? 'Exportingâ€¦' : 'Export chat (.md)'}</Text>
             </Pressable>
             <Pressable onPress={() => setHistOpen(false)} style={st.sheetBtn}><Text style={st.sheetBtnT}>Close</Text></Pressable>
           </View>
@@ -1134,7 +1385,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
       {liveFull && (
         <View style={st.fullScr}>
           <View style={[st.fullBar, { paddingTop: (ins?.top || 0) + 8 }]}>
-            <Text style={st.fullT}>{liveInteractive ? 'Desktop · in control' : 'Live desktop'}</Text>
+            <Text style={st.fullT}>{liveInteractive ? 'Desktop Â· in control' : 'Live desktop'}</Text>
             <View style={{ flex: 1 }} />
             <Pressable onPress={() => applyZoom(zoom === 1 ? 0.7 : zoom === 0.7 ? 0.5 : 1)} hitSlop={8} style={st.fullBtn}>
               <Text style={st.fullBtnT}>{zoom === 1 ? 'Fit' : Math.round(zoom * 100) + '%'}</Text>
@@ -1177,14 +1428,14 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
           ) : (
             <View style={st.fullErr}>
               <ActivityIndicator color={MUTED} />
-              <Text style={st.fullErrT}>{liveBusy ? 'Starting the desktop…' : 'Connecting…'}</Text>
-              <Text style={st.fullErrS}>{liveInteractive ? 'Interactive control starting…' : 'First start can take a few seconds.'}</Text>
+              <Text style={st.fullErrT}>{liveBusy ? 'Starting the desktopâ€¦' : 'Connectingâ€¦'}</Text>
+              <Text style={st.fullErrS}>{liveInteractive ? 'Interactive control startingâ€¦' : 'First start can take a few seconds.'}</Text>
             </View>
           )}
           {!!liveInteractive && (
             <View style={[st.typeBar, { paddingBottom: 8 + (ins?.bottom || 0) }]}>
               <View style={st.typeKeys}>
-                {[['Enter', 'enter'], ['Tab', 'tab'], ['Esc', 'escape'], ['⌫', 'backspace']].map(([label, key]) => (
+                {[['Enter', 'enter'], ['Tab', 'tab'], ['Esc', 'escape'], ['âŒ«', 'backspace']].map(([label, key]) => (
                   <Pressable key={key} onPress={() => desktopKey(key)} style={st.typeKey}>
                     <Text style={st.typeKeyT}>{label}</Text>
                   </Pressable>
@@ -1195,7 +1446,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
                   style={st.typeIn}
                   value={typeText}
                   onChangeText={setTypeText}
-                  placeholder="Type here, then Send — it lands on the desktop"
+                  placeholder="Type here, then Send â€” it lands on the desktop"
                   placeholderTextColor={MUTED}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -1204,7 +1455,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
                 />
                 <Pressable onPress={() => desktopType(false)} disabled={typeBusy || !typeText}
                   style={[st.typeSend, (typeBusy || !typeText) && { backgroundColor: '#e7e7e7' }]}>
-                  <Text style={st.typeSendT}>{typeBusy ? '…' : 'Send'}</Text>
+                  <Text style={st.typeSendT}>{typeBusy ? 'â€¦' : 'Send'}</Text>
                 </Pressable>
               </View>
             </View>
@@ -1214,7 +1465,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
       {browserOpen && (
         <View style={st.fullScr} onStartShouldSetResponder={() => true}>
           <View style={[st.fullBar, { paddingTop: (ins?.top || 0) + 8 }]}>
-            <Text style={st.fullT}>{controlling ? 'Browser · you are driving' : 'Browser · follow along'}</Text>
+            <Text style={st.fullT}>{controlling ? 'Browser Â· you are driving' : 'Browser Â· follow along'}</Text>
             <View style={{ flex: 1 }} />
             <Pressable onPress={stopBrowserScreen} hitSlop={8} style={[st.fullBtn, { backgroundColor: '#00a884', borderColor: '#00a884' }]}>
               <Text style={[st.fullBtnT, { color: '#fff' }]}>Hand back to Bot</Text>
@@ -1225,7 +1476,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             {!browserShot ? (
               <View style={st.fullErr}>
                 <ActivityIndicator color={MUTED} />
-                <Text style={st.fullErrT}>{browserErr || 'Fetching the Bot’s browser screen…'}</Text>
+                <Text style={st.fullErrT}>{browserErr || 'Fetching the Botâ€™s browser screenâ€¦'}</Text>
               </View>
             ) : (
               <Image
@@ -1239,7 +1490,7 @@ function ChatScreen({ thread, threads, botName: propsBotName, onSwitch, onBack, 
             )}
           </View>
           <View style={[st.typeBar, { paddingBottom: 8 + (ins?.bottom || 0) }]}>
-            <Text style={st.fullErrS}>Tap to click inside the browser · Close to hand back to the Bot</Text>
+            <Text style={st.fullErrS}>Tap to click inside the browser Â· Close to hand back to the Bot</Text>
           </View>
         </View>
       )}
@@ -1297,7 +1548,7 @@ function FilePreviewBody({ f }) {
   if (kind === 'pdf') {
     if (!pages) {
       return (
-        <View style={st.fpLoading}><ActivityIndicator color={MUTED} /><Text style={st.fpNote}>loading preview…</Text></View>
+        <View style={st.fpLoading}><ActivityIndicator color={MUTED} /><Text style={st.fpNote}>loading previewâ€¦</Text></View>
       );
     }
     return (
@@ -1317,10 +1568,10 @@ function FilePreviewBody({ f }) {
       </View>
     );
   }
-  if (kind === 'docx' || kind === 'text') {
+  if (kind === 'docx' || kind === 'spreadsheet' || kind === 'presentation' || kind === 'text') {
     if (!text && !err) {
       return (
-        <View style={st.fpLoading}><ActivityIndicator color={MUTED} /><Text style={st.fpNote}>loading preview…</Text></View>
+        <View style={st.fpLoading}><ActivityIndicator color={MUTED} /><Text style={st.fpNote}>loading previewâ€¦</Text></View>
       );
     }
     return (
@@ -1341,14 +1592,14 @@ function FilePreviewBody({ f }) {
   );
 }
 
-function renderStreamAware(fn) {
+function renderStreamAware(fn, reply) {
   return ({ item }) => {
     if (item && item.stream != null) {
       try {
         return (
           <View style={st.rowIn}>
             <View style={st.answer}>
-              {md(plainText(uiStreamText(item.stream)) || '…', st.answerT)}
+              {aiBody(uiStreamText(item.stream), (t) => md(plainText(t), st.answerT), reply, String(item.id || 'stream')) || md('â€¦', st.answerT)}
             </View>
           </View>
         );
@@ -1375,10 +1626,21 @@ function MsgFoot({ it, time, outgoing }) {
   );
 }
 
-const st = StyleSheet.create({
-  // header — white surface, hairline underline, icon actions
-  header: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingBottom: 8, backgroundColor: '#FFFFFF', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: LINE },
-  hBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
+// Repaint everything for a theme: swap the palette bindings and rebuild styles.
+function applyTheme(key) {
+  const next = (key === 'dark' || key === 'light') ? key : 'light';
+  themeKey = next;
+  BG = t('BG'); PANEL = t('PANEL'); BUBBLE = t('BUBBLE'); CARD = t('CARD');
+  TEXT = t('TEXT'); MUTED = t('MUTED'); LINE = t('LINE'); ACCENT = t('ACCENT');
+  OFF = t('OFF'); SOFT = t('SOFT'); BORDER = t('BORDER');
+  st = buildStyles();
+}
+
+// Stylesheet is rebuilt whenever the theme changes, so every surface follows it.
+const buildStyles = () => StyleSheet.create({
+  // header â€” white surface, hairline underline, icon actions
+  header: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingBottom: 8, backgroundColor: CARD, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: LINE },
+  hBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: CARD, alignItems: 'center', justifyContent: 'center' },
   hIcon: { color: TEXT, fontSize: 19 },
   hIconSm: { color: MUTED, fontSize: 17 },
   htitle: { color: TEXT, fontSize: 16.5, fontWeight: '800', textAlign: 'center', letterSpacing: -0.2 },
@@ -1393,13 +1655,18 @@ const st = StyleSheet.create({
   rowOut: { alignItems: 'flex-end', marginTop: 10 },
   bubbleOut: { backgroundColor: '#2563EB', borderRadius: 18, borderTopRightRadius: 6, paddingHorizontal: 14, paddingVertical: 9, maxWidth: '84%' },
   bubbleOutT: { color: '#FFFFFF', fontSize: 15, lineHeight: 21.5 },
+  userImageRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 6 },
+  userImageThumb: { width: 150, height: 120, borderRadius: 12, backgroundColor: '#1D4ED8' },
+  messageActions: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 3 },
+  messageAction: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 10 },
+  messageActionT: { color: MUTED, fontSize: 11, fontWeight: '700' },
 
   rowIn: { marginTop: 12, paddingHorizontal: 2 },
   who: { color: MUTED, fontSize: 12, fontWeight: '700', marginBottom: 4, letterSpacing: 0.2 },
   answer: { marginTop: 1 },
   answerT: { color: TEXT, fontSize: 15, lineHeight: 22.5 },
-  bubbleIn: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 18, borderTopLeftRadius: 6, paddingHorizontal: 13, paddingVertical: 10, maxWidth: '92%' },
-  codeWrap: { alignSelf: 'stretch', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, marginTop: 2, maxWidth: '92%' },
+  bubbleIn: { backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 18, borderTopLeftRadius: 6, paddingHorizontal: 13, paddingVertical: 10, maxWidth: '92%' },
+  codeWrap: { alignSelf: 'stretch', backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, marginTop: 2, maxWidth: '92%' },
   codeT: { color: TEXT, fontSize: 13, lineHeight: 19 },
   tbleT: { color: TEXT, fontSize: 13.5, lineHeight: 19.5 },
   jsonWrap: { alignSelf: 'stretch', backgroundColor: '#0F172A', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 9, marginTop: 2, maxWidth: '92%' },
@@ -1431,13 +1698,13 @@ const st = StyleSheet.create({
   replyTxt: { color: MUTED, fontSize: 12.5 },
   replyX: { color: MUTED, fontSize: 15 },
 
-  composerWrap: { paddingHorizontal: 10, paddingTop: 6, backgroundColor: '#FFFFFF', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: LINE },
+  composerWrap: { paddingHorizontal: 10, paddingTop: 6, backgroundColor: CARD, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: LINE },
   composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 6, backgroundColor: PANEL, borderRadius: 26, paddingLeft: 6, paddingRight: 6, paddingVertical: 5 },
   uploadBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: 'transparent', alignItems: 'center', justifyContent: 'center' },
   uploadT: { color: TEXT, fontSize: 14, lineHeight: 16 },
   input: { flex: 1, color: TEXT, fontSize: 15, lineHeight: 21, paddingVertical: 9, paddingHorizontal: 4, maxHeight: 120 },
   sendBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#2563EB', alignItems: 'center', justifyContent: 'center' },
-  sendBtnOff: { backgroundColor: '#D7DEEB' },
+  sendBtnOff: { backgroundColor: OFF },
   sendT: { color: '#FFFFFF', fontSize: 17, fontWeight: '800', lineHeight: 19, marginLeft: 1 },
   stopBtn: { width: 38, height: 38, borderRadius: 19, backgroundColor: '#E5484D', alignItems: 'center', justifyContent: 'center' },
   attachRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 4, paddingBottom: 6 },
@@ -1459,7 +1726,7 @@ const st = StyleSheet.create({
   liveImgSm: { width: '100%', height: 90 },
 
   // approval cards above the composer
-  appCard: { backgroundColor: '#FFFFFF', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: LINE },
+  appCard: { backgroundColor: CARD, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: LINE },
   appRow: { paddingHorizontal: 14, paddingTop: 10, paddingBottom: 2, gap: 7 },
   appHead: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   appDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#D97706' },
@@ -1478,8 +1745,8 @@ const st = StyleSheet.create({
   ansBtnT: { color: '#FFFFFF', fontSize: 13, fontWeight: '800' },
 
   scrimM: { position: 'absolute', inset: 0, backgroundColor: 'rgba(15,23,42,.55)', alignItems: 'center', justifyContent: 'flex-end' },
-  sheet: { width: '100%', backgroundColor: '#FFFFFF', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 16, gap: 6, borderTopWidth: 1, borderColor: LINE },
-  grabber: { alignSelf: 'center', width: 38, height: 4, borderRadius: 2, backgroundColor: '#D7DEEB', marginBottom: 8 },
+  sheet: { width: '100%', backgroundColor: CARD, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 16, gap: 6, borderTopWidth: 1, borderColor: LINE },
+  grabber: { alignSelf: 'center', width: 38, height: 4, borderRadius: 2, backgroundColor: OFF, marginBottom: 8 },
   sheetT: { color: TEXT, fontSize: 14, fontWeight: '800' },
   sheetSub: { color: MUTED, fontSize: 13, lineHeight: 18 },
   sheetBtn: { borderRadius: 14, padding: 13, alignItems: 'center', backgroundColor: PANEL, marginTop: 6 },
@@ -1505,14 +1772,14 @@ const st = StyleSheet.create({
   typeIn: { flex: 1, backgroundColor: PANEL, borderRadius: 20, borderWidth: 1, borderColor: LINE, color: TEXT, paddingHorizontal: 14, paddingVertical: 9, fontSize: 14 },
   typeSend: { backgroundColor: '#2563EB', borderRadius: 999, paddingHorizontal: 16, paddingVertical: 10 },
   typeSendT: { color: '#fff', fontSize: 13, fontWeight: '800' },
-  fileRow: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 8, marginVertical: 4 },
+  fileRow: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 8, marginVertical: 4 },
   fileIc: { fontSize: 20, width: 32, textAlign: 'center' },
   fileName: { color: TEXT, fontSize: 13, fontWeight: '600', numberOfLines: 1 },
   fileSize: { color: MUTED, fontSize: 11 },
   fileBtn: { backgroundColor: PANEL, borderRadius: 8, borderWidth: 1, borderColor: LINE, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10, paddingVertical: 6 },
   fileBtnT: { color: ACCENT, fontSize: 14, fontWeight: '700' },
-  filePrevImg: { width: '100%', height: 300, borderRadius: 12, backgroundColor: '#FFFFFF' },
-  filePrevDoc: { alignItems: 'center', padding: 24, backgroundColor: '#FFFFFF', borderRadius: 12 },
+  filePrevImg: { width: '100%', height: 300, borderRadius: 12, backgroundColor: CARD },
+  filePrevDoc: { alignItems: 'center', padding: 24, backgroundColor: CARD, borderRadius: 12 },
   fpPage: { width: '100%', height: 420, borderRadius: 8, backgroundColor: PANEL },
   fpPager: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 14, paddingVertical: 8 },
   fpBtn: { width: 40, height: 32, borderRadius: 8, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
@@ -1523,7 +1790,7 @@ const st = StyleSheet.create({
   fpText: { color: TEXT, fontSize: 13.5, lineHeight: 20 },
   fpLoading: { padding: 22, alignItems: 'center', gap: 8 },
   fpNote: { color: MUTED, fontSize: 12.5 },
-  toolRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 6, marginVertical: 5 },
+  toolRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 6, marginVertical: 5 },
   toolName: { color: ACCENT, fontSize: 12, fontWeight: '700' },
   toolStatus: { color: MUTED, fontSize: 11.5 },
   filePrevName: { color: TEXT, fontSize: 16, fontWeight: '600', marginTop: 10 },
@@ -1536,10 +1803,10 @@ const st = StyleSheet.create({
   switchBtnT: { color: TEXT, fontSize: 14 },
   themeBtn: { width: 32, height: 32, borderRadius: 16, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   themeBtnT: { fontSize: 16 },
-  notifBadge: { position: 'absolute', top: 2, right: 2, width: 20, height: 20, borderRadius: 10, backgroundColor: '#B42318', alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: '#FFFFFF' },
+  notifBadge: { position: 'absolute', top: 2, right: 2, width: 20, height: 20, borderRadius: 10, backgroundColor: '#B42318', alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: CARD },
   notifBadgeT: { color: '#FFFFFF', fontSize: 10, fontWeight: '800' },
   // search within chat
-  searchBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#FFFFFF', borderBottomWidth: StyleSheet.hairlineWidth, borderColor: LINE },
+  searchBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: CARD, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: LINE },
   searchInput: { flex: 1, color: TEXT, fontSize: 14, backgroundColor: PANEL, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
   searchClear: { width: 28, height: 28, borderRadius: 14, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   searchClearT: { color: TEXT, fontSize: 14 },
@@ -1547,8 +1814,13 @@ const st = StyleSheet.create({
   searchBtnT: { fontSize: 16 },
   offlineBanner: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 6, backgroundColor: '#FDF3E4', borderBottomWidth: 1, borderColor: '#F1DBB2' },
   offlineText: { color: '#92580A', fontSize: 12, fontWeight: '600' },
+  undoBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#1E293B' },
+  undoText: { color: '#FFFFFF', fontSize: 12.5, fontWeight: '600' },
+  undoBtn: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 999, backgroundColor: '#FFFFFF' },
+  undoBtnT: { color: '#1D4ED8', fontSize: 12, fontWeight: '800' },
   // scheduled send chip
   schedChip: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#EAF0FE', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5, marginBottom: 6 },
   schedChipT: { color: '#2563EB', fontSize: 12, fontWeight: '700' },
   schedClear: { color: '#B42318', fontSize: 11, fontWeight: '700' },
 });
+let st = buildStyles();

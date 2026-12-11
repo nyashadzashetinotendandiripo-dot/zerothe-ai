@@ -7,11 +7,14 @@ import asyncio
 import base64
 import hashlib
 import hmac
+from html import escape
 import json
+import mimetypes
 import os
 import queue
 import re
 import socket
+import shutil
 import threading
 import time
 from urllib.parse import urlencode, quote
@@ -24,8 +27,9 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from core import APP_NAME, VERSION, backup as backup_mod, commands, packages, paths, push, secrets, skills as skills_mod
+from core import APP_NAME, VERSION, attachments as attachments_mod, backup as backup_mod, commands, packages, paths, push, secrets, skills as skills_mod
 from core import auth as auth_mod
+from core import connectors as connectors_mod
 from core import email_connector as email_mod
 from core import document_parser as doc_parser_mod
 from core import host as host_mod
@@ -34,10 +38,12 @@ from core.bots import BotError
 from core.computer import ComputerError
 from core.db import jdump, new_id, now
 from core.engine import Engine
+from core.engineering import EngineeringError
 from core.files import FileError
 from core.plugins import ConnectorError, google_client
 from core.providers import ProviderError, _fallback_keys, friendly_error, make_provider, model_warnings
 from core.routines import PRESETS
+from core.search import SearchError, search_web as live_web_search
 from core.secrets import SecretStoreError
 from core.settings import PROVIDER_PRESETS
 from core.templates import TEMPLATES
@@ -45,6 +51,25 @@ from core.templates import TEMPLATES
 from .system_router import register as register_system_routes
 
 SECRET_PREFIXES = ("provider:", "plugin:", "mcp:", "ntfy:")
+SPACE_BLOCK_TYPES = {"buttons", "form", "table", "chart", "steps", "stats", "calculator", "cards"}
+
+
+def clean_space_components(value: Any) -> list[dict[str, Any]]:
+    """Accept only the bounded native widget protocol; Spaces never store executable UI."""
+    if not isinstance(value, list) or len(value) > 12:
+        raise HTTPException(400, "A Space may contain up to 12 approved components.")
+    cleaned: list[dict[str, Any]] = []
+    try:
+        for item in value:
+            if not isinstance(item, dict) or item.get("type") not in SPACE_BLOCK_TYPES:
+                raise HTTPException(400, "Space components must use approved ZerotheBot widgets.")
+            # Round-trip through JSON to reject non-JSON values and cap stored payload size.
+            cleaned.append(json.loads(json.dumps(item, ensure_ascii=False, allow_nan=False)))
+        if len(json.dumps(cleaned, ensure_ascii=False).encode("utf-8")) > 24000:
+            raise HTTPException(400, "Space components are too large (24 KB maximum).")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HTTPException(400, "Space components must be valid JSON.") from exc
+    return cleaned
 
 
 def lan_addresses() -> list[str]:
@@ -83,13 +108,29 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         ],
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
         max_age=600,
     )
 
     eng = engine
     fails: dict[str, list[float]] = {}
     login_fails: dict[str, list[float]] = {}
+
+    def queue_attachment_processing(info: dict, owner: str) -> None:
+        """Finish large-file extraction off the request thread and update the registry."""
+        if info.get("status") != "queued":
+            return
+        def work() -> None:
+            try:
+                full = paths.workspace_dir() / str(info["path"])
+                detail = attachments_mod.inspect(full, kind=info.get("kind"), mime=info.get("mime") or "")
+                eng.db.execute("UPDATE files SET status=?,preview=?,processing_error=?,updated_at=? WHERE owner=? AND sha256=?",
+                               (detail.get("status", "ready"), str(detail.get("preview") or "")[:attachments_mod.MAX_PREVIEW_CHARS],
+                                str(detail.get("processing_error") or "")[:240], time.time(), owner, info.get("sha256")))
+            except Exception as exc:  # noqa: BLE001
+                eng.db.execute("UPDATE files SET status=?,processing_error=?,updated_at=? WHERE owner=? AND sha256=?",
+                               ("stored", f"{type(exc).__name__}: {exc}"[:240], time.time(), owner, info.get("sha256")))
+        threading.Thread(target=work, daemon=True, name="attachment-process").start()
 
     # Security headers on every response.
     @app.middleware("http")
@@ -115,7 +156,29 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         h = request.headers.get("authorization", "")
         if h.lower().startswith("bearer "):
             return h[7:].strip()
+        xkey = request.headers.get("x-api-key", "").strip()
+        if xkey:
+            return xkey
         return request.query_params.get("token") or request.cookies.get("zt_token") or ""
+
+    def api_key_owner(tok: str) -> str:
+        """Resolve an active user API key without treating it as the service token."""
+        if not tok:
+            return ""
+        digest = hashlib.sha256(tok.encode()).hexdigest()
+        rows = eng.db.query("SELECT id, owner, secret FROM api_keys WHERE active=1")
+        for row in rows:
+            stored = str(row.get("secret") or "")
+            # Accept keys created by earlier versions while new keys are stored hashed.
+            valid = (hmac.compare_digest(stored[4:], digest) if stored.startswith("sha:")
+                     else hmac.compare_digest(stored.encode(), tok.encode()))
+            if valid:
+                if not stored.startswith("sha:"):
+                    eng.db.execute("UPDATE api_keys SET secret=? WHERE id=?", ("sha:" + digest, row["id"]))
+                eng.db.execute("UPDATE api_keys SET last_used=? WHERE id=?", (time.time(), row["id"]))
+                owner = str(row.get("owner") or "").strip().lower()
+                return owner if owner and auth_mod.has_account(owner) else ""
+        return ""
 
     def check_token(tok: str, ip: str) -> bool:
         now = time.time()
@@ -130,15 +193,53 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     def auth(request: Request) -> None:
         # Signed-in session (email/password or Google) or the service token.
-        if read_session(request.cookies):
-            return
         tok = presented(request)
-        if tok:
-            if hmac.compare_digest(tok.encode(), token.encode()):
-                return
-            if session_email(tok):   # app may present its signed session as Bearer
-                return
-        raise HTTPException(401, "Sign in required.")
+        authenticated = bool(read_session(request.cookies))
+        if not authenticated and tok:
+            authenticated = (hmac.compare_digest(tok.encode(), token.encode())
+                             or bool(session_email(tok)) or bool(api_key_owner(tok)))
+        if not authenticated:
+            raise HTTPException(401, "Sign in required.")
+        # Central resource scoping also covers legacy endpoints whose handlers
+        # predate multi-account auth and therefore do not accept Request.
+        user = current_user(request)
+        legacy_service_credential = bool(tok and hmac.compare_digest(tok.encode(), token.encode()))
+        path = request.url.path
+        match = re.fullmatch(r"/api/bots/([^/]+)(?:/.*)?", path)
+        if match and match.group(1) not in {"import", "from_template", "pause_all"} and not path.endswith("/duplicate"):
+            if not eng.bots.get(match.group(1), owner=user) and not (
+                    legacy_service_credential and eng.bots.get(match.group(1), owner="")):
+                raise HTTPException(404, "No such Bot.")
+        match = re.fullmatch(r"/api/threads/([^/]+)(?:/.*)?", path)
+        if match and not eng.threads.get(match.group(1), owner=user) and not (
+                legacy_service_credential and eng.threads.get(match.group(1), owner="")):
+            raise HTTPException(404, "No such thread.")
+        match = re.fullmatch(r"/api/swarms/([^/]+)(?:/.*)?", path)
+        if match and not eng.db.one("SELECT id FROM swarms WHERE id=? AND owner=?", (match.group(1), user)) and not (
+                legacy_service_credential and eng.db.one("SELECT id FROM swarms WHERE id=? AND owner=''", (match.group(1),))):
+            raise HTTPException(404, "No such swarm.")
+        match = re.fullmatch(r"/api/workflows/([^/]+)(?:/.*)?", path)
+        if match and not eng.db.one("SELECT id FROM workflows WHERE id=? AND owner=?", (match.group(1), user)) and not (
+                legacy_service_credential and eng.db.one("SELECT id FROM workflows WHERE id=? AND owner=''", (match.group(1),))):
+            raise HTTPException(404, "No such workflow.")
+        match = re.fullmatch(r"/api/routines/([^/]+)(?:/.*)?", path)
+        if match:
+            routine = eng.routines.get(match.group(1))
+            if not routine or (not eng.bots.get(routine.get("bot_id", ""), owner=user) and not (
+                    legacy_service_credential and eng.bots.get(routine.get("bot_id", ""), owner=""))):
+                raise HTTPException(404, "No such routine.")
+        match = re.fullmatch(r"/api/triggers/([^/]+)(?:/.*)?", path)
+        if match:
+            trigger = eng.db.one("SELECT bot_id FROM triggers WHERE id=?", (match.group(1),))
+            if not trigger or (not eng.bots.get(trigger["bot_id"], owner=user) and not (
+                    legacy_service_credential and eng.bots.get(trigger["bot_id"], owner=""))):
+                raise HTTPException(404, "No such trigger.")
+        match = re.fullmatch(r"/api/rules/(\d+)", path)
+        if match:
+            rule = eng.db.one("SELECT bot_id FROM approval_rules WHERE id=?", (int(match.group(1)),))
+            if not rule or (not eng.bots.get(rule["bot_id"], owner=user) and not (
+                    legacy_service_credential and eng.bots.get(rule["bot_id"], owner=""))):
+                raise HTTPException(404, "No such rule.")
 
     def session_email(raw: str) -> str | None:
         """Email from a valid signed session string, else None."""
@@ -154,7 +255,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             return None
         if d.get("exp", 0) < time.time():
             return None
-        return d.get("email")
+        email = str(d.get("email") or "").strip().lower()
+        return email if email and auth_mod.has_account(email) else None
 
     def read_session(cookies) -> str | None:
         """Email from a valid signed session cookie, else None."""
@@ -162,7 +264,19 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     def current_user(request: Request) -> str:
         """Email of the signed-in user from the session, else empty string."""
-        return read_session(request.cookies) or session_email(presented(request)) or ""
+        user = read_session(request.cookies) or session_email(presented(request))
+        if user:
+            return user
+        # The service token is the backwards-compatible desktop/API credential.
+        # Attribute service-token requests to the legacy owner so ownership,
+        # plan limits, usage, and plugin secrets remain consistent.
+        tok = presented(request)
+        if tok and hmac.compare_digest(tok.encode(), token.encode()):
+            return auth_mod.email()
+        owner = api_key_owner(tok)
+        if owner:
+            return owner
+        return ""
 
     def require_admin(request: Request) -> str:
         """Return the current user's email if they are an admin, else raise 403."""
@@ -178,8 +292,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         sig = hmac.new(sess_sec.encode(), payload.encode(), hashlib.sha256).hexdigest()
         return payload + "." + sig
 
-    def issue_session(response: Response, addr: str) -> None:
-        response.set_cookie("zt_session", session_string(addr), httponly=True, samesite="strict", max_age=86400 * 30, secure=True)
+    def issue_session(response: Response, addr: str, secure: bool = True) -> None:
+        response.set_cookie("zt_session", session_string(addr), httponly=True, samesite="strict", max_age=86400 * 30, secure=secure)
 
     api = Depends(auth)
 
@@ -196,7 +310,12 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     # --------------------------------------------------------------- basics
     @app.get("/api/health")
     def health() -> dict:
-        return {"ok": True, "name": APP_NAME, "version": VERSION}
+        release = {}
+        try:
+            release = json.loads(Path("/tmp/apkserve/release.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        return {"ok": True, "name": APP_NAME, "version": VERSION, "release": release}
 
     @app.post("/api/login")
     def login(request: Request, response: Response, body: dict = Body(...)) -> dict:
@@ -213,14 +332,19 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                 login_fails[ip].append(now)
                 raise HTTPException(401, "That email or password is not right.")
         login_fails.pop(ip, None)
-        issue_session(response, addr)
+        issue_session(response, addr, request.url.scheme == "https")
         return {"ok": True, "email": addr, "session": session_string(addr)}
 
     @app.get("/api/auth_status")
     def auth_status(request: Request) -> dict:
         user = current_user(request)
         return {"needs_setup": not auth_mod.has_account(), "signed_in": bool(user),
-                "email": user, "google_ready": bool(auth_mod.google_email(user)) if user else False}
+                # This is a capability flag for the sign-in screen, not a user
+                # profile field. Anonymous callers learn only whether Google
+                # sign-in has a configured binding; the email remains private.
+                "email": user, "google_ready": bool(
+                    auth_mod.google_email(user) if user else
+                    any(auth_mod.google_email(addr) for addr in auth_mod.list_accounts()))}
 
     @app.get("/api/me", dependencies=[api])
     def me(request: Request) -> dict:
@@ -256,10 +380,10 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         try:
             auth_mod.create_account(addr, str(body.get("password", "")))
         except ValueError as e:
-            login_fails[ip].append(now)
+            login_fails.setdefault(ip, []).append(now)
             raise HTTPException(400, str(e))
         login_fails.pop(ip, None)
-        issue_session(response, addr)
+        issue_session(response, addr, request.url.scheme == "https")
         # The mobile app saves this token immediately after creating the
         # account — without it every later call 401s and sign-up "refuses".
         return {"ok": True, "email": addr, "session": session_string(addr)}
@@ -277,7 +401,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             # Google sign-up: create the account (no password) and bind this Google address to it.
             auth_mod.create_account(addr, None, google_only=True)
         auth_mod.set_google_email(addr, addr)
-        issue_session(response, addr)
+        issue_session(response, addr, request.url.scheme == "https")
         return {"ok": True, "email": addr, "session": session_string(addr)}
 
     @app.post("/api/logout")
@@ -291,6 +415,38 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         want = str(body.get("confirm", "")).strip().lower()
         if not want or want != user.strip().lower():
             raise HTTPException(400, "Type your email address to confirm deleting the account.")
+        # Revoke API keys and remove account-owned records before deleting the
+        # credential file.  Bot/thread rows predate account ownership columns,
+        # so delete their dependent records explicitly as well.
+        bot_rows = eng.db.query("SELECT id FROM bots WHERE owner=?", (user,))
+        bot_ids = [str(r["id"]) for r in bot_rows]
+        thread_rows = eng.db.query("SELECT id FROM threads WHERE owner=?", (user,))
+        thread_ids = [str(r["id"]) for r in thread_rows]
+        if bot_ids:
+            marks = ",".join("?" for _ in bot_ids)
+            thread_ids += [str(r["id"]) for r in eng.db.query(f"SELECT id FROM threads WHERE bot_id IN ({marks})", bot_ids)]
+            for table, col in (("approvals", "bot_id"), ("actions", "bot_id"),
+                               ("turns", "bot_id"), ("memories", "bot_id"), ("routines", "bot_id"),
+                               ("routine_runs", "bot_id"), ("recordings", "bot_id"), ("triggers", "bot_id"),
+                               ("notifications", "bot_id"), ("engineering_bots", "bot_id")):
+                eng.db.execute(f"DELETE FROM {table} WHERE {col} IN ({marks})", bot_ids)
+            eng.db.execute(f"DELETE FROM bots WHERE id IN ({marks})", bot_ids)
+        if thread_ids:
+            thread_ids = list(dict.fromkeys(thread_ids))
+            marks = ",".join("?" for _ in thread_ids)
+            for table in ("messages", "approvals", "actions", "turns"):
+                eng.db.execute(f"DELETE FROM {table} WHERE thread_id IN ({marks})", thread_ids)
+            eng.db.execute(f"DELETE FROM threads WHERE id IN ({marks})", thread_ids)
+        for table in ("api_keys", "usage", "mcp_servers", "notifications", "goals", "spaces", "push_tokens",
+                      "community_templates", "swarms", "workflows", "webhooks", "email_templates", "scheduled_jobs",
+                      "files", "project_tasks", "contacts", "invoices", "expenses", "time_entries",
+                      "approval_workflows", "audit_logs", "exports", "backups", "engineering_tasks"):
+            try:
+                eng.db.execute(f"DELETE FROM {table} WHERE owner=?", (user,))
+            except Exception:
+                # Keep deletion compatible with older databases missing an
+                # optional table; the account credential is still removed.
+                pass
         auth_mod.delete_account(user)
         response.delete_cookie("zt_session")
         return {"ok": True, "deleted": True}
@@ -319,10 +475,15 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         for pid, p in eng.settings.profiles().items():
             if allowed is not None and pid not in allowed:
                 continue
-            out.append({**p, "id": pid, "key_set": secrets.has_secret(f"provider:{pid}"),
+            public = {k: v for k, v in p.items() if str(k).lower() not in {"api_key", "key", "secret", "token", "password", "fallback_api_key", "fallback_api_keys"}}
+            if public.get("base_url"):
+                public["base_url"] = re.sub(r"(https?://)[^/@]+@", r"\1", str(public["base_url"]), flags=re.I)
+                public["base_url"] = re.sub(r"([?&](?:api_?key|token|secret|password)=)[^&#]+", r"\1[redacted]", public["base_url"], flags=re.I)
+            out.append({**public, "id": pid, "key_set": secrets.has_secret(f"provider:{pid}"),
                         "fallback_key_set": bool(_fallback_keys(pid)),
                         "fallback_key_count": len(_fallback_keys(pid)),
-                        "preset": pid in PROVIDER_PRESETS})
+                        "preset": pid in PROVIDER_PRESETS,
+                        "is_default": str(eng.settings.get("default_profile", "")) == str(pid)})
         return out
 
     def _public_settings() -> dict:
@@ -354,9 +515,12 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def bots_create(request: Request, body: dict = Body(...)) -> dict:
         user = current_user(request)
         # Plan enforcement: bot cap.
+        service_request = hmac.compare_digest(presented(request).encode(), token.encode())
         limits = auth_mod.plan_limits(auth_mod.plan_for(user))
-        existing = eng.bots.list(owner=user)
-        if limits["max_bots"] and len(existing) >= limits["max_bots"]:
+        # Legacy ownerless Bots remain visible for backward compatibility but
+        # do not consume a newly signed-in account's personal plan allowance.
+        owned_count = int(eng.db.scalar("SELECT COUNT(*) FROM bots WHERE owner=? AND archived=0", (user,), 0))
+        if not service_request and limits["max_bots"] and owned_count >= limits["max_bots"]:
             raise HTTPException(403, f"Your {limits['label']} plan allows {limits['max_bots']} bots. Upgrade to create more.")
         bot = eng.bots.create(body.get("name", ""), job=body.get("job", ""), instructions=body.get("instructions", ""), emoji=body.get("emoji", "🤖"),
                               owner=user,
@@ -365,12 +529,12 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return bot
 
     @app.post("/api/bots/from_template", dependencies=[api])
-    def bots_from_template(body: dict = Body(...)) -> dict:
-        return eng.create_from_template(body["template"], body.get("name") or None)
+    def bots_from_template(request: Request, body: dict = Body(...)) -> dict:
+        return eng.create_from_template(body["template"], body.get("name") or None, owner=current_user(request))
 
     @app.post("/api/teams", dependencies=[api])
-    def teams(body: dict = Body(default={})) -> dict:
-        return eng.create_team(body.get("templates"), body.get("group_name", "Ops room"))
+    def teams(request: Request, body: dict = Body(default={})) -> dict:
+        return eng.create_team(body.get("templates"), body.get("group_name", "Ops room"), owner=current_user(request))
 
     @app.get("/api/templates", dependencies=[api])
     def templates() -> list[dict]:
@@ -392,20 +556,27 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return eng.bots.update(bot_id, owner=user, **body)
 
     @app.delete("/api/bots/{bot_id}", dependencies=[api])
-    def bots_delete(bot_id: str) -> dict:
+    def bots_delete(request: Request, bot_id: str) -> dict:
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         eng.turns.stop_bot(bot_id)
         eng.computer.browser.drop_screen(bot_id)
         eng.bots.delete(bot_id)
         return {"ok": True}
 
     @app.post("/api/bots/{bot_id}/stop", dependencies=[api])
-    def bots_stop(bot_id: str) -> dict:
+    def bots_stop(request: Request, bot_id: str) -> dict:
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         return {"stopped": eng.turns.stop_bot(bot_id)}
 
     @app.get("/api/bots/{bot_id}/export", dependencies=[api])
-    def bots_export(bot_id: str, memory: bool = False) -> Response:
+    def bots_export(request: Request, bot_id: str, memory: bool = False) -> Response:
+        bot = eng.bots.get(bot_id, owner=current_user(request))
+        if not bot:
+            raise HTTPException(404, "No such Bot.")
         data = packages.export_bot(eng, bot_id, include_memory=memory)
-        name = re.sub(r"[^\w\-]+", "_", (eng.bots.get(bot_id) or {}).get("name", "bot"))
+        name = re.sub(r"[^\w\-]+", "_", bot.get("name", "bot"))
         return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}.gbbot"'})
 
     @app.post("/api/bots/import", dependencies=[api])
@@ -414,15 +585,23 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return await asyncio.to_thread(packages.import_bot, eng, data, request.query_params.get("name"))
 
     @app.get("/api/rules", dependencies=[api])
-    def rules_list(bot_id: str = "") -> list[dict]:
-        return eng.approvals.rules(bot_id or None)
+    def rules_list(request: Request, bot_id: str = "") -> list[dict]:
+        user = current_user(request)
+        if bot_id:
+            if not eng.bots.get(bot_id, owner=user):
+                raise HTTPException(404, "No such Bot.")
+            return eng.approvals.rules(bot_id)
+        owned = {b["id"] for b in eng.bots.list(owner=user)}
+        return [r for r in eng.approvals.rules(None) if str(r.get("bot_id", "")) in owned]
 
     @app.post("/api/rules", dependencies=[api])
-    def rules_create(body: dict = Body(default={})) -> dict:
+    def rules_create(request: Request, body: dict = Body(default={})) -> dict:
         bot_id = str(body.get("bot_id", "")).strip()
         category = str(body.get("category", "")).strip()
         if not bot_id or not category:
             raise HTTPException(400, "bot_id and category are required.")
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         return eng.approvals.create_rule(bot_id, category, str(body.get("pattern", "*")))
 
     @app.delete("/api/rules/{rid}", dependencies=[api])
@@ -457,14 +636,18 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                 "approvals": [a for a in eng.approvals.list("pending") if a["thread_id"] == tid]}
 
     @app.put("/api/threads/{tid}", dependencies=[api])
-    def thread_rename(tid: str, body: dict = Body(...)) -> dict:
+    def thread_rename(request: Request, tid: str, body: dict = Body(...)) -> dict:
+        if not eng.threads.get(tid, owner=current_user(request)):
+            raise HTTPException(404, "No such thread.")
         eng.threads.rename(tid, body.get("title", ""))
         return {"ok": True}
 
     @app.delete("/api/threads/{tid}", dependencies=[api])
-    def thread_delete(tid: str) -> dict:
+    def thread_delete(request: Request, tid: str) -> dict:
+        th = eng.threads.get(tid, owner=current_user(request))
+        if not th:
+            raise HTTPException(404, "No such thread.")
         eng.turns.stop_thread(tid)
-        th = eng.threads.get(tid)
         if th and th["group_id"]:
             eng.messaging.delete_group(th["group_id"])
         else:
@@ -472,42 +655,96 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/threads/{tid}/messages", dependencies=[api])
-    def thread_post(tid: str, body: dict = Body(...)) -> dict:
+    def thread_post(request: Request, tid: str, body: dict = Body(...)) -> dict:
+        owner = current_user(request)
+        if not eng.threads.get(tid, owner=owner):
+            raise HTTPException(404, "No such thread.")
+        # Mobile clients retry timed-out sends.  A client-generated request ID
+        # lets the server return the original result instead of starting a
+        # second turn when the first request already succeeded.
+        request_id = str(body.get("request_id") or "").strip()[:120]
+        if request_id:
+            previous = eng.db.one("SELECT response FROM message_requests WHERE request_id=? AND owner=? AND thread_id=?",
+                                  (request_id, owner, tid))
+            if previous:
+                try:
+                    return json.loads(previous.get("response") or "{}")
+                except (TypeError, ValueError):
+                    pass
         # A turn is about to run: hold the VM awake for it (renews at most every
         # five minutes, fire-and-forget, never blocks the send).
         host_mod.lease_soon(900)
         paths_: list[str] = []
         notes: list[str] = []
-        for im in (body.get("images") or [])[:6]:
-            raw = base64.b64decode(im.get("data", ""))
-            if len(raw) > 12 * 1024 * 1024:
-                raise ValueError("Attachment is too large (max 12 MB).")
-            name = re.sub(r"[^A-Za-z0-9._ -]", "_", str(im.get("name") or "")).strip()[:80]
-            mime = str(im.get("type") or "").lower()
-            is_image = (mime.startswith("image/") or raw[:3] == b"\xff\xd8\xff"
-                        or raw[:8] == b"\x89PNG\r\n\x1a\n" or mime in ("", "application/octet-stream") and raw[:4] == b"GIF8")
-            if is_image:
-                ext = ".png" if (mime == "image/png" or raw[:8] == b"\x89PNG\r\n\x1a\n") else ".jpg"
-                p = paths.screenshots_dir() / f"upload-{int(time.time() * 1000)}-{len(paths_)}{ext}"
-                p.write_bytes(raw)
-                paths_.append(str(p))
-            else:
-                # Any other file (PDF, docx, zip…) goes into the shared workspace so
-                # the Bot can open it with its normal file tools instead of trying
-                # to decode it as an image.
-                d = paths.workspace_dir() / "shared" / "uploads"
-                d.mkdir(parents=True, exist_ok=True)
-                base = os.path.splitext(name)[0] or "file"
-                ext = os.path.splitext(name)[1][:12] or ""
-                p = d / f"{base[:60]}-{int(time.time() * 1000)}{ext}"
-                p.write_bytes(raw)
-                rel = p.relative_to(paths.workspace_dir()).as_posix()
-                notes.append(f"[Attached file saved to {rel} - open it with read_file, "
-                             "or use python_run for binary formats.]")
+        attachment_rows: list[dict] = []
+        total_bytes = 0
+        for im in (body.get("images") or [])[:attachments_mod.MAX_FILES]:
+            try:
+                raw = base64.b64decode(str(im.get("data", "")), validate=False)
+                total_bytes += len(raw)
+                if total_bytes > attachments_mod.MAX_TOTAL_BYTES:
+                    raise attachments_mod.AttachmentError("Attachments are too large together (maximum 48 MB per message).")
+                info = attachments_mod.ingest(raw, str(im.get("name") or "file.bin"), str(im.get("type") or ""), paths.workspace_dir())
+            except (ValueError, TypeError, attachments_mod.AttachmentError) as exc:
+                raise HTTPException(413, str(exc)) from exc
+            rel = str(info["path"])
+            abs_path = paths.workspace_dir() / rel
+            # Vision providers consume a real image path. Keep a stable screenshot
+            # copy too so the existing in-chat image endpoint can render it.
+            if info.get("kind") == "image":
+                ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(str(info.get("mime")), ".bin")
+                shot = paths.screenshots_dir() / f"upload-{info['sha256'][:16]}{ext}"
+                try:
+                    if not shot.exists():
+                        shutil.copyfile(abs_path, shot)
+                    paths_.append(str(shot))
+                except OSError as exc:
+                    raise HTTPException(500, f"Could not store image attachment: {exc}") from exc
+            notes.append(attachments_mod.manifest(info))
+            row = {
+                "id": attachments_mod.record_id(owner, info["sha256"]), "owner": owner, "name": info["name"], "path": rel,
+                "size": int(info["size"]), "mime": info["mime"], "created_at": time.time(),
+                "sha256": info["sha256"], "kind": info.get("kind", "binary"), "status": info.get("status", "stored"),
+                "preview": str(info.get("preview") or "")[:attachments_mod.MAX_PREVIEW_CHARS],
+                "processing_error": str(info.get("processing_error") or "")[:240], "source": "chat", "updated_at": time.time(),
+            }
+            if not eng.db.one("SELECT id FROM files WHERE owner=? AND sha256=?", (owner, info["sha256"])):
+                eng.db.insert("files", row)
+                queue_attachment_processing(info, owner)
+            attachment_rows.append(info)
         text = body.get("text", "")
         if notes:
-            text = (text + "\n\n" if text.strip() else "") + "\n".join(notes)
-        return eng.send_user_message(tid, text, paths_, parent_id=int(body.get("parent_id") or 0))
+            text = (text + "\n\n" if text.strip() else "") + "\n\n".join(notes)
+        out = eng.send_user_message(tid, text, paths_, parent_id=int(body.get("parent_id") or 0))
+        out["attachments"] = attachment_rows
+        if request_id:
+            try:
+                eng.db.insert("message_requests", {"request_id": request_id, "owner": owner, "thread_id": tid,
+                                                    "response": json.dumps(out, ensure_ascii=False), "created_at": time.time()})
+            except Exception:
+                # Another retry may have won the race.  The original turn is
+                # already running, so returning its result is still safe.
+                pass
+        return out
+
+    @app.post("/api/threads/{tid}/schedule", dependencies=[api])
+    def thread_schedule(request: Request, tid: str, body: dict = Body(...)) -> dict:
+        """Persist a one-off message in the backend scheduler."""
+        owner = current_user(request)
+        th = eng.threads.get(tid, owner=owner)
+        if not th:
+            raise HTTPException(404, "No such thread.")
+        text = str(body.get("text") or "").strip()
+        run_at = float(body.get("run_at") or 0)
+        if not text or run_at <= time.time() or run_at > time.time() + 366 * 86400:
+            raise HTTPException(400, "Provide message text and a future run_at timestamp.")
+        jid = new_id()
+        eng.db.insert("scheduled_jobs", {"id": jid, "owner": owner, "bot_id": th.get("bot_id") or "",
+                                          "thread_id": tid, "command": text, "run_at": run_at,
+                                          "kind": "message", "enabled": 1, "created_at": time.time(), "last_run": 0})
+        if eng.routines.sched.running:
+            eng.routines._schedule_message(eng.db.one("SELECT * FROM scheduled_jobs WHERE id=?", (jid,)))
+        return {"ok": True, "job_id": jid, "run_at": run_at}
 
     @app.post("/api/bots/pause_all", dependencies=[api])
     def bots_pause_all(body: dict = Body(default={})) -> dict:
@@ -527,6 +764,32 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def goals_list(request: Request) -> dict:
         user = current_user(request)
         return {"goals": eng.goals.list(user if not auth_mod.is_admin(user) else None)}
+
+    @app.get("/api/goals/{gid}/activity", dependencies=[api])
+    def goal_activity(request: Request, gid: str, limit: int = 100) -> dict:
+        """Actual execution history for an owned goal, joined from its thread."""
+        user = current_user(request)
+        goal = eng.goals.get(gid, user if not auth_mod.is_admin(user) else None)
+        if not goal:
+            raise HTTPException(404, "No such goal.")
+        lim = max(1, min(200, int(limit)))
+        tid = str(goal.get("thread_id") or "")
+        events: list[dict] = []
+        for row in eng.db.query("SELECT id,status,started_at,ended_at,steps,error FROM turns WHERE thread_id=? ORDER BY started_at DESC LIMIT ?", (tid, lim)):
+            events.append({"id": "turn:" + str(row["id"]), "type": "execution", "title": "Agent execution", "status": row.get("status"), "details": row.get("error") or (str(row.get("steps") or 0) + " steps"), "created_at": row.get("ended_at") or row.get("started_at")})
+        for row in eng.db.query("SELECT id,author,kind,content,created_at FROM messages WHERE thread_id=? ORDER BY id DESC LIMIT ?", (tid, lim)):
+            raw = row.get("content")
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(parsed, list):
+                    raw = " ".join(str(x.get("text") or "") for x in parsed if isinstance(x, dict))
+            except (ValueError, TypeError):
+                pass
+            events.append({"id": "message:" + str(row["id"]), "type": "message", "title": (row.get("author") or "Agent") + " update", "status": row.get("kind") or "text", "details": str(raw or "")[:500], "created_at": row.get("created_at")})
+        for row in eng.db.query("SELECT id,tool,summary,status,created_at,decided_at FROM approvals WHERE thread_id=? ORDER BY created_at DESC LIMIT ?", (tid, lim)):
+            events.append({"id": "approval:" + str(row["id"]), "type": "approval", "title": row.get("summary") or row.get("tool") or "Approval", "status": row.get("status"), "details": row.get("tool") or "", "created_at": row.get("decided_at") or row.get("created_at")})
+        events.sort(key=lambda e: float(e.get("created_at") or 0), reverse=True)
+        return {"events": events[:lim], "next_run_at": goal.get("next_run_at"), "last_report_at": goal.get("last_report_at")}
 
     @app.post("/api/goals", dependencies=[api])
     def goals_create(request: Request, body: dict = Body(...)) -> dict:
@@ -553,6 +816,89 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             raise HTTPException(404, "No such goal.")
         eng.goals._prod(g)  # noqa: SLF001 - explicit "work on it now" from the user
         return {"ok": True, "goal": eng.goals.get(gid)}
+
+    # ------------------------------------------------------------- saved Spaces
+    # A Space is a pinned, reusable native-widget app saved from an assistant
+    # response. Its buttons still send messages to the Bot; consequential work
+    # therefore continues through the existing tool and approval pipeline.
+    @app.get("/api/spaces", dependencies=[api])
+    def spaces_list(request: Request) -> dict:
+        user = current_user(request)
+        rows = eng.db.query("SELECT * FROM spaces WHERE owner=? ORDER BY pinned DESC, updated_at DESC", (user,))
+        for row in rows:
+            try:
+                row["components"] = json.loads(row.get("components") or "[]")
+            except (TypeError, ValueError):
+                row["components"] = []
+        return {"spaces": rows}
+
+    @app.post("/api/spaces", dependencies=[api])
+    def spaces_create(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        title = str(body.get("title") or "").strip()[:120]
+        if not title:
+            raise HTTPException(400, "A Space needs a title.")
+        bot_id = str(body.get("bot_id") or "").strip()
+        thread_id = str(body.get("thread_id") or "").strip()
+        if bot_id:
+            bot = eng.bots.get(bot_id, owner=user)
+            if not bot and presented(request) and hmac.compare_digest(presented(request).encode(), token.encode()):
+                bot = eng.bots.get(bot_id, owner="")
+            if not bot:
+                raise HTTPException(404, "No such Bot.")
+        if thread_id:
+            thread = eng.db.one("SELECT bot_id FROM threads WHERE id=?", (thread_id,))
+            if not thread or (bot_id and thread.get("bot_id") != bot_id):
+                raise HTTPException(404, "No such conversation for this Space.")
+            if not bot_id:
+                bot_id = str(thread.get("bot_id") or "")
+                bot = eng.bots.get(bot_id, owner=user)
+                if not bot and presented(request) and hmac.compare_digest(presented(request).encode(), token.encode()):
+                    bot = eng.bots.get(bot_id, owner="")
+                if not bot:
+                    raise HTTPException(404, "No such Bot.")
+        components = clean_space_components(body.get("components", []))
+        sid = new_id()
+        ts = now()
+        row = {"id": sid, "owner": user, "bot_id": bot_id, "thread_id": thread_id, "title": title,
+               "description": str(body.get("description") or "").strip()[:500],
+               "components": jdump(components), "pinned": int(bool(body.get("pinned", True))),
+               "created_at": ts, "updated_at": ts}
+        eng.db.insert("spaces", row)
+        row["components"] = components
+        return row
+
+    @app.put("/api/spaces/{sid}", dependencies=[api])
+    def spaces_update(request: Request, sid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT * FROM spaces WHERE id=? AND owner=?", (sid, user))
+        if not row:
+            raise HTTPException(404, "No such Space.")
+        patch: dict[str, Any] = {"updated_at": now()}
+        if "title" in body:
+            title = str(body.get("title") or "").strip()
+            if not title:
+                raise HTTPException(400, "A Space needs a title.")
+            patch["title"] = title[:120]
+        if "description" in body:
+            patch["description"] = str(body.get("description") or "").strip()[:500]
+        if "components" in body:
+            patch["components"] = jdump(clean_space_components(body["components"]))
+        if "pinned" in body:
+            patch["pinned"] = int(bool(body["pinned"]))
+        eng.db.update("spaces", sid, patch)
+        result = eng.db.one("SELECT * FROM spaces WHERE id=? AND owner=?", (sid, user)) or row
+        try:
+            result["components"] = json.loads(result.get("components") or "[]")
+        except (TypeError, ValueError):
+            result["components"] = []
+        return result
+
+    @app.delete("/api/spaces/{sid}", dependencies=[api])
+    def spaces_delete(request: Request, sid: str) -> dict:
+        user = current_user(request)
+        cur = eng.db.execute("DELETE FROM spaces WHERE id=? AND owner=?", (sid, user))
+        return {"ok": bool(cur)}
 
     # ------------------------------------------------------------------ briefing
     @app.get("/api/briefing", dependencies=[api])
@@ -649,32 +995,41 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     # --------------------------------------------------------------- groups
     @app.get("/api/groups", dependencies=[api])
-    def groups_list(pairs: bool = False) -> list[dict]:
-        return eng.messaging.list_groups(include_pairs=pairs)
+    def groups_list(request: Request, pairs: bool = False) -> list[dict]:
+        return eng.messaging.list_groups(include_pairs=pairs, owner=current_user(request))
 
     @app.post("/api/groups", dependencies=[api])
-    def groups_create(body: dict = Body(...)) -> dict:
-        return eng.messaging.create_group(body["name"], body.get("members", []), body.get("lead", ""), body.get("goal", ""))
+    def groups_create(request: Request, body: dict = Body(...)) -> dict:
+        return eng.messaging.create_group(body["name"], body.get("members", []), body.get("lead", ""), body.get("goal", ""), owner=current_user(request))
 
     @app.put("/api/groups/{gid}", dependencies=[api])
-    def groups_update(gid: str, body: dict = Body(...)) -> dict:
-        return eng.messaging.update_group(gid, **body)
+    def groups_update(request: Request, gid: str, body: dict = Body(...)) -> dict:
+        return eng.messaging.update_group(gid, owner=current_user(request), **body)
 
     @app.delete("/api/groups/{gid}", dependencies=[api])
-    def groups_delete(gid: str) -> dict:
-        g = eng.messaging.get_group(gid)
+    def groups_delete(request: Request, gid: str) -> dict:
+        g = eng.messaging.get_group(gid, owner=current_user(request))
         if g:
             eng.turns.stop_thread(g["thread_id"])
-        eng.messaging.delete_group(gid)
+        eng.messaging.delete_group(gid, owner=current_user(request))
         return {"ok": True}
 
     # ------------------------------------------------------------ approvals
     @app.get("/api/approvals", dependencies=[api])
-    def approvals_list(status: str = "pending", bot_id: str | None = None, limit: int = 100) -> list[dict]:
-        return eng.approvals.list(None if status == "all" else status, bot_id, limit)
+    def approvals_list(request: Request, status: str = "pending", bot_id: str | None = None, limit: int = 100) -> list[dict]:
+        user = current_user(request)
+        if bot_id and not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        owned = {b["id"] for b in eng.bots.list(owner=user)}
+        return [a for a in eng.approvals.list(None if status == "all" else status, bot_id,
+                                               max(1, min(limit, 200)))
+                if str(a.get("bot_id", "")) in owned]
 
     @app.post("/api/approvals/{aid}/decide", dependencies=[api])
-    def approvals_decide(aid: str, body: dict = Body(...)) -> dict:
+    def approvals_decide(request: Request, aid: str, body: dict = Body(...)) -> dict:
+        pending = eng.approvals.get(aid)
+        if not pending or not eng.bots.get(str(pending.get("bot_id", "")), owner=current_user(request)):
+            raise HTTPException(404, "No such approval.")
         r = eng.approvals.decide(aid, bool(body.get("approve")), bool(body.get("remember")), body.get("note", ""), body.get("answer", ""),
                                  full_access=bool(body.get("full_access")))
         if not r:
@@ -704,6 +1059,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                     "item": details.get("item") or details.get("product") or "",
                     "image_url": details.get("image_url") or details.get("thumbnail") or "",
                     "action": details.get("action") or details.get("tool") or "",
+                    "resources": details.get("resources") if isinstance(details.get("resources"), list) else [],
                     "created_at": a.get("created_at", 0),
                     "thread_id": a.get("thread_id", ""),
                 })
@@ -783,20 +1139,28 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     # --------------------------------------------------------------- memory
     @app.get("/api/bots/{bot_id}/memory", dependencies=[api])
-    def memory_list(bot_id: str) -> list[dict]:
+    def memory_list(request: Request, bot_id: str) -> list[dict]:
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         return eng.memory.list(bot_id)
 
     @app.post("/api/bots/{bot_id}/memory", dependencies=[api])
-    def memory_add(bot_id: str, body: dict = Body(...)) -> dict:
+    def memory_add(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         mid = eng.memory.add(bot_id, body.get("kind", "fact"), body.get("text", ""), source="user", verify=bool(body.get("verify")), pinned=bool(body.get("pinned")))
         return {"id": mid}
 
     @app.put("/api/bots/{bot_id}/memory/{mid}", dependencies=[api])
-    def memory_update(bot_id: str, mid: int, body: dict = Body(...)) -> dict:
+    def memory_update(request: Request, bot_id: str, mid: int, body: dict = Body(...)) -> dict:
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         return {"ok": eng.memory.update(bot_id, mid, body.get("text"), body.get("kind"), body.get("pinned"))}
 
     @app.delete("/api/bots/{bot_id}/memory/{mid}", dependencies=[api])
-    def memory_delete(bot_id: str, mid: int) -> dict:
+    def memory_delete(request: Request, bot_id: str, mid: int) -> dict:
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         return {"ok": eng.memory.forget(bot_id, mid)}
 
     @app.get("/api/projects", dependencies=[api])
@@ -833,24 +1197,38 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return eng.messaging.update_handoff(hid, "user", body["status"], body.get("note", ""))
 
     @app.get("/api/followups", dependencies=[api])
-    def followups_list(bot_id: str | None = None) -> list[dict]:
-        return eng.messaging.list_followups(bot_id)
+    def followups_list(request: Request, bot_id: str | None = None) -> list[dict]:
+        user = current_user(request)
+        if auth_mod.is_admin(user):
+            return eng.messaging.list_followups(bot_id)
+        owned = [str(b["id"]) for b in eng.bots.list(owner=user)]
+        if bot_id:
+            if bot_id not in owned:
+                raise HTTPException(404, "No such Bot.")
+            owned = [bot_id]
+        return sorted([f for bid in owned for f in eng.messaging.list_followups(bid)], key=lambda f: f.get("due_at") or 0)
 
     @app.delete("/api/followups/{fid}", dependencies=[api])
-    def followups_cancel(fid: str) -> dict:
+    def followups_cancel(request: Request, fid: str) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT bot_id FROM followups WHERE id=?", (fid,))
+        if not row or (not auth_mod.is_admin(user) and not eng.bots.get(str(row.get("bot_id") or ""), owner=user)):
+            raise HTTPException(404, "No such follow-up.")
         eng.messaging.cancel_followup(fid)
         return {"ok": True}
 
     # ------------------------------------------------------------- computer
     @app.get("/api/computer", dependencies=[api])
-    def computer_status() -> dict:
+    def computer_status(request: Request) -> dict:
+        require_admin(request)
         d = eng.computer.status()
         d["terminal"] = list(eng.computer.terminal_log)[-30:]
         return d
 
     @app.post("/api/computer/restart", dependencies=[api])
-    def computer_restart() -> dict:
+    def computer_restart(request: Request) -> dict:
         """Recover: close every browser screen and start the browser cleanly again."""
+        require_admin(request)
         try:
             for b in eng.bots.list():
                 try:
@@ -863,8 +1241,9 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return {"ok": True, "restarted": True}
 
     @app.post("/api/computer/reset", dependencies=[api])
-    def computer_reset() -> dict:
+    def computer_reset(request: Request) -> dict:
         """Reset: recover the browser and clear the terminal history / takeovers."""
+        require_admin(request)
         try:
             for b in eng.bots.list():
                 try:
@@ -1031,6 +1410,44 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def skills_list() -> list[dict]:
         return eng.skills.list()
 
+    @app.post("/api/skills/import/openai-plugin", dependencies=[api])
+    def skills_import_openai_plugin(body: dict = Body(...)) -> dict:
+        """Import a named OpenAI plugin's published SKILL.md files as reviewable drafts."""
+        plugin_id = re.sub(r"[^a-z0-9-]", "", str(body.get("plugin_id") or "").lower())[:80]
+        if not plugin_id:
+            raise HTTPException(400, "A plugin identifier is required.")
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "ZerotheBot"}
+        root = f"https://api.github.com/repos/openai/plugins/contents/plugins/{plugin_id}/skills"
+        try:
+            resp = httpx.get(root, headers=headers, timeout=10.0, follow_redirects=False)
+            if resp.status_code == 404:
+                raise HTTPException(404, "This plugin does not publish installable skill files.")
+            resp.raise_for_status()
+            folders = [x for x in resp.json() if x.get("type") == "dir"][:25]
+            imported = []
+            for folder in folders:
+                path = str(folder.get("path") or "")
+                if not re.fullmatch(rf"plugins/{re.escape(plugin_id)}/skills/[a-zA-Z0-9_.-]+", path):
+                    continue
+                raw_url = f"https://raw.githubusercontent.com/openai/plugins/main/{path}/SKILL.md"
+                skill_resp = httpx.get(raw_url, headers={"User-Agent": "ZerotheBot"}, timeout=10.0, follow_redirects=False)
+                if skill_resp.status_code == 404:
+                    continue
+                skill_resp.raise_for_status()
+                if len(skill_resp.content) > 160_000:
+                    continue
+                raw = skill_resp.text
+                meta, skill_body = skills_mod.parse(raw)
+                skill_name = skills_mod.slug(f"openai-{plugin_id}-{folder.get('name') or 'skill'}")
+                safe_meta = {"name": skill_name, "description": str(meta.get("description") or f"Imported workflow from the OpenAI {plugin_id} plugin")[:500],
+                             "status": "draft", "source": f"github.com/openai/plugins/{path}"}
+                imported.append(eng.skills.save(skill_name, skills_mod.dump(safe_meta, skill_body)))
+            return {"plugin_id": plugin_id, "imported": imported, "count": len(imported), "status": "draft"}
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, "Could not import this plugin from the official repository.") from exc
+
     @app.get("/api/skills/{name}", dependencies=[api])
     def skills_get(name: str) -> dict:
         s = eng.skills.get(name)
@@ -1059,11 +1476,17 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     # -------------------------------------------------------------- routines
     @app.get("/api/routines", dependencies=[api])
-    def routines_list(bot_id: str | None = None) -> list[dict]:
-        return eng.routines.list(bot_id)
+    def routines_list(request: Request, bot_id: str | None = None) -> list[dict]:
+        user = current_user(request)
+        rows = eng.routines.list(bot_id)
+        owned = {b["id"] for b in eng.bots.list(owner=user)}
+        return [r for r in rows if r.get("bot_id") in owned]
 
     @app.post("/api/routines", dependencies=[api])
-    def routines_create(body: dict = Body(...)) -> dict:
+    def routines_create(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(str(body.get("bot_id", "")), owner=user):
+            raise HTTPException(404, "No such Bot.")
         return eng.routines.create(body["bot_id"], body.get("name", "Routine"), body["cron"], body.get("skill", ""), body.get("prompt", ""),
                                    bool(body.get("enabled", True)), bool(body.get("dry_run", False)), body.get("notify", "always"),
                                    bool(body.get("catch_up", False)),
@@ -1072,22 +1495,42 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                                    kill_condition=str(body.get("kill_condition") or ""))
 
     @app.put("/api/routines/{rid}", dependencies=[api])
-    def routines_update(rid: str, body: dict = Body(...)) -> dict:
+    def routines_update(request: Request, rid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        row = eng.routines.get(rid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=user):
+            raise HTTPException(404, "No such routine.")
+        if "bot_id" in body and not eng.bots.get(str(body["bot_id"]), owner=user):
+            raise HTTPException(404, "No such Bot.")
         return eng.routines.update(rid, **body)
 
     @app.delete("/api/routines/{rid}", dependencies=[api])
-    def routines_delete(rid: str) -> dict:
+    def routines_delete(request: Request, rid: str) -> dict:
+        row = eng.routines.get(rid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such routine.")
         eng.routines.delete(rid)
         return {"ok": True}
 
     @app.post("/api/routines/{rid}/run", dependencies=[api])
-    def routines_run(rid: str) -> dict:
+    def routines_run(request: Request, rid: str) -> dict:
+        row = eng.routines.get(rid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such routine.")
         eng.routines.run_now(rid)
         return {"ok": True}
 
     @app.get("/api/routine_runs", dependencies=[api])
-    def routine_runs(routine_id: str | None = None, bot_id: str | None = None, limit: int = 50) -> list[dict]:
-        return eng.routines.runs(routine_id, bot_id, limit)
+    def routine_runs(request: Request, routine_id: str | None = None, bot_id: str | None = None, limit: int = 50) -> list[dict]:
+        user = current_user(request)
+        owned = {b["id"] for b in eng.bots.list(owner=user)}
+        if bot_id and bot_id not in owned:
+            raise HTTPException(404, "No such Bot.")
+        if routine_id:
+            r = eng.routines.get(routine_id)
+            if not r or r.get("bot_id") not in owned:
+                raise HTTPException(404, "No such routine.")
+        return [r for r in eng.routines.runs(routine_id, bot_id, max(1, min(limit, 200))) if r.get("bot_id") in owned]
 
     # ------------------------------------------------------ event triggers
     @app.get("/api/triggers", dependencies=[api])
@@ -1145,12 +1588,13 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     @app.put("/api/plugins/{pid}/config", dependencies=[api])
     def plugins_config(pid: str, request: Request, body: dict = Body(...)) -> dict:
-        eng.plugins.set_config(pid, body)
-        return eng.plugins.info(pid, owner=current_user(request))
+        user = current_user(request)
+        eng.plugins.set_config(pid, body, owner=user)
+        return eng.plugins.info(pid, owner=user)
 
     @app.post("/api/plugins/{pid}/test", dependencies=[api])
-    def plugins_test(pid: str) -> dict:
-        return {"message": eng.plugins.test(pid)}
+    def plugins_test(pid: str, request: Request) -> dict:
+        return {"message": eng.plugins.test(pid, owner=current_user(request))}
 
     @app.post("/api/plugins/{pid}/connect", dependencies=[api])
     def plugins_connect(pid: str, request: Request, mobile: int = 0) -> dict:
@@ -1502,8 +1946,199 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         rows = eng.mcp.configs()
         if user and auth_mod.is_admin(user):
             return rows
-        # A user sees their own servers plus pre-multi-user servers with no owner.
-        return [r for r in rows if not str(r.get("owner", "") or "") or r.get("owner") == user]
+        # Legacy ownerless servers are visible only to admins for reassignment;
+        # otherwise they could expose another account's stored credentials.
+        return [r for r in rows if str(r.get("owner", "") or "") == user]
+
+    @app.get("/api/mcp/registry", dependencies=[api])
+    def mcp_registry_search(request: Request, search: str = "", limit: int = 8) -> dict:
+        """Search the public MCP Registry, returning actionable remote endpoints and runtimes."""
+        query = str(search or "").strip()[:100]
+        if len(query) < 2:
+            raise HTTPException(400, "Search must contain at least two characters.")
+        try:
+            response = httpx.get(
+                "https://registry.modelcontextprotocol.io/v0.1/servers",
+                params={"search": query, "version": "latest", "limit": max(1, min(int(limit or 8), 12))},
+                timeout=8.0,
+                follow_redirects=False,
+                headers={"Accept": "application/json", "User-Agent": "ZerotheBot/connector-catalogue"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, "The MCP Registry is temporarily unavailable.") from exc
+        results = []
+        for row in payload.get("servers", [])[:12]:
+            server = row.get("server") or {}
+            remotes = []
+            for remote in server.get("remotes") or []:
+                url = str(remote.get("url") or "")
+                if url.startswith("https://") and len(url) < 2048:
+                    remotes.append({"transport": remote.get("type") or "streamable-http", "url": url})
+            packages = []
+            for package in server.get("packages") or []:
+                runtime = str(package.get("runtimeHint") or "")
+                if package.get("registryType") not in ("npm", "pypi") or runtime not in ("npx", "uvx"):
+                    continue
+                packages.append({
+                    "registry_type": package.get("registryType"),
+                    "runtime": runtime,
+                    "identifier": str(package.get("identifier") or "")[:240],
+                    "version": str(package.get("version") or "latest")[:80],
+                    "runtime_arguments": package.get("runtimeArguments") or [],
+                    "package_arguments": package.get("packageArguments") or [],
+                    "environment": package.get("environmentVariables") or [],
+                })
+            results.append({
+                "name": str(server.get("title") or server.get("name") or "MCP server")[:160],
+                "registry_name": str(server.get("name") or "")[:200],
+                "description": str(server.get("description") or "")[:500],
+                "version": str(server.get("version") or "")[:80],
+                "remotes": remotes,
+                "packages": packages,
+            })
+        return {"results": results}
+
+    # ---------------------------------------------------------------- live connectors
+    def _live_index():
+        seed = paths.resource_root() / "rn-app" / "src" / "connectorLive.packed.json"
+        return connectors_mod.LiveIndex(paths.data_dir() / "connectorLive.json", seed)
+
+    @app.get("/api/connectors/live", dependencies=[api])
+    def connectors_live(status: str = "", kind: str = "", limit: int = 5000) -> dict:
+        """Per-entry connection status generated from real probes."""
+        idx = _live_index()
+        rows = []
+        for key, v in idx.data["entries"].items():
+            k, _, cid = key.partition(":")
+            if status and v.get("status") != status:
+                continue
+            if kind and k != kind:
+                continue
+            rows.append({"kind": k, "id": cid, **v})
+            if len(rows) >= max(1, min(int(limit or 5000), 20000)):
+                break
+        return {**idx.summary(), "entries": rows}
+
+    @app.post("/api/connectors/verify", dependencies=[api])
+    def connectors_verify(body: dict = Body(...)) -> dict:
+        """Probe one catalogue entry now and persist the verdict."""
+        kind = str(body.get("kind") or "")
+        cid = str(body.get("id") or "")
+        if kind not in ("apps", "plugins", "mcps") or not cid:
+            raise HTTPException(400, "kind must be apps, plugins or mcps and id is required.")
+        cat = connectors_mod.load_catalog(paths.resource_root())
+        entry = connectors_mod.find_entry(cat, kind, cid)
+        if not entry:
+            raise HTTPException(404, "Unknown catalogue entry.")
+        idx = _live_index()
+        current = idx.get(kind, cid)
+        url = str((entry.get("registry") or {}).get("endpoint") or current.get("endpoint") or "")
+        if not url:
+            server = _registry_match(entry.get("name") or cid)
+            url = connectors_mod.registry_remote(server) if server else ""
+            if not url:
+                raise HTTPException(400, "This listing has no endpoint and the MCP Registry has no server for it.")
+        result = connectors_mod.classify(url, entry.get("name") or cid, [str(entry.get("sourceUrl") or "")])
+        saved = idx.put(kind, cid, {
+            "status": result["status"], "auth_method": result.get("auth_method", ""),
+            "endpoint": url, "transport": "streamable-http",
+            "tools": result.get("tools", 0), "reason": result.get("reason", ""),
+            "source": "verify", "checked_at": int(time.time()),
+        })
+        return {"kind": kind, "id": cid, **saved}
+
+    @app.post("/api/connectors/connect", dependencies=[api])
+    def connectors_connect(request: Request, body: dict = Body(...)) -> dict:
+        """Add a verified catalogue entry as an MCP server for this account."""
+        user = current_user(request)
+        kind = str(body.get("kind") or "")
+        cid = str(body.get("id") or "")
+        idx = _live_index()
+        live = idx.get(kind, cid)
+        if live.get("status") == "blocked":
+            raise HTTPException(400, "This endpoint is not operated by the publisher; refusing to connect.")
+        if live.get("status") not in ("ready", "needs_auth", "needs_credentials"):
+            raise HTTPException(400, "Verify this connector before connecting it.")
+        cat = connectors_mod.load_catalog(paths.resource_root())
+        entry = connectors_mod.find_entry(cat, kind, cid)
+        if not entry:
+            raise HTTPException(404, "Unknown catalogue entry.")
+        spec = connectors_mod.connect_spec(entry, live)
+        supplied_headers = body.get("headers") or {}
+        if live.get("status") == "needs_credentials":
+            if not isinstance(supplied_headers, dict) or not supplied_headers:
+                raise HTTPException(400, "This endpoint needs an authorization header or API key before it can connect.")
+            if len(supplied_headers) > 8:
+                raise HTTPException(400, "Too many authentication headers.")
+            blocked_headers = {"host", "content-length", "connection", "transfer-encoding", "upgrade", "proxy-authorization"}
+            safe_headers = {}
+            for key, value in supplied_headers.items():
+                key = str(key or "").strip()
+                value = str(value or "")
+                if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,100}", key) or key.lower() in blocked_headers:
+                    raise HTTPException(400, "An authentication header name is invalid or not allowed.")
+                if not value or len(value) > 4096 or "\r" in value or "\n" in value:
+                    raise HTTPException(400, "An authentication header value is empty or invalid.")
+                safe_headers[key] = value
+            spec["headers"] = safe_headers
+        if spec["transport"] == "sse" and spec["auth_mode"] == "oauth":
+            raise HTTPException(
+                400,
+                "This server only offers the legacy SSE transport, which cannot complete OAuth. "
+                "Use its Streamable HTTP endpoint instead.")
+        try:
+            saved = eng.mcp.save({**spec, "owner": user})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        out = {"server": saved, "auth_required": spec["auth_mode"] == "oauth"}
+        if out["auth_required"]:
+            try:
+                out["auth"] = eng.mcp.begin_auth(saved["id"], _pub_origin(request) + f"/api/mcp/{quote(saved['id'], safe='')}/oauth/callback")
+            except Exception as exc:  # noqa: BLE001
+                out["auth_error"] = str(exc)
+        return out
+
+    def _registry_match(name: str) -> dict | None:
+        try:
+            r = httpx.get(connectors_mod.REGISTRY, params={"search": str(name)[:100], "limit": 5},
+                          timeout=8.0, headers={"Accept": "application/json", "User-Agent": connectors_mod.UA})
+            r.raise_for_status()
+            return (r.json().get("servers") or [{}])[0].get("server") or None
+        except Exception:  # noqa: BLE001
+            return None
+
+    @app.post("/api/connectors/connect-all", dependencies=[api])
+    def connectors_connect_all(request: Request, body: dict = Body(default={})) -> dict:
+        """Connect every verified, credential-free connector in one call."""
+        user = current_user(request)
+        idx = _live_index()
+        cat = connectors_mod.load_catalog(paths.resource_root())
+        limit = max(1, min(int(body.get("limit") or 40), 200))
+        existing = {str(r.get("name") or "") for r in eng.mcp.configs()}
+        added, skipped, failed = [], 0, []
+        for key, live in list(idx.data["entries"].items()):
+            if len(added) >= limit:
+                break
+            if live.get("status") != "ready" or not live.get("endpoint"):
+                continue
+            kind, _, cid = key.partition(":")
+            entry = connectors_mod.find_entry(cat, kind, cid)
+            if not entry:
+                continue
+            name = entry.get("name") or entry.get("id")
+            if name in existing:
+                skipped += 1
+                continue
+            try:
+                eng.mcp.save({**connectors_mod.connect_spec(entry, live), "owner": user})
+                existing.add(name)
+                added.append(name)
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"name": name, "error": str(exc)[:160]})
+        return {"added": added, "skipped": skipped, "failed": failed,
+                "remaining_ready": sum(1 for v in idx.data["entries"].values() if v.get("status") == "ready")}
 
     @app.post("/api/mcp", dependencies=[api])
     def mcp_save(request: Request, body: dict = Body(...)) -> dict:
@@ -1533,6 +2168,33 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         _mcp_owned(sid, user)
         eng.mcp.restart(sid)
         return {"ok": True}
+
+    @app.post("/api/mcp/{sid}/auth/start", dependencies=[api])
+    def mcp_auth_start(request: Request, sid: str) -> dict:
+        user = current_user(request)
+        _mcp_owned(sid, user)
+        callback = _pub_origin(request) + f"/api/mcp/{quote(sid, safe='')}/oauth/callback"
+        try:
+            return eng.mcp.begin_auth(sid, callback)
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/mcp/{sid}/oauth/callback", response_class=HTMLResponse)
+    def mcp_oauth_callback(sid: str, code: str = "", state: str = "", error: str = "") -> HTMLResponse:
+        head = "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        deep = f"zerothebot://mcp-auth/go?sid={quote(sid, safe='')}"
+        css = "font:16px system-ui;background:#f3f6ff;color:#111827;min-height:90vh;display:grid;place-items:center"
+        accepted = eng.mcp.complete_auth(sid, code, state, error)
+        if not accepted:
+            body = "<h2>Sign-in expired</h2><p>Return to ZerotheBot and start the provider sign-in again.</p>"
+            return HTMLResponse(f"{head}<body style='{css}'><main>{body}</main></body>", status_code=400)
+        if error:
+            body = f"<h2>Sign-in cancelled</h2><p>{escape(error)}</p><p>Return to ZerotheBot and start again when ready.</p>"
+            return HTMLResponse(f"{head}<body style='{css}'><main>{body}</main></body>")
+        body = ("<h2>Authorization received</h2><p>Return to ZerotheBot. The provider connection is finishing.</p>"
+                f"<p><a style='display:inline-block;padding:12px 20px;border-radius:999px;background:#2563eb;color:#fff;text-decoration:none;font-weight:700' href='{escape(deep, quote=True)}'>Open ZerotheBot</a></p>"
+                f"<script>setTimeout(function(){{location.href='{escape(deep, quote=True)}'}},250)</script>")
+        return HTMLResponse(f"{head}<body style='{css}'><main>{body}</main></body>")
 
     # ---------------------------------------------------------------- email (IMAP) connector
     @app.post("/api/email/imap/configure", dependencies=[api])
@@ -1569,7 +2231,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     # ---------------------------------------------------------------- document upload & parsing
     @app.post("/api/document/upload", dependencies=[api])
     async def document_upload(request: Request) -> dict:
-        """Upload a PDF/document and extract action items as approvals."""
+        """Persist a PDF/document, inspect it, and extract action items as approvals."""
         user = current_user(request)
         form = await request.form()
         file = form.get("file")
@@ -1577,37 +2239,48 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             raise HTTPException(400, "No file provided.")
         content = await file.read()
         file_name = str(file.filename or "document.pdf")
-
-        # Save to a temp file for parsing
-        import tempfile, os
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file_name)[1])
-        tmp.write(content)
-        tmp.close()
-
+        try:
+            info = attachments_mod.ingest(content, file_name, str(getattr(file, "content_type", "") or ""), paths.workspace_dir())
+        except attachments_mod.AttachmentError as exc:
+            raise HTTPException(413, str(exc)) from exc
+        abs_path = paths.workspace_dir() / str(info["path"])
+        row = {
+            "id": attachments_mod.record_id(user, info["sha256"]), "owner": user, "name": info["name"], "path": info["path"],
+            "size": int(info["size"]), "mime": info["mime"], "created_at": time.time(), "sha256": info["sha256"],
+            "kind": info.get("kind", "binary"), "status": info.get("status", "stored"),
+            "preview": str(info.get("preview") or "")[:attachments_mod.MAX_PREVIEW_CHARS],
+            "processing_error": str(info.get("processing_error") or "")[:240], "source": "document", "updated_at": time.time(),
+        }
+        if not eng.db.one("SELECT id FROM files WHERE owner=? AND sha256=?", (user, info["sha256"])):
+            eng.db.insert("files", row)
+            queue_attachment_processing(info, user)
         try:
             parser = doc_parser_mod.DocumentParser()
-            created = parser.create_approvals_from_doc(tmp.name, file_name, user, eng)
-            return {"ok": True, "file": file_name, "created": created, "count": len(created)}
-        finally:
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
+            created = parser.create_approvals_from_doc(str(abs_path), file_name, user, eng)
+            return {"ok": True, "file": file_name, "path": info["path"], "attachment": info,
+                    "created": created, "count": len(created)}
+        except Exception as exc:  # noqa: BLE001
+            eng.db.execute("UPDATE files SET status=?, processing_error=?, updated_at=? WHERE owner=? AND sha256=?",
+                           ("stored", f"{type(exc).__name__}: {exc}"[:240], time.time(), user, info["sha256"]))
+            return {"ok": True, "file": file_name, "path": info["path"], "attachment": info,
+                    "created": [], "count": 0, "processing_error": str(exc)[:240]}
 
     # ---------------------------------------------------------------- browser-in-chat (agent computer use)
     # These drive a Bot's embedded browser through the real Screen API in
     # core/browser.py. bot_id selects which Bot's tab to act on; actions run on
     # the browser host's own loop via BrowserHost.call.
-    def _browser_screen(body_bot_id: str = ""):
+    def _browser_screen(request: Request, body_bot_id: str = ""):
         bid = str(body_bot_id or "").strip()
         if not bid:
             raise HTTPException(400, "bot_id required.")
+        if not eng.bots.get(bid, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
         return eng.computer.browser.screen(bid)
 
     @app.post("/api/browser/navigate", dependencies=[api])
     def browser_navigate(request: Request, body: dict = Body(...)) -> dict:
         """Agent navigates to a URL in the embedded browser (Muse-style booking)."""
-        scr = _browser_screen(body.get("bot_id"))
+        scr = _browser_screen(request, body.get("bot_id"))
         url = str(body.get("url", "")).strip()
         if not url:
             raise HTTPException(400, "URL required.")
@@ -1620,7 +2293,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     @app.post("/api/browser/click", dependencies=[api])
     def browser_click(request: Request, body: dict = Body(...)) -> dict:
         """Agent clicks an element (snapshot id) or coordinates in the embedded browser."""
-        scr = _browser_screen(body.get("bot_id"))
+        scr = _browser_screen(request, body.get("bot_id"))
         element, x, y = body.get("element"), body.get("x"), body.get("y")
         try:
             if element is not None:
@@ -1636,7 +2309,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     @app.post("/api/browser/type", dependencies=[api])
     def browser_type(request: Request, body: dict = Body(...)) -> dict:
         """Agent types text into a field in the embedded browser."""
-        scr = _browser_screen(body.get("bot_id"))
+        scr = _browser_screen(request, body.get("bot_id"))
         text = str(body.get("text", ""))
         if not text:
             raise HTTPException(400, "Text required.")
@@ -1653,7 +2326,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     @app.get("/api/browser/screenshot", dependencies=[api])
     def browser_screenshot(request: Request, bot_id: str = "") -> dict:
         """Get a screenshot of the current browser state for the chat view."""
-        scr = _browser_screen(bot_id)
+        scr = _browser_screen(request, bot_id)
         try:
             data, _ = eng.computer.browser.call(scr.screenshot, False, 70, False, timeout=30)
         except BrowserError as e:
@@ -1697,39 +2370,114 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             return {"messages": [], "count": 0}
         bot_ids = [b["id"] for b in bots]
         rows = eng.db.query(
-            "SELECT * FROM messages WHERE author='agent' AND bot_id IN (" + ",".join("?" * len(bot_ids)) + ") "
-            "ORDER BY created_at DESC LIMIT 20", bot_ids)
+            "SELECT m.* FROM messages m JOIN threads t ON t.id=m.thread_id "
+            "WHERE m.author='agent' AND t.bot_id IN (" + ",".join("?" * len(bot_ids)) + ") "
+            "ORDER BY m.created_at DESC LIMIT 20", bot_ids)
         return {"messages": rows, "count": len(rows)}
 
     # ---------------------------------------------------------------- Tier 2: Web search
     @app.post("/api/search", dependencies=[api])
     def web_search(request: Request, body: dict = Body(...)) -> dict:
-        """Real-time web search for agent answers (DuckDuckGo HTML scrape)."""
-        user = current_user(request)
+        """Real-time web search shared by the app UI and Bot tool path."""
+        current_user(request)
         query = str(body.get("q", "")).strip()
         if not query:
             raise HTTPException(400, "Search query required.")
         try:
-            import urllib.request as _ureq
-            q = quote(query)
-            url = f"https://html.duckduckgo.com/html/?q={q}"
-            req = _ureq.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
-            with _ureq.urlopen(req, timeout=20) as r:
-                html = r.read().decode("utf-8", errors="replace")
-            results = []
-            import re as _re
-            # Extract result titles and links
-            for m in _re.finditer(r'<a rel="nofollow" class="result__a" href="([^"]+)">([^<]+)</a>', html):
-                link = m.group(1)
-                title = _re.sub(r"<[^>]+>", "", m.group(2)).strip()
-                snippet_m = _re.search(r'<a class="result__snippet"[^>]*>([^<]+)</a>', html[m.end():m.end()+500])
-                snippet = snippet_m.group(1).strip() if snippet_m else ""
-                results.append({"title": title, "url": link, "snippet": snippet})
-                if len(results) >= 8:
-                    break
-            return {"query": query, "results": results, "count": len(results)}
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(500, f"Search failed: {type(e).__name__}: {e}")
+            results = live_web_search(query, 8)
+        except SearchError as e:
+            raise HTTPException(503, str(e)) from e
+        return {"query": query, "results": results, "count": len(results)}
+
+    @app.get("/api/search/global", dependencies=[api])
+    def global_search(request: Request, q: str = "", kinds: str = "", limit: int = 50) -> dict:
+        """Search owned agents, conversations, messages, files, goals, tasks and memory."""
+        user = current_user(request)
+        query = str(q or "").strip()[:200]
+        types = ["agents", "conversations", "messages", "files", "skills", "goals", "tasks", "activity", "memory"]
+        if len(query) < 2:
+            return {"query": query, "results": [], "count": 0, "available_types": types}
+        lim = max(1, min(100, int(limit)))
+        wanted = {x.strip().lower() for x in str(kinds or "").split(",") if x.strip()}
+        def enabled(*names: str) -> bool:
+            return not wanted or any(n in wanted for n in names)
+        like = "%" + query.replace("%", "\\%").replace("_", "\\_") + "%"
+        bots = eng.bots.list(owner=user)
+        bot_ids = [str(b["id"]) for b in bots if b.get("id")]
+        names = {str(b["id"]): b.get("name", "Agent") for b in bots}
+        results: list[dict] = []
+        def add(kind: str, ident: Any, title: Any, snippet: Any = "", **extra: Any) -> None:
+            results.append({"type": kind, "id": str(ident or ""), "title": str(title or kind.title())[:180], "snippet": str(snippet or "")[:500], **extra})
+        if enabled("agents", "bots"):
+            for b in bots:
+                if query.lower() in " ".join(str(b.get(k) or "") for k in ("name", "job", "instructions", "label")).lower():
+                    add("agent", b["id"], b.get("name"), b.get("job"), bot_id=b["id"])
+        if bot_ids:
+            marks = ",".join("?" for _ in bot_ids)
+            if enabled("conversations", "threads"):
+                for r in eng.db.query(f"SELECT id,bot_id,title,summary,updated_at FROM threads WHERE bot_id IN ({marks}) AND (title LIKE ? OR summary LIKE ?) ORDER BY updated_at DESC LIMIT ?", (*bot_ids, like, like, lim)):
+                    add("conversation", r["id"], r.get("title") or "Conversation", r.get("summary"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("updated_at"))
+            if enabled("messages", "conversations"):
+                for r in eng.db.query(f"SELECT m.id,m.thread_id,m.content,m.created_at,t.bot_id,t.title FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.bot_id IN ({marks}) AND m.content LIKE ? ORDER BY m.id DESC LIMIT ?", (*bot_ids, like, lim)):
+                    add("message", r["id"], r.get("title") or "Conversation message", r.get("content"), thread_id=r.get("thread_id"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("created_at"))
+            if enabled("memory", "knowledge"):
+                for r in eng.db.query(f"SELECT id,bot_id,kind,text,updated_at FROM memories WHERE bot_id IN ({marks}) AND text LIKE ? ORDER BY pinned DESC,updated_at DESC LIMIT ?", (*bot_ids, like, lim)):
+                    add("memory", r["id"], r.get("kind") or "Memory", r.get("text"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("updated_at"))
+            if enabled("activity", "tasks", "actions"):
+                for r in eng.db.query(f"SELECT id,bot_id,thread_id,tool,args,result,status,ts FROM actions WHERE bot_id IN ({marks}) AND (tool LIKE ? OR args LIKE ? OR result LIKE ?) ORDER BY id DESC LIMIT ?", (*bot_ids, like, like, like, lim)):
+                    add("activity", r["id"], r.get("tool") or "Agent action", r.get("result") or r.get("args"), bot_id=r.get("bot_id"), thread_id=r.get("thread_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("ts"), status=r.get("status"))
+            if enabled("tasks", "activity"):
+                for r in eng.db.query("SELECT id,bot_id,name,skill,prompt,last_run_at FROM routines WHERE bot_id IN (" + marks + ") AND (name LIKE ? OR skill LIKE ? OR prompt LIKE ?) ORDER BY last_run_at DESC LIMIT ?", (*bot_ids, like, like, like, lim)):
+                    add("task", r["id"], r.get("name"), r.get("prompt") or r.get("skill"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("last_run_at"))
+        if enabled("files", "file"):
+            for r in eng.db.query("SELECT id,name,path,mime,size,created_at FROM files WHERE owner=? AND (name LIKE ? OR path LIKE ?) ORDER BY created_at DESC LIMIT ?", (user, like, like, lim)):
+                add("file", r["id"], r.get("name"), r.get("path"), mime=r.get("mime"), size=r.get("size"), created_at=r.get("created_at"))
+            root = eng.computer.workspace.resolve()
+            skipped = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
+            inspected = 0
+            try:
+                for folder, dirs, files in os.walk(root, followlinks=False):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in skipped]
+                    for filename in files:
+                        if filename.startswith("."):
+                            continue
+                        inspected += 1
+                        if inspected > 5000:
+                            break
+                        path = Path(folder) / filename
+                        try:
+                            rel = path.relative_to(root)
+                            resolved = path.resolve()
+                            if not resolved.is_relative_to(root) or not path.is_file():
+                                continue
+                            rel_text = rel.as_posix()
+                            if query.lower() in rel_text.lower():
+                                add("workspace_file", rel_text, path.name, rel_text, created_at=path.stat().st_mtime, workspace_path=rel_text)
+                                if sum(1 for x in results if x.get("type") == "workspace_file") >= lim:
+                                    break
+                        except (OSError, ValueError):
+                            continue
+                    if inspected > 5000 or sum(1 for x in results if x.get("type") == "workspace_file") >= lim:
+                        break
+            except OSError:
+                pass
+        if enabled("skills", "skill"):
+            for skill in eng.skills.list():
+                haystack = " ".join(str(skill.get(k) or "") for k in ("name", "description", "tags", "status", "bot"))
+                if query.lower() in haystack.lower():
+                    add("skill", skill.get("name"), skill.get("name"), skill.get("description"), created_at=skill.get("updated"), status=skill.get("status"))
+        if enabled("goals", "tasks"):
+            for r in eng.db.query("SELECT id,bot_id,title,target,progress,status,updated_at FROM goals WHERE (owner=? OR owner='') AND (title LIKE ? OR target LIKE ? OR progress LIKE ?) ORDER BY updated_at DESC LIMIT ?", (user, like, like, like, lim)):
+                add("goal", r["id"], r.get("title"), r.get("progress") or r.get("target"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("updated_at"), status=r.get("status"))
+            for bid in bot_ids:
+                for followup in eng.messaging.list_followups(bid):
+                    if query.lower() in str(followup.get("note") or "").lower():
+                        add("followup", followup.get("id"), "Scheduled follow-up", followup.get("note"), bot_id=bid, bot_name=names.get(bid, "Agent"), thread_id=followup.get("thread_id"), created_at=followup.get("due_at"))
+        if enabled("activity", "audit"):
+            for r in eng.db.query("SELECT id,action,target,details,created_at FROM audit_logs WHERE owner=? AND (action LIKE ? OR target LIKE ? OR details LIKE ?) ORDER BY created_at DESC LIMIT ?", (user, like, like, like, lim)):
+                add("activity", "audit:" + str(r["id"]), r.get("action"), r.get("details") or r.get("target"), created_at=r.get("created_at"), status="recorded")
+        results.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
+        return {"query": query, "results": results[:lim], "count": min(len(results), lim), "available_types": types}
 
     # ---------------------------------------------------------------- Tier 2: Image understanding (vision)
     @app.post("/api/image/understand", dependencies=[api])
@@ -1740,16 +2488,40 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         prompt = str(body.get("prompt", "Describe this image in detail."))
         if not image_data:
             raise HTTPException(400, "image_data required.")
-        # Use the configured vision provider (OpenAI/Anthropic/etc.)
-        cid = str(eng.settings.get("auth.google_client_id") or "")
+        # Use the configured vision provider (OpenAI/Anthropic/etc.). The old
+        # implementation called a non-existent ``vision_describe`` method and
+        # passed arguments in the wrong order; route through the same provider
+        # stream used by normal Bot turns instead.
         provider = eng.settings.get("default_profile", "anthropic")
+        tmp = None
         try:
-            # Route through the provider's vision model
-            make = make_provider(provider, eng.settings, eng.plugins)
-            result = make.vision_describe(image_data, prompt)
-            return {"ok": True, "description": result, "provider": provider}
+            raw = image_data
+            mime = "image/jpeg"
+            if raw.startswith("data:") and "," in raw:
+                header, raw = raw.split(",", 1)
+                mime = header[5:].split(";", 1)[0] or mime
+            decoded = base64.b64decode(raw, validate=False)
+            if not decoded:
+                raise ValueError("image_data is not valid base64")
+            ext = ".png" if mime == "image/png" else ".webp" if mime == "image/webp" else ".jpg"
+            tmp_dir = paths.workspace_dir() / "tmp"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp = tmp_dir / f"image-understand-{int(time.time() * 1000)}{ext}"
+            tmp.write_bytes(decoded)
+            make = make_provider(eng.settings, provider, None)
+            result = make.stream("You are an image analysis assistant. Return a concise, readable description.",
+                                 [{"role": "user", "content": [{"type": "text", "text": prompt},
+                                                                    {"type": "image", "path": str(tmp), "media_type": mime}]}],
+                                 [], lambda _s: None, lambda: False, max_tokens=4000)
+            return {"ok": True, "description": result.text, "provider": provider}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e), "provider": provider}
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ---------------------------------------------------------------- Tier 3: Image generation
     @app.post("/api/image/generate", dependencies=[api])
@@ -1782,40 +2554,34 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     # ---------------------------------------------------------------- Tier 3: Code execution sandbox
     @app.post("/api/code/execute", dependencies=[api])
     def code_execute(request: Request, body: dict = Body(...)) -> dict:
-        """Execute Python code in a restricted sandbox."""
-        user = current_user(request)
+        """Execute Python code in a disposable InstaBox VM, never in the API process."""
         code = str(body.get("code", "")).strip()
         if not code:
             raise HTTPException(400, "Code required.")
-        # Safety: block dangerous imports and operations
-        blocked = ["import os", "import subprocess", "import socket", "import shutil",
-                   "import smtplib", "import ctypes", "import multiprocessing",
-                   "import threading", "import asyncio", "__import__", "eval(", "exec(",
-                   "open(", "os.system", "subprocess."]
-        for b in blocked:
-            if b in code:
-                raise HTTPException(400, f"Blocked operation: {b}")
+        if len(code.encode("utf-8")) > 20_000:
+            raise HTTPException(413, "Code is too large (20 KB maximum).")
+        # The previous implementation used Python exec() in the long-lived
+        # service process. A denylist cannot safely sandbox Python, so code is
+        # run only in InstaBox's disposable VM and the VM is deleted afterward.
         try:
-            import io, contextlib, tempfile, os as _os
-            buf = io.StringIO()
-            # Write to a temp file and run with restricted namespace
-            tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False)
-            tmp.write(code)
-            tmp.close()
-            try:
-                with contextlib.redirect_stdout(buf):
-                    exec(compile(code, tmp.name, "exec"), {"__builtins__": {}}, {})
-                output = buf.getvalue()
-            finally:
-                try:
-                    _os.unlink(tmp.name)
-                except OSError:
-                    pass
-            return {"ok": True, "output": output or "(no output)", "language": "python"}
+            import base64
+            from core import sandbox_cloud
+            encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
+            result = sandbox_cloud.run(
+                "python3 -c \"import base64;exec(compile(base64.b64decode('" + encoded +
+                "'),'<user-code>','exec'))\"",
+                timeout=30,
+            )
+            if result.get("exit", -1) == -1:
+                raise HTTPException(503, result.get("output") or "InstaBox execution is unavailable.")
+            return {"ok": result.get("exit") == 0, "output": result.get("output") or "(no output)",
+                    "error": "Execution failed; see output." if result.get("exit") else "",
+                    "language": "python", "sandbox": "instabox-disposable",
+                    "timed_out": bool(result.get("timed_out"))}
         except HTTPException:
             raise
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            raise HTTPException(503, f"InstaBox execution is unavailable: {type(e).__name__}: {e}")
 
     # ---------------------------------------------------------------- Tier 3: Multi-agent collaboration
     @app.post("/api/agent/collaborate", dependencies=[api])
@@ -1856,8 +2622,12 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     INSTABOX_API_BASE = "https://api.instabox.sh"
 
     def _ib_key() -> str:
-        """The server's own InstaBox API key. Clients never supply credentials here."""
-        return os.environ.get("INSTABOX_API_KEY", "")
+        """The server's own InstaBox API key. Clients never supply credentials here.
+
+        Resolve from the encrypted app vault as well as the deployment env so
+        Android-box management works with either supported credential setup.
+        """
+        return host_mod.api_key()
 
     @app.post("/api/instabox/machines", dependencies=[api])
     def ib_create_machine(request: Request, body: dict = Body(...)) -> dict:
@@ -2486,6 +3256,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
 
     @app.put("/api/providers/{pid}", dependencies=[api])
     def providers_put(pid: str, body: dict = Body(...)) -> dict:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", pid):
+            raise ValueError("Provider ID must start with a letter or number and contain only letters, numbers, dots, dashes or underscores.")
         allowed = eng.admin.allowed_providers()
         if allowed is not None and pid not in allowed:
             raise ValueError("This provider is not allowed by your administrator.")
@@ -2586,8 +3358,14 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return {"ok": True, "set": bool(value)}
 
     @app.get("/api/usage", dependencies=[api])
-    def usage() -> dict:
-        return eng.usage.summary()
+    def usage(request: Request) -> dict:
+        user = current_user(request)
+        return eng.usage.summary(None if auth_mod.is_admin(user) else user)
+
+    @app.get("/api/usage/history", dependencies=[api])
+    def usage_history(request: Request, days: int = 30) -> dict:
+        user = current_user(request)
+        return eng.usage.history(days, None if auth_mod.is_admin(user) else user)
 
     @app.get("/api/network", dependencies=[api])
     def network(bot_id: str | None = None) -> list[dict]:
@@ -2599,6 +3377,35 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return eng.admin.summary()
 
     # ------------------------------------------------------------- admin: multi-user
+    @app.get("/api/admin/engineering", dependencies=[api])
+    def admin_engineering(request: Request) -> dict:
+        """Admin-only status for the isolated Engineering Bot and its workspaces."""
+        owner = require_admin(request)
+        return eng.engineering.dashboard(owner)
+
+    @app.put("/api/admin/engineering/config", dependencies=[api])
+    def admin_engineering_config(request: Request, body: dict = Body(default={})) -> dict:
+        """Configure the dedicated InstaBox build/deployment target (admin only)."""
+        owner = require_admin(request)
+        try:
+            eng.engineering.set_machine_id(str(body.get("machine_id") or ""))
+            return eng.engineering.dashboard(owner)
+        except (ValueError, EngineeringError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/admin/engineering/bot", dependencies=[api])
+    def admin_engineering_bot(request: Request) -> dict:
+        """Create or return this administrator's dedicated Engineering Bot."""
+        owner = require_admin(request)
+        try:
+            bot = eng.engineering.ensure_bot(owner)
+            thread = eng.threads.main_thread(bot["id"], owner=owner)
+            bot["thread_id"] = thread["id"]
+            return {"bot": bot, "source": eng.engineering.dashboard(owner)["source"]}
+        except Exception as exc:
+            eng.log.exception("Admin engineering bot setup failed")
+            raise HTTPException(503, f"Engineering Bot setup failed: {str(exc)[:240]}") from exc
+
     @app.get("/api/admin/users", dependencies=[api])
     def admin_users(request: Request) -> dict:
         """List every account with per-user token usage (admin only)."""
@@ -2702,12 +3509,55 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
 
     # ----------------------------------------------------------- action log
     @app.get("/api/actions", dependencies=[api])
-    def actions(bot_id: str | None = None, limit: int = 200, offset: int = 0, tool: str | None = None, status: str | None = None) -> list[dict]:
-        return eng.actions.list(bot_id, limit, offset, tool, status)
+    def actions(request: Request, bot_id: str | None = None, limit: int = 200, offset: int = 0, tool: str | None = None, status: str | None = None) -> list[dict]:
+        user = current_user(request)
+        if auth_mod.is_admin(user):
+            return eng.actions.list(bot_id, max(1, min(500, limit)), max(0, offset), tool, status)
+        owned = [b["id"] for b in eng.bots.list(owner=user)]
+        if bot_id:
+            if bot_id not in owned:
+                raise HTTPException(404, "No such Bot.")
+            owned = [bot_id]
+        if not owned:
+            return []
+        marks = ",".join("?" for _ in owned)
+        where, args = [f"bot_id IN ({marks})"], list(owned)
+        if tool:
+            where.append("tool LIKE ?"); args.append("%" + tool + "%")
+        if status:
+            where.append("status=?"); args.append(status)
+        args.extend([max(1, min(500, limit)), max(0, offset)])
+        return eng.db.query("SELECT * FROM actions WHERE " + " AND ".join(where) + " ORDER BY id DESC LIMIT ? OFFSET ?", args)
 
     @app.get("/api/actions/export", dependencies=[api])
-    def actions_export(bot_id: str | None = None, format: str = "json") -> Response:
-        data, mime, name = eng.actions.export(bot_id, format)
+    def actions_export(request: Request, bot_id: str | None = None, format: str = "json") -> Response:
+        user = current_user(request)
+        if auth_mod.is_admin(user):
+            data, mime, name = eng.actions.export(bot_id, format)
+            return Response(data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+        owned = [b["id"] for b in eng.bots.list(owner=user)]
+        if bot_id:
+            if bot_id not in owned:
+                raise HTTPException(404, "No such Bot.")
+            owned = [bot_id]
+        if not owned:
+            rows = []
+        else:
+            marks = ",".join("?" for _ in owned)
+            rows = eng.db.query(f"SELECT * FROM actions WHERE bot_id IN ({marks}) ORDER BY id", owned)
+        names = {b["id"]: b["name"] for b in eng.bots.list(owner=user)}
+        for row in rows:
+            row["bot"] = names.get(str(row.get("bot_id")), "Agent")
+        stem = "action-log-" + (bot_id or "my-agents")
+        if format == "csv":
+            import csv as _csv
+            import io as _io
+            buf = _io.StringIO()
+            cols = ["id", "ts", "bot", "thread_id", "turn_id", "tool", "status", "category", "url", "path", "duration_ms", "args", "result"]
+            writer = _csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore"); writer.writeheader(); writer.writerows(rows)
+            data, mime, name = buf.getvalue().encode("utf-8-sig"), "text/csv", stem + ".csv"
+        else:
+            data, mime, name = json.dumps(rows, indent=2, ensure_ascii=False).encode("utf-8"), "application/json", stem + ".json"
         return Response(data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     # ----------------------------------------------------------- bot activity timeline
@@ -2748,14 +3598,28 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     def swarm_create(request: Request, body: dict = Body(...)) -> dict:
         """Create a swarm of bots that work together on a task."""
         user = current_user(request)
-        swarm_id = str(int(time.time() * 1000))
+        bot_ids = body.get("bot_ids", [])
+        if isinstance(bot_ids, str):
+            try:
+                bot_ids = json.loads(bot_ids)
+            except ValueError:
+                raise HTTPException(400, "bot_ids must be a JSON array.")
+        if not isinstance(bot_ids, list):
+            raise HTTPException(400, "bot_ids must be an array.")
+        bot_ids = list(dict.fromkeys(str(x) for x in bot_ids if x))
+        if any(not eng.bots.get(bid, owner=user) for bid in bot_ids):
+            raise HTTPException(400, "Every swarm bot must belong to this account.")
+        strategy = str(body.get("strategy", "parallel"))
+        if strategy not in ("parallel", "sequential", "consensus", "hierarchical"):
+            raise HTTPException(400, "Invalid swarm strategy.")
+        swarm_id = new_id()
         swarm = {
             "id": swarm_id,
             "owner": user,
             "name": str(body.get("name", "Swarm")),
             "description": str(body.get("description", "")),
-            "bot_ids": str(body.get("bot_ids", [])),
-            "strategy": str(body.get("strategy", "parallel")),  # parallel, sequential, consensus
+            "bot_ids": json.dumps(bot_ids),
+            "strategy": strategy,
             "status": "active",
             "created_at": time.time(),
             "tasks": "[]",
@@ -2793,7 +3657,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         row = eng.db.one("SELECT * FROM swarms WHERE id=? AND owner=?", (swarm_id, user))
         if not row:
             raise HTTPException(404, "No such swarm.")
-        task_id = str(int(time.time() * 1000))
+        task_id = new_id()
         task = {
             "id": task_id,
             "swarm_id": swarm_id,
@@ -2809,20 +3673,32 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         if isinstance(bot_ids, str):
             import json as _json
             bot_ids = _json.loads(bot_ids)
+        dispatched, failed = [], []
         for bid in bot_ids:
             try:
-                eng.threads.main_thread(bid, owner=user)
-                eng.send_user_message(eng.threads.main_thread(bid, owner=user)["id"],
+                bot = eng.bots.get(bid, owner=user)
+                if not bot:
+                    raise ValueError("Bot is unavailable to this account.")
+                thread = eng.threads.main_thread(bid, owner=user)
+                eng.send_user_message(thread["id"],
                                       f"[SWARM TASK {task_id}] {body.get('trigger', '')}",
                                       parent_id=0)
+                dispatched.append(bid)
             except Exception as e:
                 eng.log.error(f"Swarm task dispatch failed for {bid}: {e}")
-        return {"ok": True, "task_id": task_id, "status": "dispatched"}
+                failed.append({"bot_id": bid, "error": str(e)[:300]})
+        status = "dispatched" if dispatched and not failed else "partial" if dispatched else "error"
+        eng.db.execute("UPDATE swarm_tasks SET status=?, results=? WHERE id=?",
+                       (status, json.dumps({"dispatched": dispatched, "failed": failed}), task_id))
+        return {"ok": bool(dispatched), "task_id": task_id, "status": status,
+                "dispatched": dispatched, "failed": failed}
 
     @app.get("/api/swarms/{swarm_id}/tasks", dependencies=[api])
     def swarm_tasks(request: Request, swarm_id: str) -> dict:
         """Get all tasks for a swarm."""
         user = current_user(request)
+        if not eng.db.one("SELECT id FROM swarms WHERE id=? AND owner=?", (swarm_id, user)):
+            raise HTTPException(404, "No such swarm.")
         rows = eng.db.query("SELECT * FROM swarm_tasks WHERE swarm_id=? ORDER BY created_at DESC", (swarm_id,))
         return {"tasks": rows}
 
@@ -2833,14 +3709,33 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     def workflow_create(request: Request, body: dict = Body(...)) -> dict:
         """Create a visual workflow automation."""
         user = current_user(request)
-        wf_id = str(int(time.time() * 1000))
+        wf_id = new_id()
+        nodes = body.get("nodes", [])
+        edges = body.get("edges", [])
+        if isinstance(nodes, str):
+            try: nodes = json.loads(nodes)
+            except ValueError: raise HTTPException(400, "Workflow nodes must be valid JSON.")
+        if isinstance(edges, str):
+            try: edges = json.loads(edges)
+            except ValueError: raise HTTPException(400, "Workflow edges must be valid JSON.")
+        if not isinstance(nodes, list) or not isinstance(edges, list):
+            raise HTTPException(400, "Workflow nodes and edges must be arrays.")
+        if len(nodes) > 100 or len(edges) > 300:
+            raise HTTPException(400, "Workflow is too large.")
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise HTTPException(400, "Each workflow node must be an object.")
+            data = node.get("data") or {}
+            bot_id = data.get("bot_id") if isinstance(data, dict) else None
+            if bot_id and not eng.bots.get(str(bot_id), owner=user):
+                raise HTTPException(400, "Workflow references a bot outside this account.")
         wf = {
             "id": wf_id,
             "owner": user,
             "name": str(body.get("name", "Workflow")),
             "description": str(body.get("description", "")),
-            "nodes": str(body.get("nodes", "[]")),
-            "edges": str(body.get("edges", "[]")),
+            "nodes": json.dumps(nodes),
+            "edges": json.dumps(edges),
             "trigger": str(body.get("trigger", "manual")),
             "status": "active",
             "created_at": time.time(),
@@ -2863,7 +3758,37 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         row = eng.db.one("SELECT * FROM workflows WHERE id=? AND owner=?", (wf_id, user))
         if not row:
             raise HTTPException(404, "No such workflow.")
-        run_id = str(int(time.time() * 1000))
+        # Execute nodes in order
+        import json as _json
+        try:
+            nodes = _json.loads(row.get("nodes", "[]"))
+            edges = _json.loads(row.get("edges", "[]"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "Workflow definition is invalid.")
+        # Execute in the order implied by edges, rejecting cycles and dangling endpoints.
+        by_id = {str(n.get("id")): n for n in nodes if isinstance(n, dict) and n.get("id")}
+        incoming = {node_id: set() for node_id in by_id}
+        outgoing = {node_id: set() for node_id in by_id}
+        for edge in edges:
+            if not isinstance(edge, dict):
+                raise HTTPException(400, "Workflow edges must be objects.")
+            source, target = str(edge.get("source", "")), str(edge.get("target", ""))
+            if source not in by_id or target not in by_id:
+                raise HTTPException(400, "Workflow edge references an unknown node.")
+            outgoing[source].add(target)
+            incoming[target].add(source)
+        ready = [node_id for node_id, deps in incoming.items() if not deps]
+        ordered = []
+        while ready:
+            node_id = ready.pop(0)
+            ordered.append(by_id[node_id])
+            for target in outgoing[node_id]:
+                incoming[target].discard(node_id)
+                if not incoming[target]:
+                    ready.append(target)
+        if len(ordered) != len(by_id):
+            raise HTTPException(400, "Workflow graph contains a cycle.")
+        run_id = new_id()
         eng.db.insert("workflow_runs", {
             "id": run_id,
             "workflow_id": wf_id,
@@ -2872,13 +3797,9 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             "result": "",
         })
         eng.db.execute("UPDATE workflows SET runs = runs + 1 WHERE id=?", (wf_id,))
-        # Execute nodes in order
-        import json as _json
-        nodes = _json.loads(row.get("nodes", "[]"))
-        edges = _json.loads(row.get("edges", "[]"))
         results = {}
         try:
-            for node in nodes:
+            for node in ordered:
                 node_id = node.get("id")
                 node_type = node.get("type", "")
                 node_data = node.get("data", {})
@@ -2892,21 +3813,29 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
                         results[node_id] = {"status": "sent", "thread_id": thread["id"]}
                 elif node_type == "wait":
                     import time as _time
-                    _time.sleep(float(node_data.get("seconds", 1)))
+                    seconds = float(node_data.get("seconds", 1))
+                    if not 0 <= seconds <= 300:
+                        raise ValueError("Wait duration must be between 0 and 300 seconds.")
+                    _time.sleep(seconds)
                     results[node_id] = {"status": "waited"}
                 elif node_type == "approve":
                     results[node_id] = {"status": "pending_approval"}
+                else:
+                    raise ValueError(f"Unsupported workflow node type: {node_type or '(empty)'}")
             eng.db.execute("UPDATE workflow_runs SET status='completed', result=?, ended_at=? WHERE id=?",
                           (_json.dumps(results), time.time(), run_id))
         except Exception as e:
-            eng.db.execute("UPDATE workflow_runs SET status='error', result=? WHERE id=?",
-                          (str(e), run_id))
+            eng.db.execute("UPDATE workflow_runs SET status='error', result=?, ended_at=? WHERE id=?",
+                          (json.dumps({"error": str(e)[:1000], "completed_nodes": results}), time.time(), run_id))
+            raise HTTPException(400, "Workflow execution failed: " + str(e)[:300])
         return {"ok": True, "run_id": run_id, "results": results}
 
     @app.get("/api/workflows/{wf_id}/runs", dependencies=[api])
     def workflow_runs(request: Request, wf_id: str) -> dict:
         """Get workflow run history."""
         user = current_user(request)
+        if not eng.db.one("SELECT id FROM workflows WHERE id=? AND owner=?", (wf_id, user)):
+            raise HTTPException(404, "No such workflow.")
         rows = eng.db.query("SELECT * FROM workflow_runs WHERE workflow_id=? ORDER BY started_at DESC LIMIT 50", (wf_id,))
         return {"runs": rows}
 
@@ -2979,20 +3908,31 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
 
     @app.get("/api/analytics/system", dependencies=[api])
     def analytics_system(request: Request) -> dict:
-        """System-wide analytics."""
+        """Account-scoped platform analytics (admins may inspect the full instance)."""
         user = current_user(request)
-        total_bots = len(eng.bots.list(include_archived=True))
-        total_threads = len(eng.threads.db.query("SELECT id FROM threads"))
-        total_turns = eng.db.scalar("SELECT COUNT(*) FROM turns", (), 0)
-        total_actions = eng.db.scalar("SELECT COUNT(*) FROM actions", (), 0)
-        total_usage = eng.usage.summary()
+        all_scope = auth_mod.is_admin(user)
+        owned_bots = eng.bots.list(include_archived=True, owner=None if all_scope else user)
+        bot_ids = [str(b["id"]) for b in owned_bots]
+        if all_scope:
+            total_threads = eng.db.scalar("SELECT COUNT(*) FROM threads", (), 0)
+            total_turns = eng.db.scalar("SELECT COUNT(*) FROM turns", (), 0)
+            total_actions = eng.db.scalar("SELECT COUNT(*) FROM actions", (), 0)
+        elif bot_ids:
+            marks = ",".join("?" for _ in bot_ids)
+            total_threads = eng.db.scalar(f"SELECT COUNT(*) FROM threads WHERE bot_id IN ({marks})", bot_ids, 0)
+            total_turns = eng.db.scalar(f"SELECT COUNT(*) FROM turns WHERE bot_id IN ({marks})", bot_ids, 0)
+            total_actions = eng.db.scalar(f"SELECT COUNT(*) FROM actions WHERE bot_id IN ({marks})", bot_ids, 0)
+        else:
+            total_threads = total_turns = total_actions = 0
+        total_bots = len(owned_bots)
+        total_usage = eng.usage.summary(None if all_scope else user)
         return {
             "bots": total_bots,
             "threads": total_threads,
             "total_turns": total_turns,
             "total_actions": total_actions,
             "week_tokens": total_usage.get("total", 0),
-            "today_tokens": total_usage.get("input_tokens", 0) + total_usage.get("output_tokens", 0),
+            "today_tokens": sum((total_usage.get("today") or {}).values()),
             "uptime_hours": round((time.time() - eng.settings.get("service_started_at", time.time())) / 3600, 1),
         }
 
@@ -3058,10 +3998,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         b = eng.bots.get(bot_id, owner=user)
         if not b:
             raise HTTPException(404, "No such Bot.")
-        rows = eng.db.query(
-            "SELECT * FROM memories WHERE bot_id=? AND (text LIKE ? OR kind LIKE ?) ORDER BY created_at DESC LIMIT 50",
-            (bot_id, f"%{q}%", f"%{q}%"),
-        )
+        rows = eng.memory.search(bot_id, q, limit=50)
         return {"memories": rows}
 
     @app.post("/api/bots/{bot_id}/memory/bulk", dependencies=[api])
@@ -3155,6 +4092,27 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         row = eng.db.one("SELECT * FROM workflows WHERE id=? AND owner=?", (wf_id, user))
         if not row:
             raise HTTPException(404, "No such workflow.")
+        if "nodes" in body:
+            nodes = body["nodes"]
+            if isinstance(nodes, str):
+                try: nodes = json.loads(nodes)
+                except ValueError: raise HTTPException(400, "Workflow nodes must be valid JSON.")
+            if not isinstance(nodes, list) or len(nodes) > 100:
+                raise HTTPException(400, "Workflow nodes must be an array of at most 100 nodes.")
+            for node in nodes:
+                data = node.get("data") or {} if isinstance(node, dict) else {}
+                bot_id = data.get("bot_id") if isinstance(data, dict) else None
+                if bot_id and not eng.bots.get(str(bot_id), owner=user):
+                    raise HTTPException(400, "Workflow references a bot outside this account.")
+            body["nodes"] = json.dumps(nodes)
+        if "edges" in body:
+            edges = body["edges"]
+            if isinstance(edges, str):
+                try: edges = json.loads(edges)
+                except ValueError: raise HTTPException(400, "Workflow edges must be valid JSON.")
+            if not isinstance(edges, list) or len(edges) > 300:
+                raise HTTPException(400, "Workflow edges must be an array of at most 300 edges.")
+            body["edges"] = json.dumps(edges)
         updates = {}
         for field in ("name", "description", "nodes", "edges", "trigger", "status"):
             if field in body:
@@ -3178,22 +4136,13 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         row = eng.db.one("SELECT * FROM workflows WHERE id=? AND owner=?", (wf_id, user))
         if not row:
             raise HTTPException(404, "No such workflow.")
-        run_id = str(int(time.time() * 1000))
-        eng.db.insert("workflow_runs", {
-            "id": run_id,
-            "workflow_id": wf_id,
-            "status": "running",
-            "started_at": time.time(),
-            "result": "",
-            "trigger_type": str(body.get("trigger_type", "manual")),
-        })
-        eng.db.execute("UPDATE workflows SET runs = runs + 1 WHERE id=?", (wf_id,))
-        return {"ok": True, "run_id": run_id, "status": "running"}
+        return workflow_run(request, wf_id, body)
 
     @app.get("/api/workflows/{wf_id}/runs/{run_id}", dependencies=[api])
     def workflow_run_detail(request: Request, wf_id: str, run_id: str) -> dict:
         user = current_user(request)
-        row = eng.db.one("SELECT * FROM workflow_runs WHERE id=? AND workflow_id=?", (run_id, wf_id))
+        row = eng.db.one("SELECT wr.* FROM workflow_runs wr JOIN workflows w ON w.id=wr.workflow_id "
+                         "WHERE wr.id=? AND wr.workflow_id=? AND w.owner=?", (run_id, wf_id, user))
         if not row:
             raise HTTPException(404, "No such run.")
         return {"run": row}
@@ -3265,13 +4214,48 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return {"ok": True, "to": to, "subject": subject}
 
     @app.get("/api/email/inbox", dependencies=[api])
-    def email_inbox(request: Request, bot_id: str) -> dict:
-        """Get email inbox for a bot."""
+    def email_inbox(request: Request, bot_id: str, limit: int = 20) -> dict:
+        """List the signed-in owner's inbox through this Bot's granted Gmail or IMAP connection."""
         user = current_user(request)
         b = eng.bots.get(bot_id, owner=user)
         if not b:
             raise HTTPException(404, "No such Bot.")
-        return {"emails": []}  # Placeholder - would connect to email connector
+        limit = max(1, min(int(limit or 20), 25))
+
+        # Prefer the same owner-scoped Gmail OAuth connector used by the Bot's
+        # tools. The inbox page must not bypass the Bot's Gmail grant.
+        grants = set(b.get("grants") or [])
+        if "plugin:gmail" in grants and eng.plugins.configured("gmail", owner=user):
+            try:
+                gmail = next((t for t in eng.plugins.tool_specs(grants, owner=user) if t.name == "gmail_search"), None)
+                if gmail is None:
+                    raise ConnectorError("Gmail is connected but this Bot does not have an available Gmail search tool.")
+                ctx = type("InboxContext", (), {"engine": eng, "bot": b, "thread_id": "", "turn_id": "email-inbox", "run": None})()
+                result = gmail.handler(ctx, {"query": "in:inbox", "max_results": limit})
+                try:
+                    emails = json.loads(result.text or "[]")
+                except (TypeError, ValueError):
+                    emails = []
+                if not isinstance(emails, list):
+                    emails = []
+                return {"emails": emails[:limit], "count": min(len(emails), limit), "connected": True, "source": "gmail"}
+            except ConnectorError as exc:
+                raise HTTPException(502, str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001
+                eng.log.warning("Gmail inbox request failed for Bot %s: %s", bot_id, type(exc).__name__)
+                raise HTTPException(502, "Gmail could not load the inbox. Reconnect Gmail and try again.") from exc
+
+        # Keep compatibility with accounts configured through the existing
+        # IMAP settings screen. Listing uses BODY.PEEK and does not mark mail read.
+        connector = email_mod.EmailConnector(eng.db, eng.settings, eng.admin, eng.events)
+        try:
+            emails = connector.list_inbox(user, limit=limit)
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        if emails is not None:
+            return {"emails": emails, "count": len(emails), "connected": True, "source": "imap"}
+        return {"emails": [], "count": 0, "connected": False, "source": None,
+                "message": "Connect Gmail for this Bot or configure IMAP in Email settings."}
 
     @app.post("/api/email/template", dependencies=[api])
     def email_template(request: Request, body: dict = Body(...)) -> dict:
@@ -3334,9 +4318,15 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             raise HTTPException(404, "No such Bot.")
         file_id = str(body.get("file_id", ""))
         operation = str(body.get("operation", "summarize"))
+        record = eng.db.one("SELECT * FROM files WHERE id=? AND owner=?", (file_id, user))
+        if not record:
+            raise HTTPException(404, "No such file record.")
         thread = eng.threads.main_thread(bot_id, owner=user)
-        eng.send_user_message(thread["id"], f"Process file {file_id}: {operation}", parent_id=0)
-        return {"ok": True, "file_id": file_id, "operation": operation}
+        info = {k: record.get(k) for k in ("name", "path", "size", "mime", "kind", "status", "preview", "sha256")}
+        prompt = (f"Process the attached file '{record.get('name')}' with operation '{operation}'.\n"
+                  + attachments_mod.manifest(info))
+        eng.send_user_message(thread["id"], prompt, parent_id=0)
+        return {"ok": True, "file_id": file_id, "operation": operation, "attachment": info}
 
     @app.get("/api/bots/{bot_id}/files", dependencies=[api])
     def bot_files(request: Request, bot_id: str) -> dict:
@@ -3366,12 +4356,16 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
 
     @app.get("/api/bots/{bot_id}/code/sandbox", dependencies=[api])
     def code_sandbox(request: Request, bot_id: str) -> dict:
-        """Get sandbox status for a bot."""
+        """Report the actual on-demand sandbox capability for a bot."""
         user = current_user(request)
         b = eng.bots.get(bot_id, owner=user)
         if not b:
             raise HTTPException(404, "No such Bot.")
-        return {"bot_id": bot_id, "sandbox": {"active": True, "language": "python", "version": "3.12"}}
+        from core import sandbox_cloud
+        configured = bool(sandbox_cloud.api_key())
+        return {"bot_id": bot_id, "sandbox": {"active": False, "available": configured,
+                "mode": "disposable", "backend": "instabox" if configured else "unconfigured",
+                "language": "python", "persistent": False}}
 
     # ============================================================================
     # PRIORITY: SCHEDULED JOBS (Cron expressions)
@@ -3442,20 +4436,55 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     # PRIORITY: FILE MANAGEMENT (Upload, share, version)
     # ============================================================================
     @app.post("/api/files/upload", dependencies=[api])
-    def file_upload(request: Request, body: dict = Body(...)) -> dict:
-        """Upload a file reference."""
+    async def managed_file_upload(request: Request) -> dict:
+        """Upload and register a real workspace file (legacy JSON references remain supported)."""
         user = current_user(request)
-        fid = str(int(time.time() * 1000))
-        eng.db.insert("files", {
-            "id": fid,
-            "owner": user,
-            "name": str(body.get("name", "")),
-            "path": str(body.get("path", "")),
-            "size": int(body.get("size", 0)),
-            "mime": str(body.get("mime", "")),
-            "created_at": time.time(),
-        })
-        return {"ok": True, "file_id": fid}
+        content_type = str(request.headers.get("content-type", "")).lower()
+        if content_type.startswith("multipart/"):
+            form = await request.form()
+            upload = form.get("file")
+            if not upload:
+                raise HTTPException(400, "No file provided.")
+            raw = await upload.read()
+            try:
+                info = attachments_mod.ingest(raw, str(upload.filename or "file.bin"), str(getattr(upload, "content_type", "") or ""), paths.workspace_dir())
+            except attachments_mod.AttachmentError as exc:
+                raise HTTPException(413, str(exc)) from exc
+        else:
+            try:
+                body = await request.json()
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(400, "Send multipart file data or a workspace path.") from exc
+            rel = str(body.get("path") or "").strip()
+            if not rel:
+                raise HTTPException(400, "path or file is required.")
+            try:
+                full = ws_path(rel)
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(400, str(exc)) from exc
+            if not full.is_file():
+                raise HTTPException(404, "Workspace file not found.")
+            with full.open("rb") as fh:
+                head = fh.read(64)
+            info = {
+                "name": full.name, "path": eng.computer.rel(full), "size": full.stat().st_size,
+                "mime": mimetypes.guess_type(full.name)[0] or "application/octet-stream",
+                "kind": attachments_mod.classify(head, full.name)[0],
+                "sha256": attachments_mod.sha256_file(full), "status": "stored",
+            }
+            info.update(attachments_mod.inspect(full, kind=info["kind"], mime=info["mime"]))
+        now_ = time.time()
+        row = {
+            "id": attachments_mod.record_id(user, info["sha256"]), "owner": user, "name": info["name"], "path": info["path"],
+            "size": int(info["size"]), "mime": info["mime"], "created_at": now_, "sha256": info["sha256"],
+            "kind": info.get("kind", "binary"), "status": info.get("status", "stored"),
+            "preview": str(info.get("preview") or "")[:attachments_mod.MAX_PREVIEW_CHARS],
+            "processing_error": str(info.get("processing_error") or "")[:240], "source": "files", "updated_at": now_,
+        }
+        if not eng.db.one("SELECT id FROM files WHERE owner=? AND sha256=?", (user, info["sha256"])):
+            eng.db.insert("files", row)
+            queue_attachment_processing(info, user)
+        return {"ok": True, "file_id": row["id"], "attachment": info}
 
     @app.get("/api/files", dependencies=[api])
     def file_list(request: Request) -> dict:
@@ -3464,9 +4493,51 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         rows = eng.db.query("SELECT * FROM files WHERE owner=? ORDER BY created_at DESC", (user,))
         return {"files": rows}
 
+    @app.get("/api/files/storage", dependencies=[api])
+    def file_storage(request: Request) -> dict:
+        """Storage/quota information for upload screens and guardrails."""
+        user = current_user(request)
+        rows = eng.db.query("SELECT COALESCE(SUM(size),0) AS bytes, COUNT(*) AS files FROM files WHERE owner=?", (user,))
+        row = rows[0] if rows else {"bytes": 0, "files": 0}
+        actual = attachments_mod.storage_usage(paths.workspace_dir())
+        return {"files": int(row.get("files") or 0), "registered_bytes": int(row.get("bytes") or 0),
+                "workspace_bytes": actual, "quota_bytes": attachments_mod.MAX_UPLOADS_BYTES,
+                "quota_percent": round(actual * 100 / attachments_mod.MAX_UPLOADS_BYTES, 2)}
+
+    @app.post("/api/files/{fid}/process", dependencies=[api])
+    def file_process_managed(request: Request, fid: str) -> dict:
+        """Re-run extraction/OCR for a registered file (useful after enabling OCR)."""
+        user = current_user(request)
+        row = eng.db.one("SELECT * FROM files WHERE id=? AND owner=?", (fid, user))
+        if not row:
+            raise HTTPException(404, "No such file record.")
+        try:
+            full = ws_path(str(row.get("path") or ""))
+            with full.open("rb") as fh:
+                head = fh.read(64)
+            kind, mime = attachments_mod.classify(head, full.name, row.get("mime") or "")
+            info = attachments_mod.inspect(full, kind=kind, mime=mime)
+            eng.db.execute("UPDATE files SET kind=?,mime=?,status=?,preview=?,processing_error=?,updated_at=? WHERE id=? AND owner=?",
+                           (kind, mime, info.get("status", "stored"), str(info.get("preview") or "")[:attachments_mod.MAX_PREVIEW_CHARS],
+                            str(info.get("processing_error") or "")[:240], time.time(), fid, user))
+            return {"ok": True, "attachment": {**row, **info, "kind": kind, "mime": mime}}
+        except (OSError, ValueError, HTTPException) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.delete("/api/files/{fid}", dependencies=[api])
     def file_delete(request: Request, fid: str) -> dict:
         user = current_user(request)
+        row = eng.db.one("SELECT path FROM files WHERE id=? AND owner=?", (fid, user))
+        if row and row.get("path"):
+            try:
+                full = ws_path(str(row["path"]))
+                # Managed uploads can be removed; other workspace deliverables
+                # remain untouched and only lose their registry entry.
+                still_used = eng.db.scalar("SELECT COUNT(*) FROM files WHERE path=? AND id<>?", (row["path"], fid), 0)
+                if not still_used and "/shared/uploads/" in ("/" + str(row["path"]).replace("\\", "/")):
+                    full.unlink(missing_ok=True)
+            except (OSError, ValueError, HTTPException):
+                pass
         eng.db.execute("DELETE FROM files WHERE id=? AND owner=?", (fid, user))
         return {"ok": True}
 
@@ -3687,13 +4758,13 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         """Create an API key for external access."""
         user = current_user(request)
         import hashlib
-        kid = str(int(time.time() * 1000))
-        secret = hashlib.sha256((str(time.time()) + user + kid).encode()).hexdigest()[:32]
+        kid = new_id()
+        secret = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
         eng.db.insert("api_keys", {
             "id": kid,
             "owner": user,
             "name": str(body.get("name", "")),
-            "secret": secret,
+            "secret": "sha:" + hashlib.sha256(secret.encode()).hexdigest(),
             "active": True,
             "created_at": time.time(),
             "last_used": 0,
@@ -3817,13 +4888,25 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     @app.get("/api/sessions", dependencies=[api])
     def session_list(request: Request) -> dict:
         user = current_user(request)
-        rows = eng.db.query("SELECT * FROM sessions WHERE owner=? ORDER BY created_at DESC", (user,))
-        return {"sessions": rows}
+        raw = request.cookies.get("zt_session") or ""
+        if not user or not session_email(raw):
+            return {"sessions": []}
+        payload = raw.split(".", 1)[0]
+        sid = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        try:
+            data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        except (ValueError, TypeError):
+            data = {}
+        return {"sessions": [{"id": sid, "owner": user, "created_at": None,
+                              "expires_at": data.get("exp"), "current": True}]}
 
     @app.delete("/api/sessions/{sid}", dependencies=[api])
-    def session_delete(request: Request, sid: str) -> dict:
+    def session_delete(request: Request, response: Response, sid: str) -> dict:
         user = current_user(request)
-        eng.db.execute("DELETE FROM sessions WHERE id=? AND owner=?", (sid, user))
+        raw = request.cookies.get("zt_session") or ""
+        current_id = hashlib.sha256(raw.encode()).hexdigest()[:16] if raw else ""
+        if user and sid == current_id:
+            response.delete_cookie("zt_session")
         return {"ok": True}
 
     # ============================================================================
@@ -4186,10 +5269,19 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
 
     # --------------------------------------------------------- notifications
     @app.get("/api/notifications", dependencies=[api])
-    def notifications(limit: int = 50, after: int = 0, unread_only: bool = False) -> list[dict]:
+    def notifications(request: Request, limit: int = 50, after: int = 0, unread_only: bool = False) -> list[dict]:
         lim = max(1, min(200, limit))
         sql = "SELECT n.*, COALESCE(b.name,'') AS bot_name FROM notifications n LEFT JOIN bots b ON b.id=n.bot_id"
         conds, args = [], []
+        user = current_user(request)
+        if not auth_mod.is_admin(user):
+            owned = [str(b["id"]) for b in eng.bots.list(owner=user)]
+            if owned:
+                conds.append("(n.owner=? OR (n.owner='' AND n.bot_id IN (" + ",".join("?" for _ in owned) + ")))" )
+                args.extend([user, *owned])
+            else:
+                conds.append("n.owner=?")
+                args.append(user)
         if after:
             conds.append("n.id>?")
             args.append(int(after))
@@ -4202,21 +5294,40 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return eng.db.query(sql, tuple(args))
 
     @app.post("/api/notifications/test", dependencies=[api])
-    def notifications_test() -> dict:
-        eng.notify("test", None, None, f"{APP_NAME} test", "Notifications are working.", urgent=True)
+    def notifications_test(request: Request) -> dict:
+        eng.notify("test", None, None, f"{APP_NAME} test", "Notifications are working.", urgent=True, owner=current_user(request))
         return {"ok": True}
 
     @app.post("/api/notifications/read", dependencies=[api])
-    def notifications_read(body: dict = Body(default={})) -> dict:
+    def notifications_read(request: Request, body: dict = Body(default={})) -> dict:
         before = body.get("before_id")
-        if before:
-            eng.db.execute("UPDATE notifications SET read=1 WHERE read=0 AND id<=?", (int(before),))
+        user = current_user(request)
+        if auth_mod.is_admin(user):
+            scope, scope_args = "", []
         else:
-            eng.db.execute("UPDATE notifications SET read=1 WHERE read=0")
+            owned = [str(b["id"]) for b in eng.bots.list(owner=user)]
+            if owned:
+                scope = " AND (owner=? OR (owner='' AND bot_id IN (" + ",".join("?" for _ in owned) + ")))"
+                scope_args = [user, *owned]
+            else:
+                scope = " AND owner=?"
+                scope_args = [user]
+        if before:
+            eng.db.execute("UPDATE notifications SET read=1 WHERE read=0 AND id<=?" + scope, [int(before), *scope_args])
+        else:
+            eng.db.execute("UPDATE notifications SET read=1 WHERE read=0" + scope, scope_args)
         return {"ok": True}
 
     @app.post("/api/notifications/{nid}/read", dependencies=[api])
-    def notification_read(nid: int) -> dict:
+    def notification_read(request: Request, nid: int) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT bot_id,owner FROM notifications WHERE id=?", (nid,))
+        if not row:
+            raise HTTPException(404, "No such notification.")
+        if not auth_mod.is_admin(user):
+            legacy_owned = bool(row.get("bot_id") and eng.bots.get(str(row["bot_id"]), owner=user))
+            if str(row.get("owner") or "") != user and not (not row.get("owner") and legacy_owned):
+                raise HTTPException(404, "No such notification.")
         eng.db.execute("UPDATE notifications SET read=1 WHERE id=?", (nid,))
         return {"ok": True}
 
@@ -4277,7 +5388,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             ip = request.client.host if request.client else "?"
             if check_token(t, ip):
                 r = RedirectResponse("/", status_code=303)
-                r.set_cookie("zt_token", t, httponly=True, samesite="strict", max_age=86400 * 365, secure=True)
+                r.set_cookie("zt_token", t, httponly=True, samesite="strict", max_age=86400 * 365, secure=request.url.scheme == "https")
                 return r
         return FileResponse(web / "index.html", headers={"Cache-Control": "no-cache"})
 
