@@ -5,8 +5,9 @@ the app's saved logins, so pairing (one QR scan) is remembered. Each tool comple
 WhatsApp task inside one model call instead of many screenshot-driven browser steps.
 
 Pairing (once): run whatsapp_status. If the phone is not linked, open the Computer page,
-look at the Bot's tab and scan the QR code with the phone
-(WhatsApp > Settings > Linked devices > Link a device), then run whatsapp_status again.
+then use whatsapp_link_phone to open WhatsApp Web's phone-number linking flow, or scan
+the QR code with the phone (WhatsApp > Settings > Linked devices > Link a device).
+Enter the number in WhatsApp Web and confirm the one-time code on your phone.
 """
 from __future__ import annotations
 
@@ -176,7 +177,7 @@ def _state(br, scr) -> dict:
 
 def _ensure(ctx):
     """Land the tab on WhatsApp Web and report (paired, detail). Never raises on QR screen.
-    When the QR screen is up we keep watching for login for ~75s so the flow can continue
+    When the QR screen is up we keep watching briefly for login so the flow can continue
     on its own right after the user scans — instead of forcing a re-run."""
     br, scr = _scr(ctx)
     try:
@@ -193,7 +194,7 @@ def _ensure(ctx):
     if any(m in text for m in QR_MARKERS):
         # Wait for the user to scan: poll the screen for up to ~75 more seconds.
         waited = 0.0
-        while waited < 75.0:
+        while waited < 15.0:
             try:
                 br.call(scr.wait_for, None, 5.0, timeout=30)
             except Exception:
@@ -920,14 +921,192 @@ def wa_broadcast(ctx, args):
 def wa_status(ctx, args):
     br, scr, paired, snap = _ensure(ctx)
     if not paired:
-        return _out("NOT PAIRED. WhatsApp Web is showing the login screen (QR code). Ask the user to open the "
-                     "Computer page, look at this Bot's tab and scan the QR code with their phone "
-                     "(WhatsApp > Settings > Linked devices > Link a device). Then run whatsapp_status again. "
+        return _out("NOT PAIRED. WhatsApp Web is showing its login screen. Use whatsapp_link_phone to open the "
+                     "phone-number flow, or open the Computer page and scan its QR code with your phone "
+                     "(WhatsApp > Settings > Linked devices > Link a device). After confirming the link on your phone, "
                      "Pairing is remembered, so this is a one-time step.")
     names = _chat_names(_els(snap), 5)
     extra = f" Recent chats: {', '.join(names)}." if names else ""
     return _out(f"WhatsApp Web is paired and ready.{extra} Use whatsapp_chats to list chats, "
                  "whatsapp_open_chat to open one, whatsapp_read to read it, whatsapp_send to reply.")
+
+
+def wa_link_phone(ctx, args):
+    """Open WhatsApp Web's official phone-number companion-device flow.
+
+    The user enters their number in WhatsApp Web and confirms its one-time code
+    on their primary phone. This avoids collecting or retaining account numbers
+    in the connector and does not attempt to bypass WhatsApp's confirmation.
+    """
+    br, scr = _scr(ctx)
+    try:
+        st = _state(br, scr)
+    except Exception:
+        st = {}
+    if "web.whatsapp.com" not in (st.get("url") or ""):
+        try:
+            br.call(scr.goto, WA_URL, timeout=70)
+        except Exception as e:  # noqa: BLE001
+            return _out(f"Could not open WhatsApp Web: {e}", is_error=True)
+    snap = br.call(scr.snapshot, 4000, timeout=30)
+    elements = _els(snap)
+    link = next((e for e in elements if re.search(r"(?:link|log\s*in)\s+with\s+phone\s+number", _lab(e), re.I)), None)
+    if link:
+        try:
+            br.call(scr.click, element=link.get("id"), timeout=20)
+            br.call(scr.wait_for, None, 1.0, timeout=10)
+            snap = br.call(scr.snapshot, 4000, timeout=30)
+        except Exception as e:  # noqa: BLE001
+            return _out(f"WhatsApp Web showed the phone-link option but it could not be opened: {e}", is_error=True)
+    else:
+        # Some web releases render this as an icon or QR-only fallback. The
+        # computer tab still gives the user a reliable way to complete linking.
+        return _out("WhatsApp Web did not expose its phone-number link option in this session. Open the Computer "
+                    "page for this Bot and use the QR code, or reload WhatsApp Web and try again.", is_error=True)
+    text = str(snap.get("text") or "").lower()
+    fields = _find(_els(snap), lambda e, lab: ("phone" in lab or "number" in lab)
+                   and (e.get("role") in ("textbox", "spinbutton") or e.get("tag") == "input"))
+    if fields or "phone number" in text or "country" in text:
+        approvals = getattr(getattr(ctx, "engine", None), "approvals", None)
+        if not approvals or not callable(getattr(approvals, "ask", None)):
+            return _out("WhatsApp Web's phone-number linking form is open in this Bot's Computer tab. Enter your "
+                        "number there, continue, then confirm the eight-character code on your primary phone. "
+                        "The number and code are not saved by ZerotheBot.")
+        answer = approvals._ask_user(
+            ctx, "question", "whatsapp_link_phone",
+            "Enter your WhatsApp number in international format (for example, +27821234567). "
+            "It will be used once to select the country and request a companion-device code, then discarded.",
+            {"sensitive_input": True}, {},
+        )
+        if not answer.approved:
+            return _out("WhatsApp linking was cancelled. The phone number was not entered.", is_error=True)
+        try:
+            country, national = _whatsapp_pairing_number(answer.answer or "")
+            code = br.call(_fill_whatsapp_pairing_async, scr, country, national, timeout=45)
+        except Exception as e:  # noqa: BLE001
+            return _out(f"Could not complete WhatsApp's phone-number form: {str(e)[:240]}. The form is still available "
+                        "in the Bot's Computer tab; you can finish the country and number fields there.", is_error=True)
+        if code:
+            return _out(f"WhatsApp displayed linking code {code}. On your primary phone, open WhatsApp > Linked "
+                        "devices > Link a device > Link with phone number, confirm this device, and enter that code. "
+                        "The number and code are not saved by ZerotheBot.")
+        return _out("The country and number were entered and WhatsApp accepted the request. Complete the eight-character "
+                    "device-link code on your primary phone, then run whatsapp_status to confirm pairing. The number "
+                    "is not saved by ZerotheBot.")
+    return _out("Opened WhatsApp Web's phone-number linking option in this Bot's Computer tab. Follow the on-screen "
+                "instructions there; confirm the code on your primary phone, then check WhatsApp status.")
+
+
+def _whatsapp_pairing_number(value: str) -> tuple[str, str]:
+    """Validate an E.164 number and return the country label and national number."""
+    try:
+        import phonenumbers
+        from phonenumbers import geocoder
+    except ImportError as exc:  # pragma: no cover - installed with service requirements
+        raise BrowserError("Phone-number support is not installed on the backend.") from exc
+    match = re.search(r"\+\s*\d[\d\s().-]{6,18}", str(value or ""))
+    if not match:
+        raise BrowserError("Use the full international number beginning with + and country calling code.")
+    number = phonenumbers.parse(match.group(0), None)
+    if not phonenumbers.is_valid_number(number):
+        raise BrowserError("That international phone number is incomplete or invalid.")
+    country = geocoder.country_name_for_number(number, "en")
+    calling_code = phonenumbers.country_code_for_number(number)
+    national = phonenumbers.national_significant_number(number)
+    if not country or not national:
+        raise BrowserError("Could not determine the country from that international number.")
+    # WhatsApp has shipped both a text-only country list and a list whose
+    # labels include the dialling code. Returning both lets the browser helper
+    # match either form reliably instead of failing on a country-picker update.
+    return f"{country} (+{calling_code})", national
+
+
+async def _fill_whatsapp_pairing_async(scr, country: str, national_number: str) -> str:
+    """Select the country, fill WhatsApp's number field, and request the link code."""
+    page = getattr(scr, "page", None)
+    if page is None:
+        raise BrowserError("This browser session cannot access the form controls directly.")
+
+    selected = False
+    country_name = str(country or "").split(" (+", 1)[0].strip()
+    dial_code = re.search(r"\+(\d+)", str(country or ""))
+    dial_token = "+" + dial_code.group(1) if dial_code else ""
+    selects = page.locator("select")
+    for idx in range(await selects.count()):
+        select = selects.nth(idx)
+        try:
+            if not await select.is_visible(timeout=400):
+                continue
+            options = await select.locator("option").all_text_contents()
+            label = next((o.strip() for o in options if country_name.casefold() in o.casefold() or (dial_token and dial_token in o)), None)
+            if label:
+                await select.select_option(label=label, timeout=2500)
+                selected = True
+                break
+        except Exception:
+            continue
+
+    if not selected:
+        controls = page.locator('[role="combobox"], button[aria-haspopup="listbox"], button[aria-label*="country" i], [role="button"][aria-label*="country" i]')
+        for idx in range(await controls.count()):
+            control = controls.nth(idx)
+            try:
+                if await control.is_visible(timeout=400):
+                    await control.click(timeout=2500)
+                    selected = True
+                    break
+            except Exception:
+                continue
+        if selected:
+            search = page.locator('input[placeholder*="country" i], input[aria-label*="country" i], input[type="search"]').first
+            try:
+                if await search.count() and await search.is_visible(timeout=400):
+                    await search.fill(country_name, timeout=2500)
+            except Exception:
+                pass
+            try:
+                option = page.get_by_role("option", name=re.compile(re.escape(country_name), re.I)).first
+                if await option.count() and await option.is_visible(timeout=800):
+                    await option.click(timeout=2500)
+                else:
+                    option = page.get_by_text(re.compile(r"^" + re.escape(country_name) + r"(?:\s|$)", re.I)).first
+                    if await option.count() and await option.is_visible(timeout=800):
+                        await option.click(timeout=2500)
+                    else:
+                        raise BrowserError("WhatsApp opened the country list but did not show " + country + ".")
+            except BrowserError:
+                raise
+            except Exception as exc:
+                raise BrowserError("Could not select " + country + " in WhatsApp's country list.") from exc
+
+    if not selected:
+        raise BrowserError("WhatsApp's country selector was not found.")
+
+    phone = page.locator('input[type="tel"], input[autocomplete="tel-national"], input[aria-label*="phone" i], input[placeholder*="phone" i]').first
+    try:
+        if not await phone.count() or not await phone.is_visible(timeout=800) or not await phone.is_editable(timeout=800):
+            raise BrowserError("WhatsApp's phone-number field was not found.")
+        await phone.fill(national_number, timeout=3500)
+    except BrowserError:
+        raise
+    except Exception as exc:
+        raise BrowserError("Could not enter the number in WhatsApp's phone field.") from exc
+
+    next_button = page.get_by_role("button", name=re.compile(r"^(next|continue)$", re.I)).first
+    try:
+        if not await next_button.count() or not await next_button.is_visible(timeout=800):
+            next_button = page.locator('button[type="submit"]').first
+        if not await next_button.count() or not await next_button.is_visible(timeout=800):
+            raise BrowserError("WhatsApp's Next button was not found.")
+        await next_button.click(timeout=5000)
+        await page.wait_for_timeout(900)
+        body = await page.locator("body").inner_text(timeout=3000)
+        code = re.search(r"\b([A-Z0-9]{4}-?[A-Z0-9]{4})\b", body, re.I)
+        return code.group(1).upper() if code else ""
+    except BrowserError:
+        raise
+    except Exception as exc:
+        raise BrowserError("WhatsApp did not accept the phone-number form.") from exc
 
 
 def wa_chats(ctx, args):
@@ -1493,8 +1672,11 @@ def wa_mark_read(ctx, args):
 def register(api):
     base = {"needs_screen": True}
     return [
+        {"name": "link_phone",
+         "description": "Open WhatsApp Web's supported companion-device sign-in with phone number flow. Collect the international number through the one-time secure chat field, select its country, and request the link code. The user confirms the code on their primary phone; never ask them to paste the code into chat.",
+         "input_schema": {"type": "object", "properties": {}}, "handler": wa_link_phone, **base},
         {"name": "status",
-         "description": "Check whether WhatsApp Web is paired (phone linked) in this Bot's browser tab. Always call this first; if not paired it tells the user how to scan the QR code.",
+         "description": "Check whether WhatsApp Web is paired (phone linked) in this Bot's browser tab. If not paired, the user can use whatsapp_link_phone or scan the QR code.",
          "input_schema": {"type": "object", "properties": {}}, "handler": wa_status, **base},
         {"name": "chats",
          "description": "List recent WhatsApp chats, most recent first. Needs a paired phone (see whatsapp_status).",
