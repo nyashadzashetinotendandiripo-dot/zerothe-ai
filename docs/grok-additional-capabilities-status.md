@@ -35,6 +35,24 @@ The 24 workflows in the later checklist have not been delivered end to end. Thes
 
 The requested acceptance checklist is also mixed: approvals, computer takeover/handback, retry/connect/test/run-history/library/pages and message controls have code paths, but not every requested exact action label or purchase/shipment/source-linked result card exists. Duplicate-send, stuck-working, Android rendering and takeover reliability require real APK execution to verify.
 
+## Cross-check against the 11-system architecture note
+
+Several gap statements in that note predate the current source. The current code provides an Xvfb/Openbox + x11vnc + websockify/noVNC desktop manager, CDP-driven browser, and a `box-chrome` wrapper that can select an installed Chrome-family binary; the running VM's installed binary and desktop dependencies have not been checked in this release pass. Chat takeover calls the per-Bot desktop endpoint and opens its live VNC viewer with phone text/key input. The separate `ScreenView` still uses `/screen.jpg` polling. Visible Bot desktops currently use Bot-specific persisted browser profiles, so two Bots do not continue the same authenticated browser profile. The app's browser runtime therefore has the requested desktop components in code but does not yet provide the requested one-user computer with cross-Bot shared browser sessions.
+
+| System | Current code status |
+|---|---|
+| Computer and browser | Desktop architecture and chat takeover are implemented in code; runtime dependencies, actual VM browser binary, and cross-Bot shared browser profile remain unverified/incomplete. |
+| Human takeover | Live VNC viewer, keyboard text entry, key input and handback exist in Chat; clipboard behavior and real-site completion are unverified. |
+| Secure forms and secrets | Encrypted secret store, redaction and secure credential-entry paths exist; not every password/card/OTP/API-key path is proven to bypass model text. |
+| Production routines | Editor, test, history, source preflight and approval policies exist; universal freshness checks and unattended repeated-failure pausing are incomplete. |
+| Teach-by-demonstration | Recording capture endpoints, sensitive-field redaction and draft-skill generation exist; user-facing start/stop/review/test flow is incomplete. |
+| Scoped memory | Memory is stored per Bot and can be listed, updated and deleted; only account name/timezone are shared in the profile. |
+| Artifact-first chat | Files, Pages, Library and some structured cards exist; purchase/shipment cards and rich live Pages are absent. |
+| Interactive MCP Apps | Web and RN hosts implement sandboxed UI resources, server-scoped tools/resources, consent prompts, resize and display modes; release interoperability/security testing is pending. |
+| Approvals | Approval rules, center, expiry handling and mobile Ask/Always/Never controls exist; grouped lifecycle recovery and every provider action path are not verified. |
+| Mobile control surface | Chat browser takeover, routines, Library, devices and execution settings exist in source; APK runtime behavior is unverified. |
+| Recent UI polish | Message controls, summarized task states, progress check-ins, recovery routes and update UI exist in code; no-duplicate, no-stuck and visual behavior require runtime checks. |
+
 | # | Capability | Current code status | Remaining work / dependency |
 |---:|---|---|---|
 | 1 | User-computer execution with Ask / Always / Never policy | Missing | A separately installed, authenticated local companion and per-computer policy are required. The hosted InstaBox shell is not the user's computer. |
