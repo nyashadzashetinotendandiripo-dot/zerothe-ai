@@ -7,6 +7,7 @@ the user approves) stores the sign-in. Tokens refresh themselves afterwards.
 from __future__ import annotations
 
 import time
+import re
 
 try:
     from core.plugins import oauth2_token
@@ -28,7 +29,14 @@ _PENDING: dict[str, dict] = {}
 
 
 def _tenant(api) -> str:
-    return ((api.config("tenant", "") or "").strip() or "common")
+    tenant = ((api.config("tenant", "") or "").strip() or "common")
+    if tenant.lower() in ("common", "organizations", "consumers"):
+        return tenant.lower()
+    if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", tenant):
+        return tenant
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}", tenant):
+        return tenant
+    return "common"
 
 
 def _form(url: str, data: dict):

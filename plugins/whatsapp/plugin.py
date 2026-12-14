@@ -14,16 +14,20 @@ from __future__ import annotations
 import random
 import re
 import time
+import threading
+from functools import wraps
 from pathlib import Path
 
 try:
     from core.browser import BrowserError
     from core.tooling import ToolResult
+    from core import connector_runtime as runtime
 except ImportError:  # pragma: no cover - loaded outside the app (linters)
     class BrowserError(RuntimeError):
         pass
 
     ToolResult = None  # type: ignore
+    runtime = None
 
 
 WA_URL = "https://web.whatsapp.com/"
@@ -31,6 +35,52 @@ WA_URL = "https://web.whatsapp.com/"
 QR_MARKERS = ("scan to log in", "link with phone number", "use whatsapp on your", "log in to whatsapp")
 PAIRED_MARKERS = ("type a message",)
 SEARCH_HINTS = ("search", "search input", "search or start")
+LOGOUT_MARKERS = ("logged out", "phone is not connected", "session expired", "re-link your device")
+
+# WhatsApp Web is a single-account UI. Serialising operations per Bot prevents
+# two concurrent model turns from navigating the same tab, which was the main
+# cause of country-picker and send/read races. The browser profile itself is
+# already persistent in core.browser; this lock protects the plugin workflow.
+_TASK_LOCKS: dict[str, threading.RLock] = {}
+_TASK_LOCKS_GUARD = threading.Lock()
+
+
+def _task_lock(bot_id: str) -> threading.RLock:
+    key = str(bot_id or "default")
+    with _TASK_LOCKS_GUARD:
+        return _TASK_LOCKS.setdefault(key, threading.RLock())
+
+
+def _serialized(handler):
+    """Serialize one WhatsApp tool and expose busy state to the UI."""
+    if getattr(handler, "_wa_serialized", False):
+        return handler
+
+    @wraps(handler)
+    def run(ctx, args):
+        bot_id = str((getattr(ctx, "bot", {}) or {}).get("id") or "default")
+        lock = _task_lock(bot_id)
+        acquired = lock.acquire(timeout=120)
+        if not acquired:
+            return _out("WhatsApp is busy with another task for this Bot. Try again shortly.", is_error=True)
+        scr = None
+        try:
+            try:
+                scr = _br(ctx).screen(bot_id)
+                scr.busy = True
+            except Exception:
+                scr = None
+            return handler(ctx, args or {})
+        finally:
+            if scr is not None:
+                try:
+                    scr.busy = False
+                except Exception:
+                    pass
+            lock.release()
+
+    run._wa_serialized = True
+    return run
 
 # Message-bubble containers, most stable first. Obsolete ones simply never match.
 IN_SELECTORS = (".message-in", "[data-testid='msg-container-in']", "div[class*='message-in']")
@@ -163,6 +213,19 @@ def _br(ctx):
     return ctx.engine.computer.browser
 
 
+def _runtime_ws(ctx):
+    try:
+        return Path(ctx.engine.computer.workspace)
+    except Exception:
+        return None
+
+
+def _session(ctx, state: str, error: str = ""):
+    ws = _runtime_ws(ctx)
+    if ws and runtime:
+        runtime.set_session(ws, "whatsapp", state, account=str((ctx.bot or {}).get("id") or ""), error=error)
+
+
 def _scr(ctx):
     br = _br(ctx)
     scr = br.screen(ctx.bot["id"])
@@ -175,11 +238,45 @@ def _state(br, scr) -> dict:
     return br.call(scr.state, timeout=20)
 
 
+async def _trim_whatsapp_pages(scr):
+    """Keep one active WhatsApp page per Bot to reduce Chromium memory use."""
+    page = await scr.ensure_page()
+    pages = list(getattr(scr, "pages", []) or [])
+    for extra in pages:
+        if extra is page:
+            continue
+        try:
+            if not extra.is_closed():
+                await extra.close()
+        except Exception:
+            continue
+    return page
+
+
+def _snapshot(br, scr, chars=4000):
+    """Take a snapshot once, reopening the renderer if it crashed."""
+    try:
+        return br.call(scr.snapshot, chars, timeout=30)
+    except Exception:
+        try:
+            br.call(scr.ensure_page, timeout=20)
+            return br.call(scr.snapshot, chars, timeout=30)
+        except Exception:
+            return {"url": "", "text": "", "elements": [], "blocks": []}
+
+
 def _ensure(ctx):
     """Land the tab on WhatsApp Web and report (paired, detail). Never raises on QR screen.
     When the QR screen is up we keep watching briefly for login so the flow can continue
     on its own right after the user scans — instead of forcing a re-run."""
     br, scr = _scr(ctx)
+    try:
+        # The persistent context may contain a stale popup from a previous
+        # takeover. Closing extras avoids renderer growth and ensures actions
+        # target the Bot's active WhatsApp page.
+        br.call(_trim_whatsapp_pages, scr, timeout=25)
+    except Exception:
+        pass
     try:
         st = _state(br, scr)
     except Exception:
@@ -189,19 +286,21 @@ def _ensure(ctx):
             st = br.call(scr.goto, WA_URL, timeout=70)
         except Exception as e:  # noqa: BLE001
             raise BrowserError(f"Could not open WhatsApp Web: {e}")
-    snap = br.call(scr.snapshot, 4000, timeout=30)
+    snap = _snapshot(br, scr)
     text = (snap.get("text") or "").lower()
+    if any(marker in text for marker in LOGOUT_MARKERS):
+        return br, scr, False, snap
     if any(m in text for m in QR_MARKERS):
         # Wait for the user to scan: poll the screen for up to ~75 more seconds.
         waited = 0.0
-        while waited < 15.0:
+        while waited < 30.0:
             try:
                 br.call(scr.wait_for, None, 5.0, timeout=30)
             except Exception:
                 pass
             waited += 5.0
             try:
-                snap = br.call(scr.snapshot, 4000, timeout=30)
+                snap = _snapshot(br, scr)
                 text = (snap.get("text") or "").lower()
             except Exception:
                 continue
@@ -217,9 +316,11 @@ def _ensure(ctx):
         br.call(scr.wait_for, None, 4.0, timeout=30)
     except Exception:
         pass
-    snap = br.call(scr.snapshot, 4000, timeout=30)
+    snap = _snapshot(br, scr)
     text = (snap.get("text") or "").lower()
     if any(m in text for m in QR_MARKERS):
+        return br, scr, False, snap
+    if any(marker in text for marker in LOGOUT_MARKERS):
         return br, scr, False, snap
     return br, scr, "search" in text, snap
 
@@ -468,10 +569,13 @@ _VARY_TAILS = (" ", "  ", "   ", " .", " ..", " ...", " 😊", " 🔥", " ✨", 
 
 
 def _vary(text: str) -> str:
-    """Same advert, slightly different every time: identical text to many groups
-    is the pattern WhatsApp's spam filter looks for."""
-    text = (text or "").rstrip()
-    return (text + random.choice(_VARY_TAILS)) if text else text
+    """Return the exact advert that the user approved.
+
+    Previous versions varied punctuation between recipients. That is not a
+    reliable business-messaging strategy, so campaign previews and sends now
+    remain identical and auditable.
+    """
+    return (text or "").strip()
 
 
 def _send_text(br, scr, text: str, submit: bool = True) -> None:
@@ -921,14 +1025,36 @@ def wa_broadcast(ctx, args):
 def wa_status(ctx, args):
     br, scr, paired, snap = _ensure(ctx)
     if not paired:
+        _session(ctx, "needs_link")
+        saved = runtime.get_session(_runtime_ws(ctx), "whatsapp") if runtime and _runtime_ws(ctx) else {}
         return _out("NOT PAIRED. WhatsApp Web is showing its login screen. Use whatsapp_link_phone to open the "
                      "phone-number flow, or open the Computer page and scan its QR code with your phone "
                      "(WhatsApp > Settings > Linked devices > Link a device). After confirming the link on your phone, "
-                     "Pairing is remembered, so this is a one-time step.")
+                     "Pairing is remembered, so this is a one-time step."
+                     + (f" Last session state: {saved.get('state')}." if saved.get("state") else ""))
+    _session(ctx, "paired")
     names = _chat_names(_els(snap), 5)
     extra = f" Recent chats: {', '.join(names)}." if names else ""
     return _out(f"WhatsApp Web is paired and ready.{extra} Use whatsapp_chats to list chats, "
                  "whatsapp_open_chat to open one, whatsapp_read to read it, whatsapp_send to reply.")
+
+
+def wa_webhook_event(ctx, args):
+    """Record a provider/webhook event exactly once for a future webhook route."""
+    event_id = str(args.get("event_id") or args.get("id") or "").strip()
+    if not event_id:
+        return _out("event_id is required so webhook retries can be de-duplicated.", is_error=True)
+    ws = _runtime_ws(ctx)
+    if not ws or not runtime:
+        return _out("Webhook state storage is unavailable for this account.", is_error=True)
+    payload = args.get("payload") if isinstance(args.get("payload"), dict) else {"event": args.get("event", "")}
+    inserted = runtime.record_event(ws, "whatsapp", event_id, payload)
+    event_name = str(args.get("event") or "").lower()
+    if any(x in event_name for x in ("logout", "disconnected", "expired")):
+        _session(ctx, "needs_link", event_name)
+    elif any(x in event_name for x in ("connected", "ready", "paired")):
+        _session(ctx, "paired")
+    return _out(("Recorded" if inserted else "Ignored duplicate") + f" WhatsApp event {event_id}.")
 
 
 def wa_link_phone(ctx, args):
@@ -1170,11 +1296,24 @@ def wa_send(ctx, args):
             chat = _open_chat(br, scr, chat)
         except BrowserError as e:
             return _out(str(e))
+    ws = _runtime_ws(ctx)
+    op_key = runtime.operation_key("whatsapp-send", args.get("idempotency_key") or "", ctx.bot.get("id"), chat, text) if runtime else ""
+    if ws and runtime:
+        claimed, previous = runtime.claim_operation(ws, "whatsapp-send", op_key, stale_after=300)
+        if not claimed:
+            if previous.get("status") == "completed":
+                return _out("This WhatsApp message was already confirmed as sent; refusing to duplicate it.", is_error=True)
+            return _out("This WhatsApp send is already in progress or needs review. Check the chat before retrying.", is_error=True)
     snap = br.call(scr.snapshot, 3000, timeout=30)
     box = _message_box(_els(snap))
     if box is None:
         return _out("Could not find the WhatsApp message box. Open the chat with whatsapp_open_chat and try again.")
-    _human_type(br, scr, box["id"], text, submit=True)
+    try:
+        _human_type(br, scr, box["id"], text, submit=True)
+    except Exception as exc:
+        if ws and runtime:
+            runtime.finish_operation(ws, "whatsapp-send", op_key, "needs_review", {"error": str(exc)[:200], "chat": chat})
+        raise
     try:
         br.call(scr.wait_for, None, 2.0, timeout=30)
     except Exception:
@@ -1185,7 +1324,11 @@ def wa_send(ctx, args):
         items = []
     mine = [b for _m, d, _s, b in items if d == "out"]
     if mine and (mine[-1].startswith(text[:60]) or text[:60] in mine[-1]):
+        if ws and runtime:
+            runtime.finish_operation(ws, "whatsapp-send", op_key, "completed", {"chat": chat, "text": text[:200]})
         return _out(f"Sent to '{chat or 'the open chat'}': {text[:200]}")
+    if ws and runtime:
+        runtime.finish_operation(ws, "whatsapp-send", op_key, "needs_review", {"chat": chat, "text": text[:200]})
     return _out(f"Message typed and Enter pressed for '{chat or 'the open chat'}', but it could not be verified in the chat history. "
                  "Check with whatsapp_read whether it arrived before resending.")
 
@@ -1350,43 +1493,47 @@ def wa_takeover_pause(ctx, args):
     return _out(f"WhatsApp automation {state}. {reason}" if reason else f"WhatsApp automation {state}.")
 
 def wa_varied_text(ctx, args):
-    """Return a slightly varied version of text to avoid identical-content detection.
-    WhatsApp's spam detection flags identical messages sent to many recipients.
-    This adds random whitespace/punctuation/emoji variations so each send looks unique."""
+    """Compatibility helper that returns approved business copy unchanged."""
     text = (args.get("text") or "").strip()
-    variation = (args.get("variation") or "auto").strip()
     if not text:
         return _out('Give text: whatsapp_varied_text needs {"text": "...", "variation": "auto|space|emoji|dots|comma"}.')
-    import random
-    if variation == "auto":
-        choice = random.choice(["space", "emoji", "dots", "comma"])
-    else:
-        choice = variation
-    if choice == "space":
-        result = text + random.choice([" ", "  ", "   "])
-    elif choice == "emoji":
-        result = text + random.choice([" 😊", " 🔥", " ✨", " 💼", " 📢", " 🎯"])
-    elif choice == "dots":
-        result = text + random.choice([" .", " ..", " ...", "...."])
-    elif choice == "comma":
-        result = text + random.choice([" ,", " ,,", " ,,,"])
-    else:
-        result = text
-    return _out(f"Varied text:\n{result}")
+    return _out("Approved text (unchanged):\n" + text)
 
 
 
 # ---------------------------------------------------------------- advertising
+def _group_allowlist_path(ctx) -> Path:
+    return Path(ctx.engine.computer.workspace) / "shared" / "whatsapp" / "groups.json"
+
+
+def _group_allowlist(ctx) -> list[str]:
+    try:
+        data = __import__("json").loads(_group_allowlist_path(ctx).read_text(encoding="utf-8"))
+        rows = data.get("groups", []) if isinstance(data, dict) else data
+        return [str(x).strip() for x in (rows or []) if str(x).strip()]
+    except Exception:
+        return []
+
+
+def wa_group_allowlist(ctx, args):
+    groups = [str(x).strip() for x in (args.get("groups") or []) if str(x).strip()]
+    if not groups:
+        current = _group_allowlist(ctx)
+        return _out("Approved advertising groups:\n- " + "\n- ".join(current) if current else "No groups are approved yet. Use groups=[...] to add them.")
+    path = _group_allowlist_path(ctx)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    unique = list(dict.fromkeys(groups))
+    path.write_text(__import__("json").dumps({"groups": unique, "updated_at": time.time()}, indent=2), encoding="utf-8")
+    return _out(f"Saved {len(unique)} approved WhatsApp advertising group(s). Campaigns can target only this list when require_allowlist=true.")
+
+
 def _campaign(ctx, groups, text, image="", caption="", batch_size=5, delay_min=60,
-              delay_max=180, max_groups=50, dry_run=False):
+              delay_max=180, max_groups=50, dry_run=False, require_allowlist=True, idempotency_key=""):
     """Send one advert to many chats the way a person would.
 
-    Posts the advert into each chat instead of using WhatsApp's fragile
-    "forward" menu (identical forwards to many groups are exactly what gets an
-    account limited). Chats are shuffled, sent in small batches with long human
-    pauses, the wording is varied per recipient, and every send is checked in
-    the conversation history. Progress is written to whatsapp_queue/ so the run
-    survives a restart.
+    Posts an approved advert into selected chats, with an optional allowlist,
+    deterministic order, per-group idempotency and verification. Progress is
+    written to whatsapp_queue/ so a restart can resume safely.
     """
     groups = [str(g).strip() for g in (groups or []) if str(g).strip()]
     if not groups:
@@ -1407,7 +1554,12 @@ def _campaign(ctx, groups, text, image="", caption="", batch_size=5, delay_min=6
     for g in groups:
         if g not in uniq:
             uniq.append(g)
-    random.shuffle(uniq)
+    if require_allowlist:
+        allowed = set(_group_allowlist(ctx))
+        missing = [g for g in uniq if g not in allowed]
+        if missing:
+            return _out("These groups are not on the advertising allowlist: " + ", ".join(missing[:20])
+                        + ". First call whatsapp_group_allowlist with the approved group names, or set require_allowlist=false after reviewing the risk.", is_error=True)
     batches = [uniq[i:i + batch_size] for i in range(0, len(uniq), batch_size)]
 
     if dry_run:
@@ -1427,28 +1579,41 @@ def _campaign(ctx, groups, text, image="", caption="", batch_size=5, delay_min=6
         queue_file.write_text(__import__("json").dumps(
             {"groups": uniq, "text": text, "image": image, "batch_size": batch_size,
              "created": time.time(), "status": "running", "sent": 0,
-             "unconfirmed": 0, "failed": 0, "total": len(uniq)}, indent=2))
+             "unconfirmed": 0, "failed": 0, "skipped": 0, "total": len(uniq)}, indent=2))
     except Exception:
         queue_file = None
 
-    sent, unconfirmed, failed = [], [], []
+    sent, unconfirmed, failed, skipped = [], [], [], []
     for bi, batch in enumerate(batches):
         for group in batch:
             _rate_limit(ctx.bot["id"])
             body = _vary(text) if text else ""
+            ws = _runtime_ws(ctx)
+            op_key = runtime.operation_key("whatsapp-campaign-send", idempotency_key or text, group, image, caption) if runtime else ""
+            if ws and runtime:
+                claimed, _previous = runtime.claim_operation(ws, "whatsapp-campaign-send", op_key, stale_after=900)
+                if not claimed:
+                    skipped.append(group)
+                    continue
             try:
                 state = _send_one(ctx, br, scr, group, body, image=image, caption=(caption or body))
             except Exception as e:                     # one bad chat must not stop the run
+                if ws and runtime:
+                    runtime.finish_operation(ws, "whatsapp-campaign-send", op_key, "failed", {"group": group, "error": str(e)[:180]})
                 failed.append((group, str(e)[:90]))
                 continue
             if state == "sent":
+                if ws and runtime:
+                    runtime.finish_operation(ws, "whatsapp-campaign-send", op_key, "completed", {"group": group})
                 sent.append(group)
             else:
+                if ws and runtime:
+                    runtime.finish_operation(ws, "whatsapp-campaign-send", op_key, "needs_review", {"group": group})
                 unconfirmed.append(group)
             if queue_file is not None:
                 try:
                     q = __import__("json").loads(queue_file.read_text())
-                    q.update(sent=len(sent), unconfirmed=len(unconfirmed), failed=len(failed))
+                    q.update(sent=len(sent), unconfirmed=len(unconfirmed), failed=len(failed), skipped=len(skipped))
                     queue_file.write_text(__import__("json").dumps(q, indent=2))
                 except Exception:
                     pass
@@ -1459,13 +1624,13 @@ def _campaign(ctx, groups, text, image="", caption="", batch_size=5, delay_min=6
     if queue_file is not None:
         try:
             q = __import__("json").loads(queue_file.read_text())
-            q.update(status="completed", sent=len(sent), unconfirmed=len(unconfirmed), failed=len(failed))
+            q.update(status="completed", sent=len(sent), unconfirmed=len(unconfirmed), failed=len(failed), skipped=len(skipped))
             queue_file.write_text(__import__("json").dumps(q, indent=2))
         except Exception:
             pass
 
     lines = [f"Advert campaign finished: {len(sent)} confirmed, {len(unconfirmed)} sent but unverified, "
-             f"{len(failed)} failed, out of {len(uniq)} chat(s) in {len(batches)} batch(es)."]
+             f"{len(failed)} failed, {len(skipped)} already processed, out of {len(uniq)} chat(s) in {len(batches)} batch(es)."]
     if sent:
         lines.append("Confirmed: " + ", ".join(sent[:20]))
     if unconfirmed:
@@ -1478,17 +1643,15 @@ def _campaign(ctx, groups, text, image="", caption="", batch_size=5, delay_min=6
 
 
 def wa_forward_advert(ctx, args):
-    """Send an advert (text and/or image) to WhatsApp chats, human-style.
+    """Send an approved advert (text and/or image) to selected WhatsApp groups.
 
-    This types your own advert into each chat instead of using WhatsApp's
-    fragile "forward" menu: identical forwards to many groups are what gets an
-    account restricted. Chats are shuffled, sent in batches of up to five, the
-    wording is varied per recipient, and every send is verified.
+    This types the approved advert into each chat, records each group send and
+    refuses to resend a confirmed operation.
     """
     if args.get("message_id") and not (args.get("text") or args.get("image")):
         return _out('Pass the advert itself rather than a message_id: '
                     '{"text": "...", "image": "/path/pic.jpg", "groups": [...]}. '
-                    "A varied advert typed into each group is far safer than forwarding one message.", is_error=True)
+        "Use an approved advert text or image instead of a forwarded message.", is_error=True)
     return _campaign(
         ctx, args.get("groups") or [], (args.get("text") or "").strip(),
         image=(args.get("image") or "").strip(),
@@ -1498,6 +1661,8 @@ def wa_forward_advert(ctx, args):
         delay_max=float(args.get("delay_max") or 180),
         max_groups=int(args.get("max_groups") or 50),
         dry_run=bool(args.get("dry_run")),
+        require_allowlist=bool(args.get("require_allowlist", True)),
+        idempotency_key=(args.get("idempotency_key") or "").strip(),
     )
 
 
@@ -1516,6 +1681,8 @@ def wa_forward_queue(ctx, args):
         delay_max=float(args.get("delay_max") or 360),
         max_groups=int(args.get("max_groups") or 150),
         dry_run=bool(args.get("dry_run")),
+        require_allowlist=bool(args.get("require_allowlist", True)),
+        idempotency_key=(args.get("idempotency_key") or "").strip(),
     )
 
 
@@ -1671,13 +1838,20 @@ def wa_mark_read(ctx, args):
 
 def register(api):
     base = {"needs_screen": True}
-    return [
+    tools = [
         {"name": "link_phone",
          "description": "Open WhatsApp Web's supported companion-device sign-in with phone number flow. Collect the international number through the one-time secure chat field, select its country, and request the link code. The user confirms the code on their primary phone; never ask them to paste the code into chat.",
          "input_schema": {"type": "object", "properties": {}}, "handler": wa_link_phone, **base},
         {"name": "status",
          "description": "Check whether WhatsApp Web is paired (phone linked) in this Bot's browser tab. If not paired, the user can use whatsapp_link_phone or scan the QR code.",
          "input_schema": {"type": "object", "properties": {}}, "handler": wa_status, **base},
+        {"name": "webhook_event",
+         "description": "Record a WhatsApp provider event once so webhook retries do not duplicate work. Used by the backend webhook bridge.",
+         "input_schema": {"type": "object", "properties": {
+             "event_id": {"type": "string", "description": "Provider event id"},
+             "event": {"type": "string", "description": "connected, disconnected, message, delivered, read or failed"},
+             "payload": {"type": "object", "description": "Provider event payload"}}, "required": ["event_id"]},
+         "handler": wa_webhook_event},
         {"name": "chats",
          "description": "List recent WhatsApp chats, most recent first. Needs a paired phone (see whatsapp_status).",
          "input_schema": {"type": "object", "properties": {}}, "handler": wa_chats, **base},
@@ -1776,6 +1950,11 @@ def register(api):
              "chats": {"type": "array", "items": {"type": "string"}, "description": "List of chat names"},
              "text": {"type": "string", "description": "Broadcast message text"}}}, "required": ["chats", "text"],
          "handler": wa_broadcast, "risk": "send", **base},
+        {"name": "group_allowlist",
+         "description": "Save or list the WhatsApp groups approved for business advertising. Campaigns require this list by default.",
+         "input_schema": {"type": "object", "properties": {
+             "groups": {"type": "array", "items": {"type": "string"}, "description": "Approved group names; omit to list the current allowlist"}}},
+         "handler": wa_group_allowlist, "risk": "write"},
         {"name": "response_timer",
          "description": "24-hour response SLA timer -- minutes since the last customer message in a chat.",
          "input_schema": {"type": "object", "properties": {"chat": {"type": "string", "description": "Chat name (optional if already open)"}}},
@@ -1822,26 +2001,28 @@ def register(api):
              "reason": {"type": "string", "description": "Reason for pause/resume"}}},
          "handler": wa_takeover_pause, **base},
         {"name": "varied_text",
-         "description": "Return a varied version of text to avoid identical-content detection (spam avoidance).",
+         "description": "Return approved business copy unchanged; retained for compatibility with older Bot prompts.",
          "input_schema": {"type": "object", "properties": {
              "text": {"type": "string", "description": "Text to vary"},
              "variation": {"type": "string", "description": "auto|space|emoji|dots|comma (default auto)"}}},
          "handler": wa_varied_text, "read_only": True},  # pure logic: no screen needed
         {"name": "forward_advert",
-         "description": "Send an advert (text and/or an image with caption) to WhatsApp chats/groups, human-style: shuffled order, batches of up to 5, varied wording, long pauses and per-chat verification. Safer than WhatsApp's forward menu. Use dry_run first to see the plan.",
+         "description": "Send an approved advert to selected WhatsApp groups in deterministic batches, with an allowlist, duplicate protection and per-group verification. Use dry_run first; final sending requires approval.",
          "input_schema": {"type": "object", "properties": {
              "groups": {"type": "array", "items": {"type": "string"}, "description": "Chat or group names to advertise in"},
-             "text": {"type": "string", "description": "Advert text (varied automatically per chat)"},
+             "text": {"type": "string", "description": "Approved advert text"},
              "image": {"type": "string", "description": "Optional image/file path in the workspace to attach"},
              "caption": {"type": "string", "description": "Optional caption for the image (defaults to the text)"},
              "batch_size": {"type": "integer", "description": "Chats per batch, 1-5 (default 5)"},
              "delay_min": {"type": "number", "description": "Min seconds between batches (default 60)"},
              "delay_max": {"type": "number", "description": "Max seconds between batches (default 180)"},
-             "dry_run": {"type": "boolean", "description": "Plan only, send nothing"}},
+             "dry_run": {"type": "boolean", "description": "Plan only, send nothing"},
+             "require_allowlist": {"type": "boolean", "description": "Require groups to be in the saved allowlist (default true)"},
+             "idempotency_key": {"type": "string", "description": "Stable campaign key for safe retries"}},
              "required": ["groups"]},
          "handler": wa_forward_advert, "risk": "send", **base},
         {"name": "advert_campaign",
-         "description": "Run an advertising campaign: the same human-style advert engine as whatsapp_forward_advert (shuffled chats, batches of 5, varied wording, verification).",
+         "description": "Run an approved advertising campaign to selected groups with allowlist checks, resumable progress and duplicate protection.",
          "input_schema": {"type": "object", "properties": {
              "groups": {"type": "array", "items": {"type": "string"}, "description": "Chat or group names to advertise in"},
              "text": {"type": "string", "description": "Advert text"},
@@ -1850,7 +2031,9 @@ def register(api):
              "batch_size": {"type": "integer", "description": "Chats per batch, 1-5 (default 5)"},
              "delay_min": {"type": "number", "description": "Min seconds between batches (default 60)"},
              "delay_max": {"type": "number", "description": "Max seconds between batches (default 180)"},
-             "dry_run": {"type": "boolean", "description": "Plan only, send nothing"}},
+             "dry_run": {"type": "boolean", "description": "Plan only, send nothing"},
+             "require_allowlist": {"type": "boolean", "description": "Require groups to be in the saved allowlist (default true)"},
+             "idempotency_key": {"type": "string", "description": "Stable campaign key for safe retries"}},
              "required": ["groups"]},
          "handler": wa_advert_campaign, "risk": "send", **base},
         {"name": "forward_queue",
@@ -1863,7 +2046,9 @@ def register(api):
              "batch_size": {"type": "integer", "description": "Chats per batch, 1-5 (default 5)"},
              "delay_min": {"type": "number", "description": "Min seconds between batches (default 120)"},
              "delay_max": {"type": "number", "description": "Max seconds between batches (default 360)"},
-             "dry_run": {"type": "boolean", "description": "Plan only, send nothing"}},
+             "dry_run": {"type": "boolean", "description": "Plan only, send nothing"},
+             "require_allowlist": {"type": "boolean", "description": "Require groups to be in the saved allowlist (default true)"},
+             "idempotency_key": {"type": "string", "description": "Stable campaign key for safe retries"}},
              "required": ["groups"]},
          "handler": wa_forward_queue, "risk": "send", **base},
         {"name": "groups",
@@ -1892,3 +2077,11 @@ def register(api):
              "chat": {"type": "string", "description": "Chat name (optional if a chat is already open)"}}},
          "handler": wa_mark_read, "risk": "write", **base},
     ]
+    # All screen-backed WhatsApp tools share one account-scoped tab. Wrapping
+    # at registration keeps direct unit-test calls simple while production
+    # tool dispatches cannot overlap navigation, pairing or sends.
+    for item in tools:
+        handler = item.get("handler")
+        if callable(handler) and item.get("needs_screen"):
+            item["handler"] = _serialized(handler)
+    return tools

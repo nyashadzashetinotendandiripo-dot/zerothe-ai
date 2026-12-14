@@ -78,7 +78,7 @@ class Threads:
             return self.db.one("SELECT * FROM threads WHERE id=?", (tid,))
         return self.db.one("SELECT * FROM threads WHERE id=? AND owner=?", (tid, owner))
 
-    def list_for_bot(self, bot_id: str, kinds: tuple[str, ...] = ("dm", "routine"),
+    def list_for_bot(self, bot_id: str, kinds: tuple[str, ...] = ("dm", "routine", "email"),
                      owner: str | None = None) -> list[dict]:
         marks = ",".join("?" for _ in kinds)
         if owner is None:
@@ -106,6 +106,10 @@ class Threads:
 
     def set_summary(self, tid: str, summary: str, upto: int) -> None:
         self.db.update("threads", tid, {"summary": summary, "summary_upto": upto})
+
+    def set_mcp_context(self, tid: str, context: str) -> None:
+        """Replace the latest bounded MCP App context for the next/current turns."""
+        self.db.update("threads", tid, {"mcp_context": context[:50000], "updated_at": now()})
 
     # -- messages -------------------------------------------------------------
     def add(self, thread_id: str, author: str, role: str, content: list[dict] | str, kind: str = "llm",
@@ -180,6 +184,19 @@ class Threads:
             if r["kind"] != "llm":
                 continue
             blocks = jload(r["content"], [])
+            # File metadata is a UI artifact, not a provider-specific multimodal
+            # block. Keep the stored attachment paths visible in the user's
+            # message and let the Bot use its filesystem tools to read them.
+            file_blocks = [b for b in blocks if isinstance(b, dict) and b.get("type") == "file"]
+            if file_blocks:
+                description = "Files attached to this message: " + "; ".join(
+                    f"{str(b.get('name') or 'file')[:120]} at {str(b.get('path') or '')[:400]}" for b in file_blocks[:8])
+                blocks = [b for b in blocks if not (isinstance(b, dict) and b.get("type") == "file")]
+                text_block = next((b for b in blocks if isinstance(b, dict) and b.get("type") == "text"), None)
+                if text_block is not None:
+                    text_block["text"] = str(text_block.get("text") or "") + "\n\n" + description
+                else:
+                    blocks.insert(0, {"type": "text", "text": description})
             if r["author"] == viewer:
                 out.append({"role": r["role"], "content": blocks})
             elif r["role"] == "assistant":  # another Bot speaking
@@ -256,7 +273,7 @@ class Threads:
                         tools[blk["id"]] = it
                         items.append(it)
             else:
-                texts, images = [], []
+                texts, images, files = [], [], []
                 for blk in blocks:
                     if blk.get("type") == "tool_result":
                         ui = blk.get("ui") or {}
@@ -264,7 +281,11 @@ class Threads:
                         patch = {"status": ui.get("status", "error" if blk.get("is_error") else "ok"), "summary": ui.get("summary", ""),
                                  "images": [os.path.basename(p) for p in ui.get("images", [])],
                                  "files": ui.get("files") or [], "duration_ms": ui.get("duration_ms", 0),
-                                 "url": ui.get("url", ""), "result_id": r["id"]}
+                                 "url": ui.get("url", ""), "result_id": r["id"],
+                                 "failure_code": ui.get("failure_code", ""),
+                                 "recovery_action": ui.get("recovery_action", "")}
+                        if isinstance(ui.get("mcp_app"), dict):
+                            patch["mcp_app"] = ui["mcp_app"]
                         if it is not None:
                             it.update(patch)
                         else:
@@ -274,10 +295,13 @@ class Threads:
                         texts.append(blk["text"])
                     elif blk.get("type") == "image":
                         images.append(os.path.basename(blk.get("path", "")))
-                if texts or images:
+                    elif blk.get("type") == "file":
+                        files.append({"path": blk.get("path", ""), "name": blk.get("name", ""),
+                                      "size": int(blk.get("size") or 0), "mime": blk.get("mime", "")})
+                if texts or images or files:
                     t = "\n".join(texts)
                     if author == "user":
-                        items.append({**base, "type": "user", "text": t, "images": images})
+                        items.append({**base, "type": "user", "text": t, "images": images, "files": files})
                     else:
                         items.append({**base, "type": "system_note", "text": t})
         return items

@@ -89,6 +89,33 @@ def docx_text(path: Path, limit: int = 200_000) -> str:
         raise RenderError(f"Could not read the DOCX: {exc}")
 
 
+def spreadsheet_text(path: Path, limit: int = 120_000) -> str:
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(str(path), read_only=True, data_only=True)
+        out = []
+        for ws in wb.worksheets[:8]:
+            out.append("[Sheet: " + ws.title + "]")
+            for row in ws.iter_rows(max_row=80, values_only=True):
+                out.append(" | ".join("" if v is None else str(v) for v in row))
+        return "\n".join(out)[:limit]
+    except Exception as exc:  # noqa: BLE001
+        raise RenderError(f"Could not read the spreadsheet: {exc}")
+
+
+def presentation_text(path: Path, limit: int = 120_000) -> str:
+    try:
+        from pptx import Presentation
+        deck = Presentation(str(path))
+        out = []
+        for i, slide in enumerate(deck.slides, 1):
+            out.append(f"[Slide {i}]")
+            out.extend(sh.text for sh in slide.shapes if hasattr(sh, "text") and sh.text.strip())
+        return "\n".join(out)[:limit]
+    except Exception as exc:  # noqa: BLE001
+        raise RenderError(f"Could not read the presentation: {exc}")
+
+
 def inspect(path: Path) -> dict:
     """Classify a workspace file for the preview endpoints."""
     suffix = path.suffix.lower()
@@ -102,6 +129,16 @@ def inspect(path: Path) -> dict:
     if suffix == ".docx":
         try:
             return {"kind": "docx", "text": docx_text(path)}
+        except RenderError:
+            return {"kind": "binary"}
+    if suffix in (".xlsx", ".xlsm"):
+        try:
+            return {"kind": "spreadsheet", "text": spreadsheet_text(path)}
+        except RenderError:
+            return {"kind": "binary"}
+    if suffix == ".pptx":
+        try:
+            return {"kind": "presentation", "text": presentation_text(path)}
         except RenderError:
             return {"kind": "binary"}
     text_exts = {".txt", ".md", ".csv", ".json", ".log", ".py", ".xml", ".html", ".htm",

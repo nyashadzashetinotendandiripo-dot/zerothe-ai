@@ -4,6 +4,7 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.os.Build
+import android.util.Log
 import android.view.Display
 
 /**
@@ -24,6 +25,7 @@ import android.view.Display
 object HiddenDisplayController {
 
     private const val INVALID = -1
+    private const val TAG = "ZerotheBotHidden"
 
     var displayId: Int = INVALID
         private set
@@ -44,31 +46,44 @@ object HiddenDisplayController {
     /**
      * Create the invisible display. Safe to call repeatedly (idempotent).
      * Returns the display id, or -1 when unsupported/failed.
+     * Every stage logs under the ZerotheBotHidden tag. Never throws.
      */
     @Synchronized
     fun create(context: Context, width: Int, height: Int, dpi: Int): Int {
-        if (displayId != INVALID && isActive(context)) return displayId
+        if (displayId != INVALID && isActive(context)) {
+            Log.i(TAG, "create: already active displayId=$displayId")
+            return displayId
+        }
         close()
-        if (!supported()) return INVALID
+        if (!supported()) {
+            Log.w(TAG, "create: unsupported Android ${Build.VERSION.SDK_INT} (needs 11+)")
+            return INVALID
+        }
         try {
             val w = width.coerceIn(320, 2160)
             val h = height.coerceIn(480, 2160)
             val d = dpi.coerceIn(120, 640)
+            Log.i(TAG, "create: begin ${w}x${h}@${d}dpi")
             val r = ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 2)
             reader = r
+            Log.i(TAG, "create: ImageReader ready")
             val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+            Log.i(TAG, "create: calling createVirtualDisplay (flags=PUBLIC|OWN_CONTENT_ONLY)")
             val vd = dm.createVirtualDisplay(
                 "ZerotheBotHidden", w, h, d, r.surface, flags)
             if (vd == null) {
+                Log.w(TAG, "create: createVirtualDisplay returned null")
                 r.close(); reader = null
                 return INVALID
             }
             virtualDisplay = vd
             displayId = vd.display.displayId
+            Log.i(TAG, "create: SUCCESS displayId=$displayId")
             return displayId
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            Log.e(TAG, "create: FAILED", t)
             close()
             return INVALID
         }

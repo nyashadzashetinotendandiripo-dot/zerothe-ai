@@ -115,7 +115,18 @@ class StatusTests(unittest.TestCase):
         scr.snaps = [dict(QR_SNAP)]
         out = wa.wa_status(ctx_with(scr), {})
         self.assertIn("NOT PAIRED", out.text)
-        self.assertIn("scan the QR code", out.text)
+        self.assertIn("whatsapp_link_phone", out.text)
+
+    def test_phone_link_opens_official_number_flow(self):
+        scr = FakeScreen("https://web.whatsapp.com/")
+        scr.snaps = [
+            {"url": scr.url, "text": "Scan to log in", "elements": [el(7, "Link with phone number")]},
+            {"url": scr.url, "text": "Enter phone number and country", "elements": [el(8, "Phone number", "textbox", "input")]},
+        ]
+        out = wa.wa_link_phone(ctx_with(scr), {})
+        self.assertIn("phone-number linking form is open", out.text)
+        self.assertIn(("click", 7), scr.calls)
+        self.assertIn("code are not saved", out.text)
 
     def test_navigates_to_whatsapp_first(self):
         scr = FakeScreen("about:blank")
@@ -227,14 +238,15 @@ class BuildTests(unittest.TestCase):
         specs = build_python(ROOT / "plugins" / "whatsapp", manifest)(conn)
         by_name = {s.name: s for s in specs}
         self.assertEqual(set(by_name), {
-            "whatsapp_status", "whatsapp_chats", "whatsapp_open_chat",
+            "whatsapp_link_phone",
+            "whatsapp_status", "whatsapp_webhook_event", "whatsapp_chats", "whatsapp_open_chat",
             "whatsapp_read", "whatsapp_send", "whatsapp_send_media",
             "whatsapp_reply_to_message", "whatsapp_react_message",
             "whatsapp_forward_message", "whatsapp_delete_message",
             "whatsapp_mark_unread", "whatsapp_mute_chat", "whatsapp_archive_chat",
             "whatsapp_pin_chat", "whatsapp_search_messages", "whatsapp_view_contact",
             "whatsapp_create_group", "whatsapp_add_participants", "whatsapp_group_description",
-            "whatsapp_broadcast", "whatsapp_response_timer", "whatsapp_draft_reply",
+            "whatsapp_broadcast", "whatsapp_group_allowlist", "whatsapp_response_timer", "whatsapp_draft_reply",
             "whatsapp_call_record", "whatsapp_call_transcribe", "whatsapp_call_summary",
             "whatsapp_voice_reply", "whatsapp_followup", "whatsapp_takeover_pause",
             "whatsapp_varied_text", "whatsapp_forward_advert", "whatsapp_advert_campaign",

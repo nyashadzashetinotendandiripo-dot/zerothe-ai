@@ -3,7 +3,7 @@
 Flow for a consequential action:
   admin 'always ask' list -> remembered allow-rule -> Full Access (if enabled for the Bot) -> Auto Review (if enabled for the Bot) -> ask the user.
 Turns that have seen instruction-like content ("tainted") never use rules, Full Access or Auto Review.
-Full Access auto-approves everything except purchases and logins (money and credentials always ask),
+Full Access auto-approves everything except purchases, logins, and code deployment (money, credentials, and releases always ask),
 and never_auto categories still ask.
 """
 from __future__ import annotations
@@ -27,11 +27,11 @@ CATEGORY_TITLES = {
     "overwrite": "Overwrite a file", "command": "Run a command", "outside_workspace": "Access outside the workspace",
     "login": "Log in to a service", "access": "Grant access", "schedule": "Schedule unattended work",
     "write": "Change data in an app", "download": "Download a file", "question": "Question",
-    "takeover": "Needs you", "install": "Install software",
+    "takeover": "Needs you", "install": "Install software", "deploy": "Deploy application code",
 }
 
 # Categories Full Access never covers: money and credentials always ask a human.
-ALWAYS_ASK_EVEN_FULL = ("purchase", "login")
+ALWAYS_ASK_EVEN_FULL = ("purchase", "login", "deploy")
 
 
 @dataclass
@@ -47,7 +47,13 @@ class ApprovalManager:
         self.db, self.events, self.settings, self.admin = db, events, settings, admin
         self.engine: "Engine | None" = None
         self._waiters: dict[str, threading.Event] = {}
+        # Passwords and one-time codes are passed directly from the UI to the
+        # waiting handler and never persisted in the approvals table.
+        self._ephemeral_answers: dict[str, str] = {}
         self._lock = threading.Lock()
+        # Earlier versions stored login card answers in SQLite. Remove those
+        # sensitive values while preserving the approval history itself.
+        self.db.execute("UPDATE approvals SET answer='' WHERE category='login' OR tool IN ('login_fill','ask_code','whatsapp_link_phone')")
 
     # -- queries ---------------------------------------------------------------
     def _out(self, r: dict) -> dict:
@@ -136,9 +142,16 @@ class ApprovalManager:
         run = ctx.run
         if run.dry_run:
             return Decision(False, "Dry run: consequential action was not performed.", decided_by="dry_run")
-        forced = risk.category in self.admin.always_ask()
+        # Shipping application code must always be confirmed by its admin,
+        # even if a Bot has Full Access or a broad remembered approval rule.
+        routine_boundary = str(getattr(run, "approval_boundary", "") or "")
+        # Unattended routines must not inherit Full Access, Auto Review, or
+        # remembered rules when the routine itself is configured to ask before
+        # writes/actions. The policy is attached to this run, never the Bot.
+        forced = (risk.category in self.admin.always_ask() or risk.category == "deploy" or
+                  (run.trigger == "routine" and routine_boundary in ("ask_for_writes", "ask_every_action")))
         pattern = str(risk.details.get("pattern", "*"))
-        if not forced and not run.tainted and self._rule_match(bot["id"], risk.category, pattern):
+        if not forced and not run.tainted and not risk.never_auto and self._rule_match(bot["id"], risk.category, pattern):
             self._record_auto(ctx, risk, tool, args, "rule", "Matched a standing allow rule")
             return Decision(True, "Allowed by a standing rule you created.", decided_by="rule")
         mode = self.engine.bots.effective_approval_mode(bot) if self.engine else "ask"
@@ -199,11 +212,12 @@ class ApprovalManager:
         finally:
             with self._lock:
                 self._waiters.pop(aid, None)
+                answer = self._ephemeral_answers.pop(aid, "")
             ctx.run.set_status("running")
         row = self.get(aid) or {}
         ok = row.get("status") == "approved"
         note = row.get("reason") or ""
-        return Decision(ok, ("Approved by the user. " if ok else "Denied by the user. ") + note, row.get("answer", ""), "user")
+        return Decision(ok, ("Approved by the user. " if ok else "Denied by the user. ") + note, answer, "user")
 
     def _finish(self, aid: str, status: str, by: str, reason: str) -> None:
         self.db.update("approvals", aid, {"status": status, "decided_by": by, "reason": reason, "decided_at": now()})
@@ -214,20 +228,25 @@ class ApprovalManager:
         row = self.get(aid)
         if not row or row["status"] != "pending":
             return row
+        ephemeral = row.get("category") == "login" or row.get("tool") in ("login_fill", "ask_code", "whatsapp_link_phone")
         self.db.update("approvals", aid, {"status": "approved" if approve else "denied", "decided_by": by, "reason": note[:500],
-                                          "answer": answer[:4000], "decided_at": now()})
-        if approve and full_access and self.engine:
+                                          "answer": "" if ephemeral else answer[:4000], "decided_at": now()})
+        # Connector grants are permissions for one resource request; accepting
+        # one must never silently change the Bot's approval mode for later work.
+        if approve and full_access and self.engine and row.get("category") not in ("access", "question", "login", "takeover"):
             try:
                 self.engine.bots.update(row["bot_id"], approval_mode="full_access")
             except Exception:
                 pass
-        if approve and remember and row["category"] not in ("question", "access") \
+        if approve and remember and row["category"] not in ("question", "access", "login", "takeover") \
                 and row["category"] not in self.admin.always_ask() and not row.get("tainted"):
             pattern = str(row["details"].get("pattern", "*"))
             self.db.insert("approval_rules", {"bot_id": row["bot_id"], "category": row["category"], "pattern": pattern,
                                               "created_at": now()})
         with self._lock:
             ev = self._waiters.get(aid)
+            if ephemeral and ev and approve and answer:
+                self._ephemeral_answers[aid] = answer[:4000]
         if ev:
             ev.set()
         out = self.get(aid)

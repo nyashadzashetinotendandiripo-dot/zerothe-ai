@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 
 import zbjh_common as C
 from zbjh_common import ConnectorError, ToolResult
@@ -196,6 +198,26 @@ REMOTIVE_CATEGORIES = [
 ]
 
 
+def _provider_token(value: str, provider: str) -> str:
+    """Accept a bare board slug, ``provider:slug`` or a hosted-board URL."""
+    raw = C.collapse(value)
+    prefix = provider.lower() + ":"
+    if raw.lower().startswith(prefix):
+        raw = raw[len(prefix):].strip()
+    if "://" in raw:
+        parts = [p for p in urlparse(raw).path.split("/") if p]
+        marker = {"greenhouse": "boards", "lever": "", "workable": "", "ashby": "", "smartrecruiters": "companies"}.get(provider, "")
+        if marker and marker in parts:
+            idx = parts.index(marker)
+            raw = parts[idx + 1] if idx + 1 < len(parts) else ""
+        elif provider == "greenhouse" and parts:
+            # boards.greenhouse.io/{board_token}/jobs
+            raw = parts[0]
+        elif parts:
+            raw = parts[0] if provider in ("workable", "ashby", "smartrecruiters") else parts[-1]
+    return raw.strip().strip("/")
+
+
 def _remotive(ctx, q, loc, limit, companies=None):
     params = {"limit": min(max(limit * 3, 20), 100)}
     if q:
@@ -204,7 +226,7 @@ def _remotive(ctx, q, loc, limit, companies=None):
             if re.search(pattern, q, re.I):
                 params["category"] = category
                 break
-    data = C.fetch_json(ctx, "https://remotive.com/api/remote-jobs", params=params)
+    data = C.fetch_json_cached(ctx, "https://remotive.com/api/remote-jobs", params=params)
     out = []
     for j in data.get("jobs", []) or []:
         out.append(_norm(j.get("title"), j.get("company_name"), j.get("candidate_required_location"),
@@ -217,7 +239,7 @@ def _remotive(ctx, q, loc, limit, companies=None):
 def _arbeitnow(ctx, q, loc, limit, companies=None):
     out = []
     for page in (1, 2):
-        data = C.fetch_json(ctx, "https://www.arbeitnow.com/api/job-board-api", params={"page": page})
+        data = C.fetch_json_cached(ctx, "https://www.arbeitnow.com/api/job-board-api", params={"page": page})
         rows = data.get("data", []) if isinstance(data, dict) else []
         if not rows:
             break
@@ -235,7 +257,7 @@ def _jobicy(ctx, q, loc, limit, companies=None):
     params = {"count": min(max(limit * 3, 20), 50)}
     if q:
         params["tag"] = q
-    data = C.fetch_json(ctx, "https://jobicy.com/api/v2/remote-jobs", params=params)
+    data = C.fetch_json_cached(ctx, "https://jobicy.com/api/v2/remote-jobs", params=params)
     out = []
     for j in data.get("jobs", []) or []:
         salary = _salary(j.get("annualSalaryMin"), j.get("annualSalaryMax"))
@@ -249,7 +271,7 @@ def _jobicy(ctx, q, loc, limit, companies=None):
 def _himalayas(ctx, q, loc, limit, companies=None):
     out = []
     for offset in (0, 100):
-        data = C.fetch_json(ctx, "https://himalayas.app/jobs/api", params={"limit": 100, "offset": offset})
+        data = C.fetch_json_cached(ctx, "https://himalayas.app/jobs/api", params={"limit": 100, "offset": offset})
         rows = data.get("jobs", []) if isinstance(data, dict) else []
         if not rows:
             break
@@ -266,7 +288,7 @@ def _himalayas(ctx, q, loc, limit, companies=None):
 
 
 def _remoteok(ctx, q, loc, limit, companies=None):
-    data = C.fetch_json(ctx, "https://remoteok.com/api")
+    data = C.fetch_json_cached(ctx, "https://remoteok.com/api")
     out = []
     for j in (data if isinstance(data, list) else []):
         if not isinstance(j, dict) or not j.get("position"):
@@ -307,11 +329,11 @@ def _weworkremotely(ctx, q, loc, limit, companies=None):
 def _lever(ctx, q, loc, limit, companies=None):
     out = []
     for site in companies or []:
-        site = site.split(":")[-1].strip()
+        site = _provider_token(site, "lever")
         if not site:
             continue
         try:
-            data = C.fetch_json(ctx, f"https://api.lever.co/v0/postings/{site}", params={"mode": "json"})
+            data = C.fetch_json_cached(ctx, f"https://api.lever.co/v0/postings/{site}", params={"mode": "json"})
         except Exception:
             continue
         for j in (data if isinstance(data, list) else []):
@@ -325,11 +347,11 @@ def _lever(ctx, q, loc, limit, companies=None):
 def _greenhouse(ctx, q, loc, limit, companies=None):
     out = []
     for token in companies or []:
-        token = token.split(":")[-1].strip()
+        token = _provider_token(token, "greenhouse")
         if not token:
             continue
         try:
-            data = C.fetch_json(ctx, f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs",
+            data = C.fetch_json_cached(ctx, f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs",
                                 params={"content": "true"})
         except Exception:
             continue
@@ -344,11 +366,11 @@ def _greenhouse(ctx, q, loc, limit, companies=None):
 def _workable(ctx, q, loc, limit, companies=None):
     out = []
     for sub in companies or []:
-        sub = sub.split(":")[-1].strip()
+        sub = _provider_token(sub, "workable")
         if not sub:
             continue
         try:
-            data = C.fetch_json(ctx, f"https://apply.workable.com/api/v1/widget/accounts/{sub}",
+            data = C.fetch_json_cached(ctx, f"https://apply.workable.com/api/v1/widget/accounts/{sub}",
                                 params={"details": "true"})
         except Exception:
             continue
@@ -364,11 +386,11 @@ def _workable(ctx, q, loc, limit, companies=None):
 def _ashby(ctx, q, loc, limit, companies=None):
     out = []
     for org in companies or []:
-        org = org.split(":")[-1].strip()
+        org = _provider_token(org, "ashby")
         if not org:
             continue
         try:
-            data = C.fetch_json(ctx, f"https://api.ashbyhq.com/posting-api/job-board/{org}",
+            data = C.fetch_json_cached(ctx, f"https://api.ashbyhq.com/posting-api/job-board/{org}",
                                 params={"includeCompensation": "true"})
         except Exception:
             continue
@@ -384,11 +406,11 @@ def _ashby(ctx, q, loc, limit, companies=None):
 def _smartrecruiters(ctx, q, loc, limit, companies=None):
     out = []
     for company in companies or []:
-        company = company.split(":")[-1].strip()
+        company = _provider_token(company, "smartrecruiters")
         if not company:
             continue
         try:
-            data = C.fetch_json(ctx, f"https://api.smartrecruiters.com/v1/companies/{company}/postings",
+            data = C.fetch_json_cached(ctx, f"https://api.smartrecruiters.com/v1/companies/{company}/postings",
                                 params={"q": q or "", "limit": min(limit * 2, 100)})
         except Exception:
             continue
@@ -634,14 +656,20 @@ def _run_source(ctx, src: str, q: str, loc: str, limit: int, companies: list, us
     return _html_board(ctx, board, q, loc, limit, use_browser)
 
 
+def _source_kind(src: str) -> str:
+    return "api" if src in API_ADAPTERS else "browser"
+
+
 def search_jobs(ctx, a):
+    C.prune_jobhunt_state(ctx)
     prof = C.load_profile(ctx)
-    prefs = prof.get("preferences") or {}
+    prefs = C.as_dict(prof.get("preferences"))
     q = C.collapse(a.get("query") or ", ".join(C.as_list(prefs.get("titles"))) or prof.get("headline") or "")
     region = normalise_region(a.get("region") or prof.get("default_region") or "zw")
     loc = C.collapse(a.get("location") or (", ".join(C.as_list(prefs.get("locations"))) if not a.get("region") else "")
                      or REGION_LOCATION.get(region, ""))
     limit = C.clamp(a.get("limit", 20), 1, 100)
+    explicit_sources = bool(a.get("sources"))
     sources = [s for s in (a.get("sources") or default_sources(region)) if isinstance(s, str)]
     companies = [str(c) for c in (a.get("companies") or []) if str(c).strip()]
     use_browser = str(a.get("use_browser", "auto")).lower()
@@ -652,13 +680,25 @@ def search_jobs(ctx, a):
         raise ConnectorError("Give a search query (or set preferred job titles in your profile first).")
 
     found, errors = [], []
+    local_hits = C.search_index(ctx, q, limit=max(1, limit * 2)) if bool(a.get("local_first", True)) else []
+    found.extend(local_hits)
     for src in sources:
+        # Default searches should spend time on healthy sources first. An
+        # explicit source list always retries the requested providers.
+        if not explicit_sources and not C.source_available(ctx, src):
+            errors.append(f"{src}: temporarily cooled down after repeated failures")
+            continue
         try:
+            started = time.perf_counter()
             rows = _run_source(ctx, src, q, loc, limit, companies, use_browser)
+            C.record_source_health(ctx, src, True, method=_source_kind(src),
+                                   latency_ms=(time.perf_counter() - started) * 1000, result_count=len(rows))
             found.extend(rows)
             if not rows:
                 errors.append(f"{src}: no results")
         except Exception as e:  # keep going: one blocked board must not kill the search
+            C.record_source_health(ctx, src, False, str(e), method=_source_kind(src),
+                                   latency_ms=(time.perf_counter() - started) * 1000 if "started" in locals() else 0)
             errors.append(f"{src}: {type(e).__name__}: {str(e)[:180]}")
 
     # de-duplicate by URL, then keep the best `limit`
@@ -677,11 +717,14 @@ def search_jobs(ctx, a):
         scored.append(j)
     scored.sort(key=lambda j: (j.get("match_score", 0), j.get("posted", "")), reverse=True)
     kept = scored[:limit]
+    C.index_jobs(ctx, dedup)
     for j in kept:
         C.upsert_job(ctx, j)
 
     lines = [f"Found {len(kept)} job(s) for \"{q}\" in {region.upper()}"
              + (f" near {loc}" if loc else "") + f" across {len(sources)} board(s). Saved to the tracker."]
+    if local_hits:
+        lines.append(f"Local index contributed {len(local_hits)} cached match(es); provider results were refreshed where available.")
     for j in kept:
         bits = [j.get("title", "?"), "at " + j["company"] if j.get("company") else "",
                 "(" + j["location"] + ")" if j.get("location") else "",
@@ -692,6 +735,7 @@ def search_jobs(ctx, a):
         lines.append("Board notes: " + "; ".join(errors[:8]))
     lines.append("Next: jobhunt_read_job with an id or url, then jobhunt_analyze_job.")
     payload = {"query": q, "region": region, "location": loc, "count": len(kept),
+               "source_health": {src: C.source_health(ctx, src) for src in sources},
                "jobs": [{k: j.get(k) for k in ("id", "title", "company", "location", "url", "source",
                                                "posted", "salary", "remote", "match_score", "snippet")} for j in kept],
                "errors": errors}
@@ -911,7 +955,7 @@ def job_match_score(job: dict, prof: dict, query: str = "") -> int:
     score = 0
     if want:
         score += int(55 * len(have & want) / max(1, len(want)))
-    titles = [t.lower() for t in C.as_list((prof.get("preferences") or {}).get("titles"))]
+    titles = [t.lower() for t in C.as_list((C.as_dict(prof).get("preferences") or {}).get("titles"))]
     if titles and any(t in (job.get("title") or "").lower() for t in titles):
         score += 20
     if query:
@@ -919,7 +963,7 @@ def job_match_score(job: dict, prof: dict, query: str = "") -> int:
         title = (job.get("title") or "").lower()
         if qw and sum(1 for w in qw if w in title) / len(qw) >= 0.5:
             score += 15
-    prefs = prof.get("preferences") or {}
+    prefs = C.as_dict(prof.get("preferences"))
     if prefs.get("remote") and job.get("remote"):
         score += 5
     loc = (job.get("location") or "").lower()

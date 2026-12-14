@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# ZerotheBot's VM browser launcher.  This is intentionally a small launcher,
+# not a second automation engine: the browser is a real Chromium-family
+# process on X11 and the agent attaches through its loopback CDP port.
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:1}"
+CHROME="${ZEROTHEBOT_CHROME_BIN:-}"
+if [[ -z "$CHROME" ]]; then
+  CHROME="$(command -v google-chrome 2>/dev/null || true)"
+fi
+if [[ -z "$CHROME" ]]; then
+  CHROME="$(command -v chromium 2>/dev/null || true)"
+fi
+if [[ -z "$CHROME" ]]; then
+  echo "No Chrome-family browser is installed" >&2
+  exit 127
+fi
+
+# The caller supplies --remote-debugging-port and --user-data-dir.  Keep CDP
+# loopback-only: the backend connects locally and the desktop stream is the
+# only user-facing control channel.
+exec "$CHROME" "$@"

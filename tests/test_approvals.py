@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 import tempfile
 import threading
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core.approvals import Decision  # noqa: E402
 from core.engine import Engine  # noqa: E402
 from core.tooling import Risk, ToolContext  # noqa: E402
 
@@ -74,6 +77,13 @@ class FullAccessTests(unittest.TestCase):
         self.assertFalse(d.approved)
         self.assertNotEqual(d.decided_by, "full_access")
 
+    def test_deployment_never_uses_full_access_or_remembered_allow(self):
+        bot = self.new_bot(approval_mode="full_access")
+        self.eng.approvals.create_rule(bot["id"], "deploy", "*")
+        d = self.eng.approvals.request(self.ctx_for(bot, stopped=True), risk("deploy"), "engineering_deploy", {})
+        self.assertFalse(d.approved)
+        self.assertNotIn(d.decided_by, ("full_access", "rule", "auto_review"))
+
     def test_ask_mode_unchanged(self):
         bot = self.new_bot(approval_mode="ask")
         d = self.eng.approvals.request(self.ctx_for(bot, stopped=True), risk("send"), "tool", {})
@@ -99,6 +109,31 @@ class FullAccessTests(unittest.TestCase):
         t.join(15)
         self.assertTrue(box and box[0].approved)
         self.assertEqual(self.eng.bots.get(bot["id"])["approval_mode"], "full_access")
+
+    def test_connector_access_approval_cannot_enable_full_access(self):
+        bot = self.new_bot(approval_mode="ask")
+        thread = self.eng.threads.main_thread(bot["id"])
+        aid = "access-" + uuid.uuid4().hex[:10]
+        self.eng.db.insert("approvals", {
+            "id": aid, "bot_id": bot["id"], "thread_id": thread["id"], "turn_id": "t-access",
+            "category": "access", "tool": "request_access", "summary": "Grant connector access",
+            "details": "{}", "status": "pending", "created_at": time.time(), "tainted": 0,
+        })
+        self.eng.approvals.decide(aid, True, full_access=True)
+        self.assertEqual(self.eng.bots.get(bot["id"])["approval_mode"], "ask")
+
+    def test_multi_connector_request_grants_only_selected_resources(self):
+        bot = self.new_bot(approval_mode="ask")
+        ctx = self.ctx_for(bot)
+        tool = next(spec for spec in self.eng.builtin if spec.name == "request_access")
+        with patch.object(self.eng.approvals, "request", return_value=Decision(True, answer=json.dumps(["plugin:gmail"]))) as ask:
+            result = tool.handler(ctx, {"resources": ["gmail", "slack"], "reason": "Read new support messages."})
+        details = ask.call_args.args[1].details
+        self.assertEqual([r["resource"] for r in details["resources"]], ["plugin:gmail", "plugin:slack"])
+        grants = self.eng.bots.get(bot["id"])["grants"]
+        self.assertIn("plugin:gmail", grants)
+        self.assertNotIn("plugin:slack", grants)
+        self.assertIn("Skipped: Slack", result.text)
 
     def test_mode_validation(self):
         from core.bots import BotError  # noqa: E402

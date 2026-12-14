@@ -7,14 +7,26 @@ import {
   ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { api, conf, pluginsList, pluginConnect, pluginDisconnect, pluginConfig, mcpList, mcpSave, mcpDelete, mcpRestart } from './session';
+import { api, conf, pluginsList, pluginInstall, pluginConnect, pluginDisconnect, pluginConfig, pluginTest, mcpList, mcpSave, mcpDelete, mcpRestart, mcpAuthStart, mcpRegistrySearch, connectorLive, connectorConnect, connectorConnectAll, connectorVerify, imageUnderstand, imageGenerate } from './session';
+import { DeviceBridge } from './Connect';
 import * as androidControl from './androidControl';
 import * as silentControl from './silentControl';
 import * as hiddenScreen from './hiddenScreen';
+import * as ImagePicker from 'expo-image-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { C } from './theme';
 import { Icon, Dot, Chip, SectionHead, Card, StatTile, Btn, EmptyState, ExecutionCard, ApprovalBar } from './uikit';
-import { Svg } from 'react-native-svg';
+import { Svg, Path } from 'react-native-svg';
 import Avatar from './Avatar';
+import BrandIcons from './brandIcons';
+import ConnectorDirectory from './connectorCatalog.json';
+import ConnectorLive from './connectorLive.packed.json';
+import { uiBlock } from './widgets';
+import md from './md';
+
+// Set by the app shell so every secondary page gets the same reliable back action.
+let appBackHandler = () => {};
+export function setAppBackHandler(handler) { appBackHandler = typeof handler === 'function' ? handler : () => {}; }
 
 // ---------------------------------------------------------------- helpers
 export function initials(email) {
@@ -24,6 +36,19 @@ export function initials(email) {
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function readableError(error, fallback) {
+  const raw = error && error.message != null ? error.message : error;
+  if (typeof raw === 'string' && raw !== '[object Object]') return raw;
+  if (raw && typeof raw === 'object') {
+    const detail = raw.detail || raw.error || raw.message;
+    if (typeof detail === 'string') return detail;
+    if (detail && typeof detail === 'object') {
+      const nested = detail.message || detail.error || detail.detail;
+      if (typeof nested === 'string') return nested;
+    }
+  }
+  return fallback;
+}
 function hhmm(d) {
   const p = (n) => (n < 10 ? '0' + n : String(n));
   return p(d.getHours()) + ':' + p(d.getMinutes());
@@ -173,7 +198,7 @@ const W = StyleSheet.create({
   tlWhen: { color: C.muted, fontSize: 11, marginTop: 1 },
   tlErr: { color: C.bad, fontSize: 11, marginTop: 2, fontFamily: 'monospace' },
   // -- computer
-  cpCard: { flexGrow: 1, width: '47%', backgroundColor: C.bg, borderColor: C.line, borderWidth: 1, borderRadius: 16, padding: 12 },
+  cpCard: { width: '100%', backgroundColor: C.card, borderColor: C.line, borderWidth: 1, borderRadius: C.radiusL, padding: 14 },
   cpThumb: { backgroundColor: C.panel, borderRadius: 12, height: 100, marginBottom: 8, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
   cpNo: { color: C.muted, fontSize: 11, textAlign: 'center', paddingHorizontal: 6 },
   mono: { fontFamily: 'monospace', fontSize: 12, color: C.text },
@@ -232,7 +257,7 @@ export function WebTopBar({ title, showBack, onBack, conn, showSearch, onSearch,
   return (
     <View style={[W.tb, { paddingTop: (ins.top || 0) + 8, paddingBottom: 8 }]}>
       {showBack ? (
-        <Pressable onPress={onBack} hitSlop={6} style={W.hbtn}>
+        <Pressable onPress={typeof onBack === 'function' ? onBack : appBackHandler} hitSlop={12} style={[W.hbtn, { width: 44, height: 44, flexShrink: 0 }]} accessibilityRole="button" accessibilityLabel="Go back">
           <Icon name="back" size={19} color={C.text} width={2.4} />
         </Pressable>
       ) : null}
@@ -279,14 +304,28 @@ export const TABS = [
   ['workflow', 'Workflow'],
   ['analytics', 'Analytics'],
   ['webhooks', 'Webhooks'],
+  ['library', 'Library'],
   ['memory', 'Memory'],
   ['set', 'Settings'],
   ['control', 'Control'],
+  ['search', 'Search everything'],
 ];
-export function TabSheet({ open, tab, inboxBadge, onGo, onClose, initial, tabs }) {
+const TAB_SECTIONS = [
+  ['Your workspace', ['home', 'bots', 'inbox', 'search']],
+  ['Work', ['work', 'goals', 'timeline', 'routines', 'workflow', 'swarm']],
+  ['Connections', ['plugins', 'marketplace', 'skills', 'providers', 'computer', 'webhooks', 'library']],
+  ['Insights & account', ['memory', 'usage', 'analytics', 'notifications', 'audit', 'set', 'control']],
+];
+const TAB_LABELS = Object.fromEntries(TABS.map(([k, v]) => [k, v]));
+TAB_LABELS.work = 'Work overview';
+TAB_LABELS.admin = 'Admin centre';
+TAB_LABELS['admin-engineering'] = 'Engineering bot';
+TAB_LABELS['admin-users'] = 'Users & access';
+TAB_LABELS['admin-settings'] = 'Admin settings';
+export function TabSheet({ open, tab, inboxBadge, onGo, onClose, initial, tabs, isAdmin = false }) {
   const ins = useSafeAreaInsets();
   if (!initial && !open) return null;
-  const TABS_LIST = tabs || TABS;
+  const sections = tabs ? [['More', tabs.map(([k]) => k)]] : [...TAB_SECTIONS, ...(isAdmin ? [['Admin', ['admin', 'admin-engineering', 'admin-users', 'admin-settings']]] : [])];
   return (
     <Modal transparent visible={open} animationType="slide" onRequestClose={onClose}>
       <View style={{ flex: 1 }}>
@@ -294,17 +333,18 @@ export function TabSheet({ open, tab, inboxBadge, onGo, onClose, initial, tabs }
         <View style={[W.sheet, { paddingBottom: 6 + (ins.bottom || 0) }]}>
           <View style={W.grip} collapsable={false} />
           <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: '82%' }}>
-            {TABS_LIST.map(([k, lbl]) => {
-              const on = tab === k || (k === 'bots' && tab === 'chat');
-              return (
-                <Pressable key={k} onPress={() => onGo(k)} style={({ pressed }) => [W.tabRow, pressed && { opacity: .85 }]}>
-                  <Text style={[W.tabLbl, on && W.tabLblOn]}>{lbl}</Text>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            {sections.map(([heading, keys]) => <View key={heading}>
+              <Text style={{ color: C.muted, fontSize: 11, fontWeight: '800', letterSpacing: .5, paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4 }}>{heading.toUpperCase()}</Text>
+              {keys.map((k) => {
+                const on = tab === k || (k === 'bots' && tab === 'chat');
+                return <Pressable key={k} onPress={() => onGo(k)} style={({ pressed }) => [W.tabRow, pressed && { opacity: .85 }]}>
+                  <Text style={[W.tabLbl, on && W.tabLblOn]}>{TAB_LABELS[k] || k}</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                     {k === 'inbox' && !!inboxBadge && <Text style={W.badge} collapsable={false}>{String(inboxBadge)}</Text>}
                   </View>
-                </Pressable>
-              );
-            })}
+                </Pressable>;
+              })}
+            </View>)}
             <Pressable onPress={() => onGo('signout')} style={({ pressed }) => [W.tabRow, { borderBottomWidth: 0 }, pressed && { opacity: .85 }]}>
               <Text style={[W.tabLbl, W.dangerT]}>Sign out</Text>
             </Pressable>
@@ -313,6 +353,43 @@ export function TabSheet({ open, tab, inboxBadge, onGo, onClose, initial, tabs }
       </View>
     </Modal>
   );
+}
+
+export function WorkHub({ onMenu, onGo }) {
+  const [counts, setCounts] = useState({ approvals: 0, goals: 0, routines: 0 });
+  useEffect(() => {
+    let live = true;
+    Promise.allSettled([
+      api('/api/approvals?status=waiting_approval&limit=100'),
+      api('/api/goals'),
+      api('/api/routines'),
+    ]).then(([a, g, r]) => {
+      if (!live) return;
+      const rows = (x) => Array.isArray(x) ? x : (x && (x.items || x.goals || x.routines || [])) || [];
+      setCounts({ approvals: rows(a.value).length, goals: rows(g.value).filter((x) => !['done', 'completed'].includes(x.status)).length, routines: rows(r.value).length });
+    });
+    return () => { live = false; };
+  }, []);
+  const items = [
+    ['goals', 'Goals', 'Track outcomes and long-running work', 'target'],
+    ['timeline', 'Tasks & activity', 'Review recent runs, results, and failures', 'tasks'],
+    ['routines', 'Routines', 'Schedule recurring work', 'refresh'],
+    ['workflow', 'Workflows', 'Build repeatable multi-step processes', 'workflow'],
+    ['swarm', 'Agent teams', 'Coordinate bots on larger jobs', 'users'],
+    ['inbox', 'Approvals', 'Review actions waiting for your decision', 'check'],
+  ];
+  return <View style={{ flex: 1, backgroundColor: C.bg }}>
+    <WebTopBar title="Work" onMenu={onMenu} />
+    <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 32 }}>
+      <Text style={{ color: C.text, fontSize: 23, fontWeight: '900', marginBottom: 4 }}>Your work, in one place</Text>
+      <Text style={{ color: C.muted, fontSize: 13, marginBottom: 16 }}>Goals, tasks, schedules, and approvals.</Text>
+      {items.map(([key, title, subtitle, icon]) => <Pressable key={key} onPress={() => onGo(key)} style={({ pressed }) => [W.card, { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, marginBottom: 9, opacity: pressed ? .82 : 1 }]}>
+        <View style={{ width: 38, height: 38, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primarySoft }}><Icon name={icon} size={19} color={C.primary} /></View>
+        <View style={{ flex: 1 }}><Text style={{ color: C.text, fontSize: 14, fontWeight: '800' }}>{title}{key === 'inbox' && counts.approvals ? ' · ' + counts.approvals + ' waiting' : ''}</Text><Text style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>{subtitle}{key === 'goals' && counts.goals ? ' · ' + counts.goals + ' active' : key === 'routines' && counts.routines ? ' · ' + counts.routines + ' configured' : ''}</Text></View>
+        <Icon name="chevron" size={16} color={C.muted} />
+      </Pressable>)}
+    </ScrollView>
+  </View>;
 }
 
 // ---------------------------------------------------------------- bots list
@@ -338,7 +415,7 @@ export function BotsList({ bots, groups, templates, busy, onOpen, onOpenGroup, o
   const [filter, setFilter] = useState('all');
   const filterChips = [
     { key: 'all', label: 'All ' + visible.length },
-    { key: 'active', label: 'Working ' + busyBots.length },
+    { key: 'active', label: 'Active ' + busyBots.length },
     { key: 'idle', label: 'Idle ' + idleCount },
   ];
   const chipRow = (
@@ -400,7 +477,8 @@ export function BotsList({ bots, groups, templates, busy, onOpen, onOpenGroup, o
       </Pressable>
     );
   };
-  const filterable = filter === 'active' ? busyBots : filter === 'idle' ? visible.filter((b) => !busyIds.includes(b.id)) : sorted;
+  const filterable = filter === 'active' ? busyBots : filter === 'idle' ? visible.filter((b) => !busyIds.includes(b.id))
+    : featured ? sorted.filter((b) => b.id !== featured.id) : sorted;
   const empty = (!bots || !bots.length) ? (
     <View style={{ alignItems: 'center', padding: 40, gap: 6 }}>
       <Text style={{ color: C.text, fontSize: 20, fontWeight: '800' }}>Meet your first Bot</Text>
@@ -516,10 +594,11 @@ function splitBots({ sorted, botRow, q }) {
 }
 
 // ---------------------------------------------------------------- home
-export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account, onAvatar, onBack, onSearch }) {
+export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account, onAvatar, onBack, onSearch, onGoView }) {
   const [us, setUs] = useState(null);
   const [acts, setActs] = useState([]);
   const [brief, setBrief] = useState(null);
+  const [pinnedSpaces, setPinnedSpaces] = useState([]);
   const ins = useSafeAreaInsets();
   const load = useCallback(async () => {
     try {
@@ -527,6 +606,7 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
     } catch (e) { /* ignore */ }
     try { const d = await api('/api/actions?limit=8'); setActs(Array.isArray(d) ? d : (d.actions || [])); } catch (e) { /* ignore */ }
     try { setBrief(await api('/api/briefing')); } catch (e) { /* ignore */ }
+    try { const d = await api('/api/spaces'); setPinnedSpaces((d.spaces || []).filter((space) => !!space.pinned).slice(0, 3)); } catch (e) { /* no saved Spaces yet */ }
   }, []);
   // 15s polling burned battery and hammered the server; the SSE stream already
   // pushes live changes, so this is just a slow safety-net refresh.
@@ -548,13 +628,13 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
       <ScrollView contentContainerStyle={{ paddingBottom: 30 + (ins.bottom || 0) }} showsVerticalScrollIndicator={false}>
         {/* Hero greeting */}
         <Card style={{
-          marginHorizontal: 14, marginTop: 14, padding: 16, backgroundColor: C.primary,
-          borderColor: 'transparent', shadowOpacity: 0.14,
+          marginHorizontal: 14, marginTop: 14, padding: 0, backgroundColor: C.primary,
+          borderColor: 'transparent', borderRadius: C.radiusXL, overflow: 'hidden', shadowOpacity: 0.16,
         }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <View style={{ padding: 18, flexDirection: 'row', alignItems: 'center' }}>
             <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ color: '#EAF2FF', fontSize: 12.5, fontWeight: '700' }}>{greeting},</Text>
-              <Text style={{ color: '#fff', fontSize: 21, fontWeight: '800', letterSpacing: -0.4, marginTop: 1 }}>{niceName}</Text>
+              <Text style={{ color: '#E8F0FE', fontSize: 13, fontWeight: '800' }}>{greeting}, {niceName.split(' ')[0]}</Text>
+              <Text style={{ color: '#fff', fontSize: 23, fontWeight: '800', letterSpacing: -0.5, marginTop: 2 }}>{niceName}</Text>
               <Text style={{ color: '#C7DBFF', fontSize: 12.5, marginTop: 5 }} numberOfLines={2}>
                 {workingBots.length ? `${workingBots.length} agent${workingBots.length === 1 ? '' : 's'} working right now — ${workingBots.map((b) => b.name).slice(0, 2).join(' and ')}${workingBots.length > 2 ? ' and more' : ''}.`
                   : savedApps.length ? `${savedApps.length} task${savedApps.length === 1 ? '' : 's'} waiting for your approval.`
@@ -562,10 +642,14 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
               </Text>
             </View>
             {workingBots.length ? (
-              <View style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: '#ffffff22', alignItems: 'center', justifyContent: 'center' }}>
-                <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: '#7CF7C4' }} />
+              <View style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: 'rgba(255,255,255,0.18)', alignItems: 'center', justifyContent: 'center' }}>
+                <View style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: '#7CF7C4' }} />
               </View>
-            ) : null}
+            ) : (
+              <View style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: 'rgba(255,255,255,0.18)', alignItems: 'center', justifyContent: 'center' }}>
+                <Icon name="bots" size={26} color="rgba(255,255,255,0.9)" width={2.6} />
+              </View>
+            )}
           </View>
         </Card>
         {/* Metric tiles */}
@@ -580,22 +664,82 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
         </View>
         {/* Active agents strip */}
         {(bots || []).filter((b) => !b.archived).length > 0 ? (
-          <View>
-            <SectionHead title="Active agents" />
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 18, gap: 16, paddingBottom: 4 }}>
-              {(bots || []).filter((b) => !b.archived).map((b) => {
+          <View style={{ marginHorizontal: 14, marginTop: 12 }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={{ color: C.text, fontSize: 15, fontWeight: '800' }}>Active agents</Text>
+              <Text style={{ color: C.muted, fontSize: 11 }}>{workingBots.length} online</Text>
+            </View>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 2, gap: 14, paddingBottom: 4 }}>
+              {(bots || []).filter((b) => !b.archived).slice(0, 5).map((b) => {
                 const s = stateOf(busy, b.id);
+                const dotColor = s.key === 'work' ? C.ok : s.key === 'wait' ? C.warn : C.idle;
                 return (
-                  <Pressable key={b.id} onPress={() => onOpen(b)} style={{ width: 64, alignItems: 'center', gap: 5 }}>
-                    <Avatar bot={b} size={56} badge={s.key === 'work' || s.key === 'wait'} />
-                    <Text style={{ color: C.text, fontSize: 11.5, fontWeight: '700' }} numberOfLines={1}>{b.name}</Text>
-                    <Text style={{ color: s.key === 'work' ? C.ok : C.faint, fontSize: 10, fontWeight: '700' }}>{s.key === 'work' ? 'Working' : 'Idle'}</Text>
+                  <Pressable key={b.id} onPress={() => onOpen(b)} style={{ alignItems: 'center', width: 68 }}>
+                    <View style={{ position: 'relative' }}>
+                      <Avatar bot={b} size={44} />
+                      <View style={{ position: 'absolute', right: 0, bottom: 0, width: 14, height: 14, borderRadius: 7, backgroundColor: dotColor, borderWidth: 2.5, borderColor: '#FBFCFF' }} />
+                    </View>
+                    <Text style={{ color: C.text, fontSize: 10.5, fontWeight: '700', marginTop: 4, textAlign: 'center', lineHeight: 12 }} numberOfLines={2}>{b.name}</Text>
                   </Pressable>
                 );
               })}
+              {(bots || []).filter((b) => !b.archived).length > 5 && (
+                <View style={{ alignItems: 'center', width: 52 }}>
+                  <View style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: C.panel, alignItems: 'center', justifyContent: 'center' }}>
+                    <Text style={{ color: C.muted, fontWeight: '800' }}>+{ (bots || []).filter((b) => !b.archived).length - 5 }</Text>
+                  </View>
+                </View>
+              )}
             </ScrollView>
           </View>
         ) : null}
+        {!!workingBots.length && (
+          <View style={{ marginTop: 10 }}>
+            <SectionHead title="Working now" />
+            <View style={{ paddingHorizontal: 14, gap: 7 }}>
+              {workingBots.slice(0, 4).map((bot) => {
+                const run = busy[bot.id] || {};
+                const waiting = run.status === 'waiting_approval';
+                return (
+                  <Pressable key={bot.id} onPress={() => onOpen(bot)} style={[W.grow, { marginHorizontal: 0, marginBottom: 0 }]} accessibilityRole="button" accessibilityLabel={'Open ' + bot.name + ' task'}>
+                    <View style={[W.teamEmoji, { width: 40, height: 40, borderRadius: 13, backgroundColor: waiting ? C.orangeSoft : C.primarySoft }]}>
+                      <Text style={{ fontSize: 18 }}>{bot.emoji || '🤖'}</Text>
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={W.gName} numberOfLines={1}>{bot.name}</Text>
+                      <Text style={W.gSub} numberOfLines={1}>{waiting ? 'Waiting for your approval' : 'Task is running · open chat for the latest summary'}</Text>
+                    </View>
+                    <Chip label={waiting ? 'Needs you' : 'Working'} tint={waiting ? 'warn' : 'live'} />
+                    <Icon name="chevron" size={15} color={C.faint} width={2.2} />
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        )}
+        {!!pinnedSpaces.length && (
+          <View style={{ marginTop: 12 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, marginBottom: 7 }}>
+              <Text style={{ color: C.text, fontSize: 15, fontWeight: '800' }}>Pinned Spaces</Text>
+              {onGoView ? <Pressable onPress={() => onGoView('spaces')}><Text style={{ color: C.primary, fontSize: 12, fontWeight: '700' }}>View all →</Text></Pressable> : null}
+            </View>
+            <View style={{ paddingHorizontal: 14, gap: 8 }}>
+              {pinnedSpaces.map((space) => (
+                <View key={space.id} style={[W.museCard, { padding: 12 }]}>
+                  <Text style={{ color: C.text, fontSize: 14, fontWeight: '800' }}>{space.title}</Text>
+                  {!!space.description && <Text style={[W.museSub, { marginTop: 2 }]} numberOfLines={2}>{space.description}</Text>}
+                  {(space.components || []).slice(0, 4).map((block, i) => <View key={i} style={{ marginTop: 6 }}>{uiBlock(block, async (message) => {
+                    if (!space.thread_id) { Alert.alert('Space is not linked to a Bot chat.'); return; }
+                    try {
+                      await api('/api/threads/' + encodeURIComponent(space.thread_id) + '/messages', { method: 'POST', body: JSON.stringify({ text: String(message || '').slice(0, 2000) }) });
+                      onOpenThread && onOpenThread(space.thread_id, space.title, space.bot_id);
+                    } catch (e) { Alert.alert('Could not send to Bot', String(e.message || e)); }
+                  }, 'home_space_' + space.id + '_' + i)}</View>)}
+                </View>
+              ))}
+            </View>
+          </View>
+        )}
         {/* Goals */}
         {!!(brief && brief.goals && brief.goals.length) && (
           <View>
@@ -675,29 +819,77 @@ function shortNum(v) {
 }
 
 // ---------------------------------------------------------------- inbox
-export function InboxView({ bots, apps: appsProp, decide, onScreen, conn, account, onAvatar }) {
+export function InboxView({ bots, apps: appsProp, decide, onScreen, onGoView, onOpenThread, conn, account, onAvatar }) {
   const [tab, setTab] = useState('pend');
   const [rows, setRows] = useState(appsProp ? appsProp.slice() : null);
   const [handoffs, setHandoffs] = useState(null);
   const [appsAll, setAppsAll] = useState(null);
+  const [tasks, setTasks] = useState(null);
   const load = useCallback(async () => {
     try {
       const d = await api('/api/approvals?status=all&limit=200');
       setAppsAll(Array.isArray(d) ? d : (d.items || d.approvals || []));
     } catch (e) { setAppsAll([]); }
     try { const d = await api('/api/handoffs?status=all'); setHandoffs(Array.isArray(d) ? d : (d.handoffs || [])); } catch (e) { setHandoffs([]); }
+    try {
+      const [routineRes, goalRes, taskRes] = await Promise.allSettled([api('/api/routines'), api('/api/goals'), api('/api/tasks?include_history=1&limit=80')]);
+      const list = (r) => Array.isArray(r) ? r : (r && (r.routines || r.goals || r.items || [])) || [];
+      const routineRows = list(routineRes.value).map((x) => ({ ...x, kind: 'routine', title: x.name || x.title || 'Routine', detail: x.prompt || x.skill || 'Scheduled task' }));
+      const goalRows = list(goalRes.value).filter((x) => !['done', 'completed'].includes(x.status)).map((x) => ({ ...x, kind: 'goal', title: x.title || x.name || 'Goal', detail: x.description || x.prompt || 'Active goal' }));
+      const turnRows = list(taskRes.value).map((x) => ({
+        ...x, kind: 'turn', id: x.turn_id || x.id, title: x.thread_title || 'Agent task',
+        detail: (x.bot_name || 'Bot') + ' · ' + (x.status || 'unknown') + (x.error ? ' · ' + x.error : ''),
+      }));
+      setTasks([...turnRows, ...goalRows, ...routineRows].slice(0, 80));
+    } catch (e) { setTasks([]); }
   }, []);
   useEffect(() => { load(); }, [load]);
   useEffect(() => { if (appsProp) setRows(appsProp.slice()); }, [appsProp]);
   const botName = (id) => ((bots || []).find((b) => b.id === id) || {}).name || 'Bot';
   const pend = (appsAll || []).filter((a) => a.status === 'waiting_approval');
   const hist = (appsAll || []).slice(0, 60);
+  const taskAction = async (task, action) => {
+    if (!task || task.kind !== 'turn') return;
+    try {
+      await api('/api/tasks/' + encodeURIComponent(task.turn_id || task.id) + '/action', { method: 'POST', body: JSON.stringify({ action }) });
+      await load();
+    } catch (e) { Alert.alert('Task action failed', String(e.message || e)); }
+  };
+  const handoffAction = async (handoff, status) => {
+    try {
+      await api('/api/handoffs/' + encodeURIComponent(handoff.id), { method: 'PUT', body: JSON.stringify({ status }) });
+      await load();
+    } catch (e) { Alert.alert('Handoff update failed', String(e.message || e)); }
+  };
+  const recoverTask = async (task) => {
+    const action = String(task && task.recovery_action || '');
+    if (['reconnect', 'configure_connector'].includes(action)) { onGoView && onGoView('connectors'); return; }
+    if (action === 'open_routines') { onGoView && onGoView('routines'); return; }
+    if (action === 'recover_computer' && task && task.bot_id) {
+      try {
+        const out = await api('/api/bots/' + encodeURIComponent(task.bot_id) + '/computer/recover', { method: 'POST', body: JSON.stringify({ action: 'retry' }) });
+        Alert.alert('Computer recovered', out.preserved_page ? 'The Bot desktop reconnected and kept its current page.' : 'The Bot desktop is running again.');
+      } catch (e) { Alert.alert('Computer recovery failed', String(e.message || e)); }
+      return;
+    }
+    if (action === 'refresh_page' && task && task.bot_id) {
+      try {
+        const out = await api('/api/bots/' + encodeURIComponent(task.bot_id) + '/computer/refresh', { method: 'POST', body: '{}' });
+        Alert.alert('Page refreshed', out.url ? 'The Bot’s current page was refreshed.' : 'The Bot’s current page was refreshed.');
+      } catch (e) { Alert.alert('Could not refresh page', String(e.message || e)); }
+      return;
+    }
+    if (['open_computer', 'update_computer'].includes(action)) { onScreen && onScreen(task.bot_id); return; }
+    if (task && task.thread_id && onOpenThread) { onOpenThread(task.thread_id, task.thread_title || task.title, task.bot_id); return; }
+    if (action === 'contact_admin') Alert.alert('Administrator policy', 'This connector or feature is disabled by the administrator.');
+    else Alert.alert('Recovery needed', 'Open the task conversation to review the failure and choose the next step.');
+  };
   return (
     <View style={W.screen}>
       <WebTopBar title="Inbox" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
       <View style={{ flexDirection: 'row', borderBottomWidth: 1, borderColor: C.line }}>
-        {[['pend', 'Needs you'], ['hist', 'History'], ['handoff', 'Handoffs']].map(([k, lbl]) => (
+        {[['pend', 'Needs you'], ['tasks', 'Tasks'], ['hist', 'History'], ['handoff', 'Handoffs']].map(([k, lbl]) => (
           <Pressable key={k} onPress={() => setTab(k)} style={[W.ibTab, tab === k && W.ibTabOn]}>
             <Text style={[W.ibTabT, tab === k && W.ibTabTOn]}>{lbl}</Text>
           </Pressable>
@@ -738,6 +930,26 @@ export function InboxView({ bots, apps: appsProp, decide, onScreen, conn, accoun
             </View>
           ))
         ) : null}
+        {tab === 'tasks' ? (
+          tasks === null ? <Text style={W.mutedC}>Loading…</Text> : !tasks.length ? <Text style={W.mutedC}>No active tasks or routines.</Text> : tasks.map((t, i) => (
+            <View key={t.id || i} style={[W.feedRow, { alignItems: 'flex-start' }]}>
+              <View style={[W.feedDot, { backgroundColor: t.kind === 'turn' ? (t.status === 'error' || t.status === 'interrupted' ? C.bad : t.status === 'done' ? C.ok : C.primary) : t.kind === 'goal' ? C.primary : C.ok, marginTop: 9 }]} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={{ color: C.text, fontSize: 12, fontWeight: '700' }} numberOfLines={1}>{t.title}</Text>
+                <Text style={W.feedWhen} numberOfLines={3}>{t.detail}{t.steps ? ' · ' + t.steps + ' steps' : ''}</Text>
+                {!!t.failure_code && <Text style={[W.feedWhen, { color: t.status === 'error' || t.status === 'interrupted' ? C.bad : C.warn, marginTop: 3 }]} numberOfLines={2}>
+                  {t.failure_code.replace(/_/g, ' ')}{t.recovery_action ? ' · ' + t.recovery_action.replace(/_/g, ' ') : ''}
+                </Text>}
+                {t.kind === 'turn' && <View style={{ flexDirection: 'row', gap: 7, marginTop: 7, flexWrap: 'wrap' }}>
+                  {(t.next_action === 'stop' || t.live) && <Pressable onPress={() => taskAction(t, 'stop')} style={W.abtn}><Text style={W.abtnT}>Stop</Text></Pressable>}
+                  {['error','interrupted','stopped','skipped','limit'].includes(String(t.status)) && <Pressable onPress={() => taskAction(t, 'retry')} style={[W.abtn, W.abtnP]}><Text style={[W.abtnT, W.abtnPT]}>Retry</Text></Pressable>}
+                  {!!t.bot_id && <Pressable onPress={() => onScreen(t.bot_id)} style={W.abtn}><Text style={W.abtnT}>Open computer</Text></Pressable>}
+                  {!!t.recovery_action && !['retry', 'approve', 'open_computer'].includes(t.recovery_action) && <Pressable onPress={() => recoverTask(t)} style={W.abtn}><Text style={W.abtnT}>{({ reconnect: 'Reconnect', configure_connector: 'Connect app', open_routines: 'Open routines', review_task: 'Review task', inspect_source: 'Check source', refresh_page: 'Refresh page', update_computer: 'Update computer', recover_computer: 'Recover computer', contact_admin: 'Admin policy' }[t.recovery_action] || 'Recover')}</Text></Pressable>}
+                </View>}
+              </View>
+            </View>
+          ))
+        ) : null}
         {tab === 'handoff' ? (
           handoffs === null ? <Text style={W.mutedC}>Loading…</Text> : !handoffs.length ? (
             <Text style={W.mutedC}>No handoffs yet.</Text>
@@ -746,6 +958,13 @@ export function InboxView({ bots, apps: appsProp, decide, onScreen, conn, accoun
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={{ color: C.text, fontSize: 12, fontWeight: '600' }} numberOfLines={1}>{h.from_name || h.from} → {h.to_name || h.to}</Text>
                 <Text style={W.feedWhen} numberOfLines={2}>{h.title || ''}{h.brief ? ' · ' + h.brief : ''}</Text>
+                <Text style={[W.feedWhen, { marginTop: 3 }]}>Status: {String(h.status || 'open').replace(/_/g, ' ')}</Text>
+                {['open', 'accepted', 'in_progress', 'blocked'].includes(String(h.status)) && <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap', marginTop: 7 }}>
+                  {h.status === 'open' && <Pressable onPress={() => handoffAction(h, 'accepted')} style={W.abtn}><Text style={W.abtnT}>Accept</Text></Pressable>}
+                  {['accepted', 'open'].includes(String(h.status)) && <Pressable onPress={() => handoffAction(h, 'in_progress')} style={W.abtn}><Text style={W.abtnT}>Start</Text></Pressable>}
+                  {h.status !== 'blocked' && <Pressable onPress={() => handoffAction(h, 'blocked')} style={W.abtn}><Text style={W.abtnT}>Blocked</Text></Pressable>}
+                  <Pressable onPress={() => handoffAction(h, 'done')} style={[W.abtn, W.abtnP]}><Text style={[W.abtnT, W.abtnPT]}>Done</Text></Pressable>
+                </View>}
               </View>
             </View>
           ))
@@ -783,7 +1002,7 @@ export function TimelineView({ bots, busy, conn, account, onAvatar, onScreen }) 
 
   return (
     <View style={W.screen}>
-      <WebTopBar title="Activity Timeline" showBack conn={conn} showSearch showNew={false}
+      <WebTopBar title="Tasks" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
       <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
@@ -806,7 +1025,7 @@ export function TimelineView({ bots, busy, conn, account, onAvatar, onScreen }) 
           ) : tl && tl.timeline ? (
             <>
               <Text style={[W.section, { marginBottom: 8 }]}>Timeline for <Text style={{ color: C.text, fontWeight: '600' }}>{tl.bot.name}</Text></Text>
-              {!tl.timeline.length ? <Text style={W.mutedC}>No activity yet.</Text> : (
+              {!tl.timeline.length ? <Text style={W.mutedC}>No tasks or agent activity yet.</Text> : (
                 tl.timeline.map((t, i) => {
                   const dur = t.duration_ms ? ` · ${(t.duration_ms / 1000).toFixed(1)}s` : '';
                   const st = dotColor(t.status);
@@ -860,7 +1079,8 @@ export function SwarmView({ bots, busy, conn, account, onAvatar, onScreen }) {
   }, []);
 
   useEffect(() => { loadSwarms(); }, [loadSwarms]);
-  useEffect(() => { if (selSwarm) loadSwarm(selSwarm.id); }, [selSwarm, loadSwarm]);
+  const selectedSwarmId = selSwarm && selSwarm.id;
+  useEffect(() => { if (selectedSwarmId) loadSwarm(selectedSwarmId); }, [selectedSwarmId, loadSwarm]);
 
   const createSwarm = async () => {
     const name = (newName || '').trim();
@@ -948,6 +1168,10 @@ export function WorkflowView({ bots, conn, account, onAvatar }) {
   const [runs, setRuns] = useState([]);
   const [loading, setLoading] = useState(false);
   const [newName, setNewName] = useState('');
+  const [stepType, setStepType] = useState('bot_message');
+  const [stepBot, setStepBot] = useState('');
+  const [stepMessage, setStepMessage] = useState('');
+  const [waitSeconds, setWaitSeconds] = useState('5');
 
   const loadWfs = useCallback(async () => {
     try { const d = await api('/api/workflows'); setWfs(d.workflows || []); } catch (e) { setWfs([]); }
@@ -956,14 +1180,18 @@ export function WorkflowView({ bots, conn, account, onAvatar }) {
   const loadWf = useCallback(async (id) => {
     if (!id) return;
     setLoading(true);
-    try { const d = await api(`/api/workflows/${id}`); setSelWf(d); } catch (e) { setSelWf({ error: String(e.message || e) }); }
-    const r = await api(`/api/workflows/${id}/runs`);
-    setRuns(r.runs || []);
-    setLoading(false);
+    try {
+      const r = await api(`/api/workflows/${id}/runs`);
+      setRuns(r.runs || []);
+    } catch (e) {
+      setRuns([]);
+      Alert.alert('Could not load runs', String(e.message || e));
+    } finally { setLoading(false); }
   }, []);
 
   useEffect(() => { loadWfs(); }, [loadWfs]);
-  useEffect(() => { if (selWf) loadWf(selWf.id); }, [selWf, loadWf]);
+  const selectedWorkflowId = selWf && selWf.id;
+  useEffect(() => { if (selectedWorkflowId) loadWf(selectedWorkflowId); }, [selectedWorkflowId, loadWf]);
 
   const createWf = async () => {
     const name = (newName || '').trim();
@@ -982,6 +1210,55 @@ export function WorkflowView({ bots, conn, account, onAvatar }) {
       await loadWf(selWf.id);
     } catch (e) { Alert.alert('Error', String(e.message || e)); }
   };
+  const parsedNodes = (wf) => {
+    try { return Array.isArray(wf && wf.nodes) ? wf.nodes : JSON.parse((wf && wf.nodes) || '[]'); }
+    catch (e) { return []; }
+  };
+  const parsedEdges = (wf) => {
+    try { return Array.isArray(wf && wf.edges) ? wf.edges : JSON.parse((wf && wf.edges) || '[]'); }
+    catch (e) { return []; }
+  };
+  const addStep = async () => {
+    if (!selWf) return;
+    const current = parsedNodes(selWf);
+    const id = 'step-' + Date.now().toString(36);
+    let data = {};
+    if (stepType === 'bot_message') {
+      const message = stepMessage.trim();
+      const botId = stepBot || ((bots || []).find((b) => !b.archived) || {}).id;
+      if (!botId) { Alert.alert('Create a Bot first', 'A message step needs an available Bot.'); return; }
+      if (!message) { Alert.alert('Add a message', 'Write the instruction this step should send to the Bot.'); return; }
+      data = { bot_id: botId, message };
+    } else {
+      const seconds = Number(waitSeconds);
+      if (!Number.isFinite(seconds) || seconds < 0 || seconds > 300) { Alert.alert('Check wait duration', 'Use a value from 0 to 300 seconds.'); return; }
+      data = { seconds };
+    }
+    const node = { id, type: stepType, data };
+    const nodes = current.concat(node);
+    const edges = parsedEdges(selWf);
+    if (current.length) edges.push({ id: 'edge-' + id, source: String(current[current.length - 1].id), target: id });
+    try {
+      await api(`/api/workflows/${selWf.id}`, { method: 'PUT', body: JSON.stringify({ nodes, edges }) });
+      const updated = { ...selWf, nodes: JSON.stringify(nodes), edges: JSON.stringify(edges) };
+      setSelWf(updated);
+      setWfs((old) => old.map((wf) => wf.id === updated.id ? updated : wf));
+      setStepMessage('');
+    } catch (e) { Alert.alert('Could not add step', String(e.message || e)); }
+  };
+  const removeStep = async (nodeId) => {
+    const nodes = parsedNodes(selWf).filter((n) => String(n.id) !== String(nodeId));
+    // Keep the remaining steps in a simple, deterministic sequence.
+    const orderedEdges = nodes.slice(1).map((n, i) => ({ id: 'edge-' + n.id, source: String(nodes[i].id), target: String(n.id) }));
+    try {
+      await api(`/api/workflows/${selWf.id}`, { method: 'PUT', body: JSON.stringify({ nodes, edges: orderedEdges }) });
+      const updated = { ...selWf, nodes: JSON.stringify(nodes), edges: JSON.stringify(orderedEdges) };
+      setSelWf(updated);
+      setWfs((old) => old.map((wf) => wf.id === updated.id ? updated : wf));
+    } catch (e) { Alert.alert('Could not remove step', String(e.message || e)); }
+  };
+  const activeBots = (bots || []).filter((b) => !b.archived);
+  const workflowNodes = parsedNodes(selWf);
 
   return (
     <View style={W.screen}>
@@ -998,38 +1275,107 @@ export function WorkflowView({ bots, conn, account, onAvatar }) {
               <Text style={W.tlChipT}>Refresh</Text>
             </Pressable>
           </View>
-          <Text style={[W.section, { marginBottom: 8 }]}>Workflows</Text>
-          {!selWf && (wfs.length ? (
+          {selWf ? (
+            <>
+              <View style={[W.card, { backgroundColor: '#F2F6FF', borderColor: C.primaryBorder }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <View style={[W.teamEmoji, { backgroundColor: '#E6EEFF' }]}><Icon name="swarm" size={19} color={C.primary} /></View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={W.gName} numberOfLines={1}>{selWf.name}</Text>
+                    <Text style={W.gSub}>Manual workflow · {workflowNodes.length} {workflowNodes.length === 1 ? 'step' : 'steps'}</Text>
+                  </View>
+                  <Pressable onPress={() => setSelWf(null)} style={W.pillBtn}><Text style={W.pillBtnT}>Back</Text></Pressable>
+                </View>
+              </View>
+              <Text style={[W.section, { marginBottom: 8 }]}>Build steps</Text>
+              {!workflowNodes.length ? (
+                <View style={W.card}>
+                  <Text style={W.gName}>Start with a Bot message</Text>
+                  <Text style={[W.gSub, { marginTop: 5, lineHeight: 19 }]}>Add a message step or a timed wait. Steps run in order when you press Run.</Text>
+                </View>
+              ) : workflowNodes.map((node, i) => {
+                const data = node.data || {};
+                const bot = activeBots.find((b) => b.id === data.bot_id);
+                const label = node.type === 'bot_message' ? `Send to ${bot ? bot.name : 'Bot'}` : `Wait ${Number(data.seconds || 0)} seconds`;
+                return (
+                  <View key={node.id || i} style={W.grow}>
+                    <View style={{ width: 30, height: 30, borderRadius: 15, backgroundColor: C.primarySoft, alignItems: 'center', justifyContent: 'center' }}>
+                      <Text style={{ color: C.primary, fontWeight: '800', fontSize: 12 }}>{i + 1}</Text>
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={W.gName}>{label}</Text>
+                      {node.type === 'bot_message' ? <Text style={W.gSub} numberOfLines={2}>{data.message || ''}</Text> : null}
+                    </View>
+                    <Pressable onPress={() => removeStep(node.id)} hitSlop={8}><Text style={{ color: C.bad, fontWeight: '800', padding: 5 }}>×</Text></Pressable>
+                  </View>
+                );
+              })}
+              <View style={W.card}>
+                <Text style={[W.gName, { marginBottom: 10 }]}>Add a step</Text>
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+                  {[["bot_message", 'Bot message'], ['wait', 'Wait']].map(([type, label]) => (
+                    <Pressable key={type} onPress={() => setStepType(type)} style={[W.pillBtn, stepType === type && { backgroundColor: C.primary }]}>
+                      <Text style={[W.pillBtnT, stepType === type && { color: C.onSolid }]}>{label}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+                {stepType === 'bot_message' ? (
+                  <>
+                    {activeBots.length > 1 ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>{activeBots.map((b) => (
+                      <Pressable key={b.id} onPress={() => setStepBot(b.id)} style={[W.pillBtn, (stepBot || activeBots[0].id) === b.id && { backgroundColor: C.primary }]}>
+                        <Text style={[W.pillBtnT, (stepBot || activeBots[0].id) === b.id && { color: C.onSolid }]}>{b.emoji || '🤖'} {b.name}</Text>
+                      </Pressable>
+                    ))}</View> : null}
+                  <TextInput style={[W.input, { minHeight: 74, textAlignVertical: 'top' }]} value={stepMessage} onChangeText={setStepMessage} placeholder="What should the Bot do?" placeholderTextColor={C.muted} multiline />
+                  </>
+                ) : <TextInput style={W.input} value={waitSeconds} onChangeText={setWaitSeconds} keyboardType="number-pad" placeholder="Seconds (0–300)" placeholderTextColor={C.muted} />}
+                <Pressable onPress={addStep} style={[W.wideBlack, { marginTop: 10 }]}><Text style={W.wideBlackT}>＋ Add step</Text></Pressable>
+              </View>
+              <View style={{ flexDirection: 'row', gap: 8, marginHorizontal: 14, marginTop: 2 }}>
+                <Pressable onPress={runWf} disabled={loading || !workflowNodes.length} style={[W.wideBlack, { flex: 1, opacity: loading || !workflowNodes.length ? 0.5 : 1 }]}>
+                  <Text style={W.wideBlackT}>{loading ? 'Loading…' : '▶ Run workflow'}</Text>
+                </Pressable>
+              </View>
+              <Text style={W.section}>Recent runs</Text>
+              {loading ? <Text style={W.mutedC}>Loading runs…</Text> : !runs.length ? <Text style={W.mutedC}>No runs yet.</Text> : runs.map((r) => (
+                <View key={r.id} style={W.tlRow}>
+                  <View style={[W.tlDot, { backgroundColor: r.status === 'completed' ? C.ok : r.status === 'running' ? C.work : C.bad }]} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={W.tlWho} numberOfLines={1}>Run #{String(r.id).slice(-4)}</Text>
+                    <Text style={W.tlWhen}>{r.status || 'unknown'} · {r.steps || workflowNodes.length} steps</Text>
+                  </View>
+                </View>
+              ))}
+            </>
+          ) : (
+          <>
+          <Text style={[W.section, { marginBottom: 8 }]}>My workflows</Text>
+          {wfs.length ? (
             wfs.map((w) => (
-              <Pressable key={w.id} onPress={() => setSelWf(w)} style={[W.tlChip, selWf?.id === w.id && { backgroundColor: C.solid }]}>
-                <Text style={[W.tlChipT, selWf?.id === w.id && { color: C.onSolid }]}>{w.name}</Text>
-                <Text style={{ color: selWf?.id === w.id ? C.onSolid : C.muted, fontSize: 10 }}>{w.status}</Text>
+              <Pressable key={w.id} onPress={() => { setSelWf(w); setStepBot(''); }} style={W.grow}>
+                <View style={[W.teamEmoji, { backgroundColor: C.primarySoft }]}><Icon name="swarm" size={18} color={C.primary} /></View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={W.gName} numberOfLines={1}>{w.name}</Text>
+                  <Text style={W.gSub}>{parsedNodes(w).length} steps · {w.status || 'active'}</Text>
+                </View>
+                <Text style={{ color: C.primary, fontWeight: '800' }}>›</Text>
               </Pressable>
             ))
           ) : (
-            <Text style={W.mutedC}>No workflows yet.</Text>
-          ))}
-          {selWf && (
             <>
-              <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14, alignItems: 'center' }}>
-                <Text style={[W.section, { marginBottom: 0, flex: 1 }]}>{selWf.name}</Text>
-                <Pressable onPress={runWf} style={[W.tlChip, { backgroundColor: C.solid }]}>
-                  <Text style={[W.tlChipT, { color: C.onSolid }]}>Run</Text>
-                </Pressable>
-              </View>
-              <Text style={[W.section, { marginBottom: 8 }]}>Runs</Text>
-              {!runs.length ? <Text style={W.mutedC}>No runs yet.</Text> : (
-                runs.map((r) => (
-                  <View key={r.id} style={W.tlRow}>
-                    <View style={[W.tlDot, { backgroundColor: r.status === 'completed' ? C.ok : C.bad }]} />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={W.tlWho} numberOfLines={1}>Run #{r.id.slice(-4)}</Text>
-                      <Text style={W.tlWhen}>{r.status || 'unknown'} · {r.steps || 0} steps</Text>
-                    </View>
+              <View style={W.card}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                  <View style={[W.teamEmoji, { width: 50, height: 50, backgroundColor: C.primarySoft }]}><Icon name="swarm" size={24} color={C.primary} /></View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={W.gName}>Build a workflow</Text>
+                    <Text style={[W.gSub, { lineHeight: 18, marginTop: 4 }]}>Connect Bot messages and timed steps, then run the sequence from your phone.</Text>
                   </View>
-                ))
-              )}
+                </View>
+              </View>
+              <Text style={W.mutedC}>Create your first workflow above to get started.</Text>
             </>
+          )}
+          </>
           )}
         </View>
       </ScrollView>
@@ -1110,12 +1456,28 @@ export function AnalyticsView({ bots, conn, account, onAvatar }) {
 // ============================================================================
 export function WebhookView({ conn, account, onAvatar }) {
   const [whs, setWhs] = useState([]);
+  const [mode, setMode] = useState('outbound');
+  const [triggers, setTriggers] = useState([]);
+  const [bots, setBots] = useState([]);
+  const [triggerName, setTriggerName] = useState('');
+  const [triggerPrompt, setTriggerPrompt] = useState('');
+  const [triggerBot, setTriggerBot] = useState('');
+  const [triggerBusy, setTriggerBusy] = useState('');
   const [loading, setLoading] = useState(false);
   const [whName, setWhName] = useState('');
   const [whUrl, setWhUrl] = useState('');
 
   const loadWhs = useCallback(async () => {
     try { const d = await api('/api/webhooks'); setWhs(d.webhooks || []); } catch (e) { setWhs([]); }
+  }, []);
+  const loadTriggers = useCallback(async () => {
+    try {
+      const [ts, bs] = await Promise.all([api('/api/triggers'), api('/api/bots')]);
+      const botRows = Array.isArray(bs) ? bs : (bs.bots || []);
+      setTriggers(Array.isArray(ts) ? ts : []);
+      setBots(botRows.filter((b) => !b.archived));
+      setTriggerBot((current) => current || (botRows.find((b) => !b.archived) || {}).id || '');
+    } catch (e) { setTriggers([]); setBots([]); }
   }, []);
 
   const createWh = async () => {
@@ -1137,14 +1499,89 @@ export function WebhookView({ conn, account, onAvatar }) {
     } catch (e) { Alert.alert('Error', String(e.message || e)); }
   };
 
-  useEffect(() => { loadWhs(); }, [loadWhs]);
+  const createTrigger = async () => {
+    if (!triggerBot || !triggerName.trim() || !triggerPrompt.trim()) {
+      Alert.alert('Complete trigger details', 'Choose a bot and enter a name and instructions.');
+      return;
+    }
+    setTriggerBusy('create');
+    try {
+      await api('/api/triggers', { method: 'POST', body: JSON.stringify({ bot_id: triggerBot, name: triggerName.trim(), prompt: triggerPrompt.trim(), enabled: true }) });
+      setTriggerName(''); setTriggerPrompt('');
+      await loadTriggers();
+    } catch (e) { Alert.alert('Could not create trigger', String(e.message || e)); }
+    setTriggerBusy('');
+  };
+  const triggerAction = async (trigger, action) => {
+    setTriggerBusy(trigger.id + action);
+    try {
+      if (action === 'rotate') {
+        Alert.alert('Rotate webhook URL?', 'The old URL stops working immediately.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Rotate', style: 'destructive', onPress: async () => {
+            try { await api(`/api/triggers/${encodeURIComponent(trigger.id)}/rotate`, { method: 'POST' }); await loadTriggers(); }
+            catch (e) { Alert.alert('Could not rotate URL', String(e.message || e)); }
+            setTriggerBusy('');
+          } },
+        ]);
+        return;
+      }
+      if (action === 'delete') {
+        Alert.alert('Delete trigger?', 'Any systems using its webhook URL will stop triggering this bot.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Delete', style: 'destructive', onPress: async () => {
+            try { await api(`/api/triggers/${encodeURIComponent(trigger.id)}`, { method: 'DELETE' }); await loadTriggers(); }
+            catch (e) { Alert.alert('Could not delete trigger', String(e.message || e)); }
+            setTriggerBusy('');
+          } },
+        ]);
+        return;
+      }
+      await api(`/api/triggers/${encodeURIComponent(trigger.id)}`, { method: 'PUT', body: JSON.stringify({ enabled: !trigger.enabled }) });
+      await loadTriggers();
+    } catch (e) { Alert.alert('Could not update trigger', String(e.message || e)); }
+    setTriggerBusy('');
+  };
+
+  useEffect(() => { loadWhs(); loadTriggers(); }, [loadWhs, loadTriggers]);
 
   return (
     <View style={W.screen}>
       <WebTopBar title="Webhooks" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
+      <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingTop: 10 }}>
+        {['outbound', 'triggers'].map((v) => <Pressable key={v} onPress={() => setMode(v)} style={[W.tlChip, mode === v && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, mode === v && { color: C.onSolid }]}>{v === 'outbound' ? 'Outgoing webhooks' : 'Event triggers'}</Text></Pressable>)}
+      </View>
       <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
+          {mode === 'triggers' ? <>
+            <View style={[W.museCard, { padding: 13, gap: 8, marginBottom: 14 }]}>
+              <Text style={W.tlWho}>Start a bot from an external event</Text>
+              <Text style={W.museSub}>Create a private webhook URL. A POST with JSON starts a new bot task. Treat its URL like a password.</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7 }}>
+                {bots.map((b) => <Pressable key={b.id} onPress={() => setTriggerBot(b.id)} style={[W.tlChip, triggerBot === b.id && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, triggerBot === b.id && { color: C.onSolid }]}>{b.name}</Text></Pressable>)}
+              </ScrollView>
+              {!bots.length && <Text style={W.mutedC}>Create a bot before adding a trigger.</Text>}
+              <TextInput style={W.rowInput} value={triggerName} onChangeText={setTriggerName} placeholder="Trigger name" placeholderTextColor={C.muted} />
+              <TextInput style={[W.input, { minHeight: 82, textAlignVertical: 'top' }]} value={triggerPrompt} onChangeText={setTriggerPrompt} placeholder="What should the bot do when this event arrives?" placeholderTextColor={C.muted} multiline />
+              <Pressable onPress={createTrigger} disabled={triggerBusy === 'create' || !bots.length} style={[W.tlChip, { backgroundColor: C.solid, alignSelf: 'flex-start', opacity: triggerBusy === 'create' || !bots.length ? 0.55 : 1 }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>{triggerBusy === 'create' ? 'Creating…' : 'Create trigger'}</Text></Pressable>
+            </View>
+            {!triggers.length ? <Text style={W.mutedC}>No event triggers yet.</Text> : triggers.map((t) => {
+              const base = String(conf().base || '').replace(/\/$/, '');
+              const url = base + (t.url || '');
+              return <View key={t.id} style={[W.museCard, { padding: 12, marginBottom: 8, gap: 5 }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}><View style={[W.tlDot, { backgroundColor: t.enabled ? C.ok : C.muted }]} /><Text style={[W.tlWho, { flex: 1 }]} numberOfLines={1}>{t.name}</Text><Text style={W.museSub}>{t.bot_name}</Text></View>
+                <Text selectable style={[W.museSub, { color: C.primary }]}>{url}</Text>
+                <Text style={W.museSub}>{Number(t.fire_count || 0)} runs{t.last_fired_at ? ` · last ${new Date(Number(t.last_fired_at) * 1000).toLocaleString()}` : ''}</Text>
+                <Text style={W.museSub} numberOfLines={3}>{t.prompt}</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 3 }}>
+                  <Pressable onPress={() => triggerAction(t, 'toggle')} disabled={!!triggerBusy} style={W.tlChip}><Text style={W.tlChipT}>{t.enabled ? 'Disable' : 'Enable'}</Text></Pressable>
+                  <Pressable onPress={() => triggerAction(t, 'rotate')} disabled={!!triggerBusy} style={W.tlChip}><Text style={W.tlChipT}>Rotate URL</Text></Pressable>
+                  <Pressable onPress={() => triggerAction(t, 'delete')} disabled={!!triggerBusy} style={[W.tlChip, { backgroundColor: C.badSoft }]}><Text style={[W.tlChipT, { color: C.bad }]}>Delete</Text></Pressable>
+                </View>
+              </View>;
+            })}
+          </> : <>
           <View style={{ gap: 8, marginBottom: 14 }}>
             <TextInput style={W.rowInput} value={whName} onChangeText={setWhName} placeholder="Webhook name" placeholderTextColor={C.muted} />
             <TextInput style={W.rowInput} value={whUrl} onChangeText={setWhUrl} placeholder="https://hooks.example.com/..." placeholderTextColor={C.muted} autoCapitalize="none" />
@@ -1167,6 +1604,7 @@ export function WebhookView({ conn, account, onAvatar }) {
               </View>
             ))
           )}
+          </>}
         </View>
       </ScrollView>
     </View>
@@ -1176,20 +1614,30 @@ export function WebhookView({ conn, account, onAvatar }) {
 // ============================================================================
 // PRIORITY: MEMORY SYSTEM - Smart Memory Management
 // ============================================================================
-export function MemoryView({ bots, conn, account, onAvatar }) {
+export function MemoryView({ bots, conn, account, onAvatar, onOpenThread }) {
   const [botId, setBotId] = useState(null);
   const [mem, setMem] = useState([]);
   const [q, setQ] = useState('');
   const [loading, setLoading] = useState(false);
   const [memText, setMemText] = useState('');
   const [memKind, setMemKind] = useState('fact');
+  const [kindFilter, setKindFilter] = useState('all');
+  const [stats, setStats] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [mode, setMode] = useState('memory');
+  const [recallQuery, setRecallQuery] = useState('');
+  const [recallResults, setRecallResults] = useState(null);
 
   const loadMem = useCallback(async (id) => {
     if (!id) return;
     setLoading(true);
     try {
-      const d = await api(`/api/bots/${id}/memory/search?q=${encodeURIComponent(q)}`);
+      const [d, s] = await Promise.all([
+        api(`/api/bots/${id}/memory/search?q=${encodeURIComponent(q)}`),
+        api(`/api/bots/${id}/memory/stats`),
+      ]);
       setMem(d.memories || []);
+      setStats(s || null);
     } catch (e) { setMem([]); }
     setLoading(false);
   }, [q]);
@@ -1206,14 +1654,51 @@ export function MemoryView({ bots, conn, account, onAvatar }) {
   };
 
   useEffect(() => { if (botId) loadMem(botId); }, [botId, q, loadMem]);
+  const shownMem = mem.filter((m) => {
+    if (kindFilter === 'all') return true;
+    const k = String(m.kind || '').toLowerCase();
+    if (kindFilter === 'files') return /file|document|attachment/.test(k);
+    return k === kindFilter || k === kindFilter.slice(0, -1);
+  });
+  const removeMemory = (m) => Alert.alert('Delete memory?', String(m.text || '').slice(0, 120), [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: async () => {
+      try { await api(`/api/bots/${botId}/memory/${m.id}`, { method: 'DELETE' }); await loadMem(botId); }
+      catch (e) { Alert.alert('Could not delete memory', String(e.message || e)); }
+    } },
+  ]);
+  const saveMemory = async () => {
+    if (!editing || !botId || !String(editing.text || '').trim()) return;
+    try {
+      await api(`/api/bots/${botId}/memory/${editing.id}`, { method: 'PUT', body: JSON.stringify({ text: editing.text, kind: editing.kind }) });
+      setEditing(null); await loadMem(botId);
+    } catch (e) { Alert.alert('Could not save memory', String(e.message || e)); }
+  };
+  const togglePinned = async (m) => {
+    try { await api(`/api/bots/${botId}/memory/${m.id}`, { method: 'PUT', body: JSON.stringify({ pinned: !m.pinned }) }); await loadMem(botId); }
+    catch (e) { Alert.alert('Could not update memory', String(e.message || e)); }
+  };
+  const recall = async () => {
+    if (recallQuery.trim().length < 2) return;
+    setRecallResults(null);
+    try { const d = await api(`/api/search/global?q=${encodeURIComponent(recallQuery)}&kinds=messages,conversations&limit=40`); setRecallResults(d.results || []); }
+    catch (e) { setRecallResults([]); Alert.alert('Conversation search failed', String(e.message || e)); }
+  };
 
   return (
     <View style={W.screen}>
-      <WebTopBar title="Memory System" showBack conn={conn} showSearch showNew={false}
+      <WebTopBar title="Memory & Knowledge" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
       <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
-          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14 }}>
+          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+            {['memory', 'recall'].map((v) => <Pressable key={v} onPress={() => setMode(v)} style={[W.tlChip, mode === v && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, mode === v && { color: C.onSolid }]}>{v === 'memory' ? 'Agent memory' : 'Conversation recall'}</Text></Pressable>)}
+          </View>
+          {mode === 'recall' ? <>
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}><TextInput value={recallQuery} onChangeText={setRecallQuery} onSubmitEditing={recall} placeholder="Search past conversations…" placeholderTextColor={C.muted} style={[W.input, { flex: 1 }]} /><Pressable onPress={recall} style={[W.tlChip, { backgroundColor: C.solid }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>Search</Text></Pressable></View>
+            {recallResults === null ? <Text style={W.mutedC}>Search agent conversations and messages. Results are limited to your agents.</Text> : !recallResults.length ? <Text style={W.mutedC}>No matching conversation history.</Text> : recallResults.map((r) => <Pressable key={r.type + r.id} onPress={() => r.thread_id && onOpenThread && onOpenThread(r.thread_id, r.title, r.bot_id)} style={[W.museCard, { padding: 12, marginBottom: 8 }]}><Text style={W.tlWho}>{r.bot_name || 'Agent'} · {r.type}</Text><Text style={[W.museSub, { marginTop: 3 }]} numberOfLines={4}>{r.snippet || r.title}</Text><Text style={[W.museSub, { color: C.primary, marginTop: 5 }]}>{r.thread_id ? 'Open conversation →' : 'Conversation summary'}</Text></Pressable>)}
+          </> : <>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 14 }} contentContainerStyle={{ flexDirection: 'row', gap: 8 }}>
             <Pressable onPress={() => setBotId(null)} style={W.tlChip}>
               <Text style={W.tlChipT}>Select Bot</Text>
             </Pressable>
@@ -1222,12 +1707,18 @@ export function MemoryView({ bots, conn, account, onAvatar }) {
                 <Text style={[W.tlChipT, botId === b.id && { color: C.onSolid }]}>{b.name}</Text>
               </Pressable>
             ))}
-          </View>
+          </ScrollView>
           {botId && (
             <>
+              <View style={[W.museCard, { padding: 13, marginBottom: 10, backgroundColor: C.primarySoft }]}>
+                <Text style={{ color: C.text, fontWeight: '800', fontSize: 16 }}>{Number(stats && stats.total || 0).toLocaleString()} memories</Text>
+                <Text style={[W.museSub, { marginTop: 3 }]}>Pinned memories are included with every agent turn. Unpinned facts can be retrieved through memory search.</Text>
+              </View>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginBottom: 9 }}>
+                {['fact', 'preference', 'context', 'file'].map((k) => <Pressable key={k} onPress={() => setMemKind(k)} style={[W.tlChip, memKind === k && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, memKind === k && { color: C.onSolid }]}>{k[0].toUpperCase() + k.slice(1)}</Text></Pressable>)}
+              </View>
               <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10, alignItems: 'center' }}>
-                <TextInput style={[W.rowInput, { flex: 1 }]} value={memText} onChangeText={setMemText} placeholder="New memory text" placeholderTextColor={C.muted} />
-                <TextInput style={[W.rowInput, { width: 90 }]} value={memKind} onChangeText={setMemKind} placeholder="fact" placeholderTextColor={C.muted} />
+                <TextInput style={[W.rowInput, { flex: 1, minWidth: 0 }]} value={memText} onChangeText={setMemText} placeholder="Add a memory" placeholderTextColor={C.muted} />
                 <Pressable onPress={addMem} style={[W.tlChip, { backgroundColor: C.solid }]}>
                   <Text style={[W.tlChipT, { color: C.onSolid }]}>Add</Text>
                 </Pressable>
@@ -1235,22 +1726,25 @@ export function MemoryView({ bots, conn, account, onAvatar }) {
               <TextInput
                 placeholder="Search memories..."
                 value={q}
-                onChangeText={(t) => { setQ(t); if (botId) loadMem(botId); }}
+                onChangeText={setQ}
                 style={[W.input, { marginBottom: 10 }]}
               />
-              {!mem.length ? <Text style={W.mutedC}>No memories yet.</Text> : (
-                mem.map((m) => (
-                  <View key={m.id} style={W.tlRow}>
-                    <View style={[W.tlDot, { backgroundColor: C.muted }]} />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={W.tlWho} numberOfLines={1}>{m.kind}</Text>
-                      <Text style={W.tlWhen}>{m.text}</Text>
-                    </View>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexDirection: 'row', gap: 7, marginBottom: 9 }}>
+                {['all', 'facts', 'preferences', 'context', 'files'].map((k) => <Pressable key={k} onPress={() => setKindFilter(k)} style={[W.tlChip, kindFilter === k && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, kindFilter === k && { color: C.primary }]}>{k[0].toUpperCase() + k.slice(1)}</Text></Pressable>)}
+              </ScrollView>
+              {!shownMem.length ? <Text style={W.mutedC}>{loading ? 'Searching…' : 'No matching memories yet.'}</Text> : (
+                shownMem.map((m) => (
+                  <View key={m.id} style={[W.museCard, { padding: 12, marginBottom: 8 }]}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}><View style={[W.tlDot, { backgroundColor: m.pinned ? C.orangeT : C.primary }]} /><Text style={[W.tlWho, { flex: 1 }]}>{String(m.kind || 'fact').replace(/_/g, ' ')}{m.pinned ? ' · pinned' : ''}</Text><Pressable onPress={() => togglePinned(m)} style={W.tlChip}><Text style={W.tlChipT}>{m.pinned ? 'Unpin' : 'Pin'}</Text></Pressable></View>
+                    {editing && String(editing.id) === String(m.id) ? <><TextInput value={editing.text} onChangeText={(text) => setEditing((x) => ({ ...x, text }))} multiline style={[W.input, { minHeight: 74, textAlignVertical: 'top', marginTop: 9 }]} /><View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}><Pressable onPress={saveMemory} style={[W.tlChip, { backgroundColor: C.solid }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>Save</Text></Pressable><Pressable onPress={() => setEditing(null)} style={W.tlChip}><Text style={W.tlChipT}>Cancel</Text></Pressable></View></> : <Text style={[W.tlWhen, { marginTop: 5 }]}>{m.text}</Text>}
+                    {!!m.source && <Text style={[W.museSub, { marginTop: 4 }]}>Source: {m.source}</Text>}
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}><Pressable onPress={() => setEditing({ id: m.id, text: m.text || '', kind: m.kind || 'fact' })} style={W.tlChip}><Text style={W.tlChipT}>Edit</Text></Pressable><Pressable onPress={() => removeMemory(m)} style={W.tlChip}><Text style={[W.tlChipT, { color: C.bad }]}>Delete</Text></Pressable></View>
                   </View>
                 ))
               )}
             </>
           )}
+          </>}
         </View>
       </ScrollView>
     </View>
@@ -1327,7 +1821,7 @@ export function ComputerView({ bots, busy, conn, account, onAvatar, onScreen }) 
                     <Text style={{ color: '#fff', fontWeight: '700', fontSize: 12.5 }}>Take over</Text>
                   </Pressable>
                   <Pressable onPress={() => onScreen(b.id, false)} style={[W.pillBtn, { flex: 1 }]}>
-                    <Text style={W.pillBtnT}>Follow</Text>
+                    <Text style={W.pillBtnT} numberOfLines={1}>Follow</Text>
                   </Pressable>
                 </View>
               </View>
@@ -1456,6 +1950,8 @@ export function ScreenView({ bot, onClose, onHandback }) {
 // ---------------------------------------------------------------- skills
 export function SkillsView({ bots, conn, account, onAvatar, onOpenThread }) {
   const [rows, setRows] = useState(null);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState('all');
   const [sel, setSel] = useState(null);            // {name, raw, status}
   const [showRecs, setShowRecs] = useState(false);
   const [recs, setRecs] = useState(null);
@@ -1506,6 +2002,11 @@ export function SkillsView({ bots, conn, account, onAvatar, onOpenThread }) {
     setShowRecs(true);
     try { const d = await api('/api/recordings'); setRecs(Array.isArray(d) ? d : (d.recordings || d.items || [])); } catch (e) { setRecs([]); }
   };
+  const visibleSkills = (rows || []).filter((skill) => {
+    const matchesQuery = !query.trim() || `${skill.name || ''} ${skill.description || ''} ${skill.bot || ''}`.toLowerCase().includes(query.trim().toLowerCase());
+    const status = String(skill.status || 'active').toLowerCase();
+    return matchesQuery && (filter === 'all' || status === filter);
+  });
   const create = async () => {
     const name = nm.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-').replace(/^-+|-+$/g, '');
     if (!name) { Alert.alert('Name is required'); return; }
@@ -1545,28 +2046,58 @@ export function SkillsView({ bots, conn, account, onAvatar, onOpenThread }) {
         <Pressable onPress={loadRecs} style={W.pillBtn}><Text style={W.pillBtnT}>Recordings</Text></Pressable>
       </View>
       {!showRecs ? (
+        <>
+        <TextInput style={[W.input, { marginHorizontal: 14, marginTop: 6, marginBottom: 8 }]} value={query} onChangeText={setQuery} placeholder="Search skills…" placeholderTextColor={C.muted} />
+        <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 14, paddingBottom: 8 }}>
+          {['all', 'active', 'draft'].map((value) => (
+            <Pressable key={value} onPress={() => setFilter(value)} style={[W.pillBtn, filter === value && { backgroundColor: C.primary }]}>
+              <Text style={[W.pillBtnT, filter === value && { color: C.onSolid }]}>{value === 'all' ? 'All' : value[0].toUpperCase() + value.slice(1)}</Text>
+            </Pressable>
+          ))}
+        </View>
         <FlatList
-          data={rows || []}
+          data={visibleSkills}
           keyExtractor={(s, i) => s.name || String(i)}
           contentContainerStyle={{ paddingBottom: 30 }}
           renderItem={({ item: s }) => (
             <Pressable onPress={() => openSkill(s)} style={({ pressed }) => [W.grow, pressed && { backgroundColor: C.panel }]}>
-              <View style={[W.feedDot, { backgroundColor: s.status === 'draft' ? C.warn : C.ok, marginTop: 8 }]} />
-              <Text style={[W.gName, { flex: 1 }]} numberOfLines={1}>{s.name}</Text>
-              <Text style={{ color: C.muted, fontSize: 11 }}>{[s.bot, s.status].filter(Boolean).join(' · ')}</Text>
+              <View style={{ width: 36, height: 36, borderRadius: 12, backgroundColor: C.primarySoft, alignItems: 'center', justifyContent: 'center' }}>
+                <Text style={{ color: C.primary, fontWeight: '900', fontSize: 15 }}>{String(s.name || 'S').slice(0, 1).toUpperCase()}</Text>
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={W.gName} numberOfLines={1}>{s.name}</Text>
+                <Text style={W.gSub} numberOfLines={1}>{[s.description, s.bot].filter(Boolean).join(' · ') || 'Agent skill'}</Text>
+              </View>
+              <Text style={[W.chip, s.status === 'draft' ? W.chipWait : { backgroundColor: '#E8F7EF', color: C.ok }]}>{s.status || 'active'}</Text>
             </Pressable>
           )}
-          ListEmptyComponent={<Text style={W.mutedC}>No skills yet — tap "New skill".</Text>}
+          ListEmptyComponent={<Text style={W.mutedC}>{rows === null ? 'Loading skills…' : query || filter !== 'all' ? 'No skills match this search.' : 'No skills yet — tap “New skill” to create one.'}</Text>}
         />
+        </>
       ) : (
         <FlatList
           data={recs === null ? [] : recs}
-          keyExtractor={(s, i) => (s.file || s.name || 'r') + i}
+          keyExtractor={(s, i) => String(s.id || s.file || s.name || 'r') + i}
           contentContainerStyle={{ paddingBottom: 30 }}
           renderItem={({ item: s }) => (
-            <View style={W.grow}>
+            <View style={[W.museCard, { marginHorizontal: 14, marginVertical: 5, padding: 12 }]}>
               <Text style={[W.gName, { flex: 1 }]} numberOfLines={1}>{s.name || s.file || 'Recording'}</Text>
-              <Text style={{ color: C.muted, fontSize: 11 }}>{s.description || s.bot || ''}</Text>
+              <Text style={{ color: C.muted, fontSize: 11, marginTop: 3 }}>{(bots || []).find((b) => b.id === s.bot_id)?.name || s.bot_id || 'Bot'} · {s.status || 'recorded'} · {(s.steps || []).length} steps</Text>
+              {!!s.annotation && <Text style={{ color: C.text, fontSize: 12, marginTop: 7 }}>{s.annotation}</Text>}
+              <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                <Pressable disabled={!s.id || !(s.steps || []).length} onPress={async () => {
+                  try {
+                    const d = await api('/api/recordings/' + encodeURIComponent(s.id) + '/draft_skill', { method: 'POST', body: JSON.stringify({ name: s.name }) });
+                    setShowRecs(false); load();
+                    if (d && d.name) openSkill(d);
+                    else Alert.alert('Draft created', 'Review the draft skill before activating it.');
+                  } catch (e) { Alert.alert('Could not create draft', String(e.message || e)); }
+                }} style={[W.pillBtn, (!s.id || !(s.steps || []).length) && { opacity: 0.45 }]}><Text style={W.pillBtnT}>Create draft skill</Text></Pressable>
+                <Pressable disabled={!s.id} onPress={() => Alert.alert('Delete recording?', 'This removes the saved demonstration.', [
+                  { text: 'Cancel', style: 'cancel' },
+                  { text: 'Delete', style: 'destructive', onPress: async () => { try { await api('/api/recordings/' + encodeURIComponent(s.id), { method: 'DELETE' }); loadRecs(); } catch (e) { Alert.alert('Delete failed', String(e.message || e)); } } },
+                ])} style={W.pillBtn}><Text style={W.pillBtnT}>Delete</Text></Pressable>
+              </View>
             </View>
           )}
           ListHeaderComponent={recs === null ? <Text style={W.mutedC}>Loading…</Text> : null}
@@ -1596,39 +2127,206 @@ export function SkillsView({ bots, conn, account, onAvatar, onOpenThread }) {
   );
 }
 
+// Per-Bot Pages and artifacts in one Library, grouped by recency.
+export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
+  const [data, setData] = useState(null);
+  const [botId, setBotId] = useState('');
+  const [page, setPage] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [pagePreview, setPagePreview] = useState(false);
+  const load = useCallback(async () => {
+    try {
+      const q = botId ? '?bot_id=' + encodeURIComponent(botId) : '';
+      const d = await api('/api/library' + q);
+      setData(d && d.groups ? d.groups : { today: d.items || [], this_week: [], older: [] });
+    } catch (e) { setData({ today: [], this_week: [], older: [] }); Alert.alert('Library unavailable', String(e.message || e)); }
+  }, [botId]);
+  useEffect(() => { load(); }, [load]);
+  const openPage = async (id) => {
+    try { setPage(await api('/api/pages/' + encodeURIComponent(id))); setPagePreview(false); }
+    catch (e) { Alert.alert('Could not open Page', String(e.message || e)); }
+  };
+  const savePage = async () => {
+    if (!page) return;
+    setBusy(true);
+    try {
+      await api('/api/pages/' + encodeURIComponent(page.id), { method: 'PUT', body: JSON.stringify({ title: page.title, content: page.content, pinned: !!page.pinned }) });
+      setPage(null); await load();
+    } catch (e) { Alert.alert('Could not save Page', String(e.message || e)); }
+    finally { setBusy(false); }
+  };
+  const createPage = async () => {
+    try {
+      const d = await api('/api/pages', { method: 'POST', body: JSON.stringify({ title: 'Untitled Page', content: '', bot_id: botId }) });
+      await load(); if (d && d.id) await openPage(d.id);
+    } catch (e) { Alert.alert('Could not create Page', String(e.message || e)); }
+  };
+  const removePage = async () => {
+    if (!page) return;
+    Alert.alert('Delete Page?', 'This permanently removes this Page.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => { try { await api('/api/pages/' + encodeURIComponent(page.id), { method: 'DELETE' }); setPage(null); load(); } catch (e) { Alert.alert('Could not delete Page', String(e.message || e)); } } },
+    ]);
+  };
+  if (page) return <View style={W.screen}>
+    <WebTopBar title="Edit Page" showBack onBack={() => setPage(null)} conn={conn} account={account} onAvatar={onAvatar} />
+    <ScrollView contentContainerStyle={{ padding: 14, gap: 10 }}>
+      <TextInput style={W.input} value={page.title || ''} onChangeText={(title) => setPage({ ...page, title })} placeholder="Page title" placeholderTextColor={C.muted} />
+      {pagePreview
+        ? <View style={[W.input, { minHeight: 350 }]}>{md(page.content || '', { color: C.text, fontSize: 14, lineHeight: 21 })}</View>
+        : <TextInput style={[W.input, { minHeight: 350, textAlignVertical: 'top' }]} value={page.content || ''} onChangeText={(content) => setPage({ ...page, content })} multiline placeholder="Write or edit Page content…" placeholderTextColor={C.muted} />}
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+        <Pressable onPress={() => setPagePreview(!pagePreview)} style={W.pillBtn}><Text style={W.pillBtnT}>{pagePreview ? 'Edit' : 'Preview'}</Text></Pressable>
+        <Pressable onPress={savePage} disabled={busy} style={[W.wideBlack, { flex: 1 }]}><Text style={{ color: '#fff', fontWeight: '800' }}>{busy ? 'Saving…' : 'Save Page'}</Text></Pressable>
+        <Pressable onPress={() => setPage({ ...page, pinned: !page.pinned })} style={W.pillBtn}><Text style={W.pillBtnT}>{page.pinned ? 'Unpin' : 'Pin'}</Text></Pressable>
+        <Pressable onPress={removePage} style={[W.pillBtn, { backgroundColor: C.badSoft }]}><Text style={[W.pillBtnT, { color: C.bad }]}>Delete</Text></Pressable>
+      </View>
+    </ScrollView>
+  </View>;
+  const groups = data || { today: [], this_week: [], older: [] };
+  return <View style={W.screen}>
+    <WebTopBar title="Library" showBack conn={conn} showSearch={false} showNew={false} account={account} onAvatar={onAvatar} />
+    <View style={{ flexDirection: 'row', gap: 7, padding: 12, alignItems: 'center' }}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, alignItems: 'center' }}>
+        <Pressable onPress={() => setBotId('')} style={[W.pillBtn, !botId && { backgroundColor: C.primary }]}><Text style={[W.pillBtnT, !botId && { color: C.onSolid }]}>All Bots</Text></Pressable>
+        {(bots || []).map((b) => <Pressable key={b.id} onPress={() => setBotId(b.id)} style={[W.pillBtn, botId === b.id && { backgroundColor: C.primary }]}><Text style={[W.pillBtnT, botId === b.id && { color: C.onSolid }]}>{b.name}</Text></Pressable>)}
+      </ScrollView>
+      <Pressable onPress={createPage} style={W.pillBtn}><Text style={W.pillBtnT}>＋ Page</Text></Pressable>
+    </View>
+    <ScrollView contentContainerStyle={{ paddingHorizontal: 14, paddingBottom: 28 }}>
+      {data === null && <Text style={W.mutedC}>Loading Library…</Text>}
+      {[['today', 'Today'], ['this_week', 'This week'], ['older', 'Older']].map(([key, title]) => {
+        const items = groups[key] || [];
+        return <View key={key}>
+          {!!items.length && <Text style={W.museSection}>{title}</Text>}
+          {items.map((it) => <Pressable key={it.kind + ':' + it.id} onPress={() => it.kind === 'page' ? openPage(it.id) : onOpenFile ? onOpenFile(it.path) : Alert.alert(it.name || 'File', it.path || 'Open Files to view this item.')} style={[W.museCard, { marginBottom: 8, padding: 12, flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
+            <View style={{ width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primarySoft }}><Text style={{ color: C.primary, fontWeight: '900' }}>{it.kind === 'page' ? 'P' : 'F'}</Text></View>
+            <View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{it.title || it.name || 'Artifact'}</Text><Text style={W.gSub} numberOfLines={1}>{it.kind === 'page' ? 'Page' : (it.mime || 'File')} · {(bots || []).find((b) => b.id === it.bot_id)?.name || 'Shared'}</Text></View>
+            {!!it.pinned && <Text style={{ color: C.primary }}>Pinned</Text>}
+          </Pressable>)}
+        </View>;
+      })}
+      {data && !Object.values(groups).some((items) => items && items.length) && <Text style={W.mutedC}>No Pages or files yet.</Text>}
+    </ScrollView>
+  </View>;
+}
+
 // ---------------------------------------------------------------- usage
 export function UsageView({ conn, account, onAvatar }) {
   const [us, setUs] = useState(null);
-  useEffect(() => { (async () => {
-    try { setUs(await api('/api/usage')); } catch (e) { setUs({}); }
-  })(); }, []);
-  const bm = (us && us.by_model) || (us && us.models) || {};
-  const bmList = Array.isArray(bm) ? bm : Object.entries(bm).map(([model, v]) => ({ model, cost: v.cost, tokens: v.tokens }));
-  const Tile = ({ cap, val }) => (
-    <View style={W.card}>
+  const [planInfo, setPlanInfo] = useState(null);
+  const [daysRange, setDaysRange] = useState(7);
+  const [loadErr, setLoadErr] = useState('');
+  const load = useCallback(async (days = daysRange) => {
+    try { setLoadErr(''); const [history, me] = await Promise.all([api('/api/usage/history?days=' + days), api('/api/me').catch(() => null)]); setUs(history); setPlanInfo(me); }
+    catch (e) {
+      setLoadErr(readableError(e, 'Usage data could not be loaded. Check your connection and try again.')); setUs({});
+    }
+  }, [daysRange]);
+  useEffect(() => { load(daysRange); }, [daysRange, load]);
+  const models = us && us.cost_estimate && Array.isArray(us.cost_estimate.per_model) ? us.cost_estimate.per_model : [];
+  const agents = us && Array.isArray(us.per_bot) ? us.per_bot : [];
+  const days = us && Array.isArray(us.daily) ? us.daily : [];
+  const total = Number((us && us.total) || 0);
+  const totalCost = us && us.cost_estimate && us.cost_estimate.total;
+  const currency = (us && us.cost_estimate && us.cost_estimate.currency) || '$';
+  const turns = agents.reduce((n, b) => n + Number(b.turns || 0), 0);
+  const limit = Number((planInfo && planInfo.weekly_tokens) || (us && us.limit) || 0);
+  const costByAgent = us && us.cost_estimate && us.cost_estimate.per_bot || {};
+  const maxDay = Math.max(1, ...days.map((d) => Number(d.tokens || 0)));
+  const chartDays = days.length > 14 ? days.filter((_, i) => i % Math.ceil(days.length / 14) === 0).slice(-14) : days;
+  const providers = us && Array.isArray(us.per_provider) ? us.per_provider : [];
+  const Tile = ({ cap, val, tint }) => (
+    <View style={[W.tile, { borderWidth: 1, borderColor: C.line, backgroundColor: C.card }]}>
       <Text style={W.tileCap}>{cap}</Text>
-      <Text style={{ color: C.text, fontSize: 24, fontWeight: '800' }}>{val}</Text>
+      <Text style={[W.tileVal, tint ? { color: tint } : null]} numberOfLines={1}>{val}</Text>
     </View>
   );
   return (
     <View style={W.screen}>
       <WebTopBar title="Usage" showBack conn={conn} account={account} onAvatar={onAvatar} />
       <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 16, paddingBottom: 10 }}>
+          {[7, 30, 90, 365].map((n) => <Pressable key={n} onPress={() => setDaysRange(n)} style={[W.tlChip, daysRange === n && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, daysRange === n && { color: C.onSolid }]}>{n === 365 ? '1Y' : n + 'D'}</Text></Pressable>)}
+        </ScrollView>
+        {!!loadErr && <View style={{ paddingHorizontal: 16, paddingBottom: 8, flexDirection: 'row', alignItems: 'center', gap: 10 }}><Text style={{ color: C.bad, flex: 1 }}>{loadErr}</Text><Pressable onPress={() => load(daysRange)} style={W.tlChip}><Text style={W.tlChipT}>Retry</Text></Pressable></View>}
         {!us ? <Text style={W.mutedC}>Loading…</Text> : (
           <>
-            <Tile cap="Total cost" val={us.total_cost != null ? '$' + Number(us.total_cost).toFixed(2) : '–'} />
-            <Tile cap="Tokens" val={(us.total_tokens || us.total) ? Number(us.total_tokens || us.total).toLocaleString() : '–'} />
-            <Tile cap="Requests" val={us.total_requests != null ? Number(us.total_requests).toLocaleString() : '–'} />
-            <Tile cap="Models" val={String(Object.keys(bm).length || 0)} />
-            <Text style={W.section}>By model</Text>
-            {!bmList.length ? <Text style={W.mutedC}>No usage yet.</Text> : bmList.map((m, i) => (
-              <View key={m.model || i} style={[W.feedRow, { alignItems: 'center' }]}>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={{ color: C.text, fontSize: 13, fontWeight: '600' }} numberOfLines={1}>{m.model || '—'}</Text>
-                </View>
-                <Text style={{ color: C.muted, fontSize: 12 }}>{m.cost != null ? '$' + Number(m.cost).toFixed(2) : ''}{m.tokens ? ' · ' + Number(m.tokens).toLocaleString() + ' tok' : ''}</Text>
+            <View style={[W.banner, { alignItems: 'flex-start', flexDirection: 'column', gap: 4, padding: 16 }]}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                <Text style={W.tileCap}>Recorded tokens · last {daysRange} days</Text>
+                <Text style={[W.chip, { color: C.primary, backgroundColor: C.primarySoft }]}>{daysRange === 365 ? '1Y' : daysRange + 'D'}</Text>
               </View>
-            ))}
+              <Text style={{ color: C.text, fontSize: 30, fontWeight: '900', letterSpacing: -0.8 }}>{total.toLocaleString()}</Text>
+              <Text style={W.muted}>Input {Number(us.input_tokens || 0).toLocaleString()} · Output {Number(us.output_tokens || 0).toLocaleString()}</Text>
+              {limit > 0 ? <Text style={W.muted}>{planInfo && planInfo.plan_label ? planInfo.plan_label + ' plan · ' : ''}Weekly account limit · {limit.toLocaleString()} tokens</Text> : null}
+            </View>
+            <View style={W.grid}>
+              <Tile cap="Estimated cost" val={totalCost == null ? '—' : currency + Number(totalCost).toFixed(2)} />
+              <Tile cap="Turns" val={turns.toLocaleString()} tint={C.ok} />
+              <Tile cap="Models" val={String(models.length)} tint={C.primary} />
+              <Tile cap="Agents" val={String(agents.length)} tint={C.work} />
+            </View>
+            <View style={W.card}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                <Text style={W.gName}>Token trend</Text>
+                <Text style={W.muted}>Daily · {daysRange} days</Text>
+              </View>
+              {!days.length ? <Text style={W.mutedC}>Daily usage will appear here when tokens are recorded.</Text> : (
+                <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', height: 104, gap: 6 }}>
+                  {chartDays.map((d, i) => {
+                    const value = Number(d.tokens || 0);
+                    const h = value ? Math.max(5, Math.round(value / maxDay * 66)) : 3;
+                    return (
+                      <View key={d.day || i} style={{ flex: 1, alignItems: 'center', justifyContent: 'flex-end', height: '100%' }}>
+                        <Text style={{ color: C.muted, fontSize: 9, marginBottom: 4 }} numberOfLines={1}>{value ? value.toLocaleString() : '0'}</Text>
+                        <View style={{ width: '72%', maxWidth: 24, height: h, minHeight: 3, borderRadius: 6, backgroundColor: value ? C.primary : C.line }} />
+                        <Text style={{ color: C.muted, fontSize: 9, marginTop: 5 }}>{d.day || ''}</Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
+              {limit > 0 ? (
+                <View style={{ marginTop: 14 }}>
+                  <View style={{ height: 6, borderRadius: 4, backgroundColor: C.panel2, overflow: 'hidden' }}>
+                    <View style={{ width: Math.min(100, Math.round(total / limit * 100)) + '%', height: '100%', backgroundColor: C.primary, borderRadius: 4 }} />
+                  </View>
+                  <Text style={[W.muted, { marginTop: 5 }]}>{Math.min(100, Math.round(total / limit * 100))}% of weekly token limit</Text>
+                </View>
+              ) : null}
+            </View>
+            <Text style={W.section}>Top agents</Text>
+            {!agents.length ? <Text style={W.mutedC}>No agent usage in this period.</Text> : agents.slice(0, 5).map((b, i) => {
+              const tokens = Number(b.input_tokens || 0) + Number(b.output_tokens || 0);
+              return (
+                <View key={b.bot_id || i} style={W.grow}>
+                  <Text style={{ fontSize: 20 }}>{b.emoji || '🤖'}</Text>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={W.gName} numberOfLines={1}>{b.name || 'Agent'}</Text>
+                    <Text style={W.gSub}>{Number(b.turns || 0).toLocaleString()} turns · {tokens.toLocaleString()} tokens · {currency}{Number(costByAgent[b.bot_id] || 0).toFixed(2)} estimated</Text>
+                    {Number(b.daily_limit || 0) > 0 ? <Text style={[W.gSub,{color:Number(b.today_tokens||0)>=Number(b.daily_limit)?C.bad:C.muted}]}>Today {Number(b.today_tokens||0).toLocaleString()} / {Number(b.daily_limit).toLocaleString()} token budget</Text> : null}
+                  </View>
+                  <Text style={{ color: C.primary, fontSize: 12, fontWeight: '800' }}>{total ? Math.round(tokens / total * 100) : 0}%</Text>
+                </View>
+              );
+            })}
+            <Text style={W.section}>By model</Text>
+            {!models.length ? <Text style={W.mutedC}>No model usage in this period.</Text> : models.map((m, i) => {
+              const tokens = Number(m.input_tokens || 0) + Number(m.output_tokens || 0);
+              return (
+                <View key={(m.profile || '') + (m.model || i)} style={W.grow}>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={W.gName} numberOfLines={1}>{m.model || 'Unknown model'}</Text>
+                    <Text style={W.gSub}>{m.profile || 'Provider'} · {Number(m.input_tokens || 0).toLocaleString()} in · {Number(m.output_tokens || 0).toLocaleString()} out</Text>
+                  </View>
+                  <Text style={{ color: C.text, fontSize: 12, fontWeight: '700' }}>{tokens.toLocaleString()}</Text>
+                </View>
+              );
+            })}
+            <Text style={W.section}>By provider</Text>
+            {!providers.length ? <Text style={W.mutedC}>No provider usage in this period.</Text> : providers.map((p, i) => <View key={p.profile || i} style={W.grow}><View style={{ flex: 1 }}><Text style={W.gName}>{p.profile || 'Provider'}</Text><Text style={W.gSub}>{Number(p.calls || 0).toLocaleString()} calls · {Number(p.input_tokens || 0).toLocaleString()} input · {Number(p.output_tokens || 0).toLocaleString()} output</Text></View></View>)}
+            <View style={[W.museCard, { padding: 12, marginTop: 10 }]}><Text style={{ color: C.text, fontWeight: '800' }}>About cost figures</Text><Text style={[W.museSub, { marginTop: 4 }]}>Costs are estimates calculated from configured model prices. Unpriced models are excluded and listed by the server; provider invoices may differ.</Text>{us.cost_estimate && us.cost_estimate.unpriced && us.cost_estimate.unpriced.length ? <Text style={[W.museSub, { color: C.warn, marginTop: 5 }]}>No price configured: {us.cost_estimate.unpriced.join(', ')}</Text> : null}</View>
           </>
         )}
       </ScrollView>
@@ -1679,9 +2377,9 @@ export function SearchPalette({ onClose, onOpenBot, onOpenThread, onGoView }) {
       const s = q.trim();
       if (!s) { setRes(null); return; }
       try {
-        const d = await api('/api/palette?q=' + encodeURIComponent(s) + '&limit=8');
-        setRes(d);
-      } catch (e) { setRes({ error: String(e.message || e) }); }
+        const d = await api('/api/search/global?q=' + encodeURIComponent(s) + '&limit=8');
+        setRes({ results: d.results || [] });
+      } catch (e) { setRes({ error: String(e.message || e), results: [] }); }
     }, 180);
     return () => clearTimeout(t);
   }, [q]);
@@ -1702,6 +2400,13 @@ export function SearchPalette({ onClose, onOpenBot, onOpenThread, onGoView }) {
       {rows}
     </View>
   );
+  const openResult = (r) => {
+    onClose();
+    if (r.type === 'agent' && onOpenBot) return onOpenBot({ id: r.bot_id || r.id, name: r.title, job: r.snippet });
+    if (['message', 'conversation'].includes(r.type) && r.thread_id && onOpenThread) return onOpenThread(r.thread_id, r.title, r.bot_id);
+    const dest = { file: 'files', workspace_file: 'files', goal: 'goals', task: 'routines', activity: 'actionlog', memory: 'memory', skill: 'skills' }[r.type];
+    if (dest && onGoView) return onGoView(dest);
+  };
   return (
     <Modal transparent visible onRequestClose={onClose} animationType="fade">
       <View style={{ flex: 1, backgroundColor: 'rgba(17,17,17,.32)' }}>
@@ -1724,40 +2429,15 @@ export function SearchPalette({ onClose, onOpenBot, onOpenThread, onGoView }) {
               <View style={{ padding: 16 }}><ActivityIndicator /></View>
             ) : (
               <>
-                {sec('Bots', (res.bots || []).map(botRow))}
-                {sec('Group chats', (res.groups || []).map((g) => (
-                  <Pressable key={'g' + g.id} onPress={() => { onClose(); onOpenThread(g.thread_id || g.id, g.name, null); }} style={[W.tabRow, { paddingVertical: 9, paddingHorizontal: 16 }]}>
-                    <Text style={{ fontSize: 18, width: 34, textAlign: 'center' }}>👥</Text>
-                    <Text style={{ color: C.text, flex: 1, fontWeight: '600' }} numberOfLines={1}>{g.name}</Text>
-                  </Pressable>
-                )))}
-                {sec('Messages', (res.messages || []).map((m) => (
-                  <Pressable key={'m' + (m.thread_id || m.id)} onPress={() => { onClose(); onOpenThread(m.thread_id, m.where || m.title || 'Chat', m.bot_id); }} style={[W.tabRow, { paddingVertical: 9, paddingHorizontal: 16 }]}>
-                    <Text style={{ fontSize: 16, width: 34, textAlign: 'center' }}>💬</Text>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={{ color: C.text, fontWeight: '600', fontSize: 13.5 }} numberOfLines={1}>{m.where || m.title}</Text>
-                      <Text style={W.gSub} numberOfLines={1}>{m.payload || m.snippet}</Text>
-                    </View>
-                  </Pressable>
-                )))}
-                {sec('Files', (res.files || []).map((f) => (
-                  <Pressable key={'f' + f.path} onPress={() => { onClose(); onGoView('files'); }} style={[W.tabRow, { paddingVertical: 9, paddingHorizontal: 16 }]}>
-                    <Text style={{ fontSize: 16, width: 34, textAlign: 'center' }}>{f.dir ? '📁' : '📄'}</Text>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={{ color: C.text, fontWeight: '600', fontSize: 13.5 }} numberOfLines={1}>{f.name}</Text>
-                      <Text style={W.gSub} numberOfLines={1}>{f.path}</Text>
-                    </View>
-                  </Pressable>
-                )))}
-                {sec('Routines', (res.routines || []).map((r) => (
-                  <Pressable key={'r' + r.id} onPress={() => { onClose(); onGoView('routines'); }} style={[W.tabRow, { paddingVertical: 9, paddingHorizontal: 16 }]}>
-                    <Text style={{ fontSize: 16, width: 34, textAlign: 'center' }}>🔁</Text>
-                    <Text style={{ color: C.text, flex: 1, fontWeight: '600' }} numberOfLines={1}>{r.name}</Text>
-                  </Pressable>
-                )))}
-                {!res.error && !res.bots && !res.groups && !res.messages && !res.files && !res.routines ? (
-                  <Text style={W.mutedC}>Nothing matches "{q}".</Text>
-                ) : null}
+                {(res.results || []).map((r, i) => <Pressable key={r.type + ':' + r.id + ':' + i} onPress={() => openResult(r)} style={[W.tabRow, { paddingVertical: 9, paddingHorizontal: 16 }]}>
+                  <Icon name={r.type === 'agent' ? 'bots' : ['message', 'conversation'].includes(r.type) ? 'message' : r.type === 'file' || r.type === 'workspace_file' ? 'file' : 'search'} size={17} color={C.muted} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={{ color: C.text, fontWeight: '700', fontSize: 13.5 }} numberOfLines={1}>{r.title}</Text>
+                    <Text style={W.gSub} numberOfLines={1}>{r.type}{r.bot_name ? ' · ' + r.bot_name : ''}{r.snippet ? ' · ' + r.snippet : ''}</Text>
+                  </View>
+                  <Icon name="chevron" size={14} color={C.muted} />
+                </Pressable>)}
+                {!res.error && !(res.results || []).length ? <Text style={W.mutedC}>No matching workspace results.</Text> : null}
               </>
             )}
           </ScrollView>
@@ -1844,7 +2524,7 @@ export function PlanScreen({ me: meProp, onUpgrade }) {
 }
 
 // ---------------------------------------------------------------- admin: stats
-export function AdminStatsScreen({ stats, onRefresh }) {
+export function AdminStatsScreen({ stats, onRefresh, onOpenEngineering }) {
   const [d, setD] = useState(stats || null);
   const [loading, setLoading] = useState(!d);
   useEffect(() => { (async () => {
@@ -1881,6 +2561,14 @@ export function AdminStatsScreen({ stats, onRefresh }) {
               <Pressable onPress={runCheck} style={[W.card, { padding: 14, marginBottom: 10 }]}>
                 <Text style={{ color: C.ok, fontWeight: '700' }}>Check for app update</Text>
               </Pressable>
+              <Pressable onPress={onOpenEngineering} style={[W.card, { padding: 14, marginBottom: 10, flexDirection: 'row', alignItems: 'center', gap: 12 }]}>
+                <Icon name="tools" size={22} color={C.primary} />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>Admin Engineering Bot</Text>
+                  <Text style={W.gSub}>Create an isolated coding workspace and open its chat</Text>
+                </View>
+                <Icon name="chevron" size={18} color={C.muted} />
+              </Pressable>
             </>
           )}
         </View>
@@ -1888,6 +2576,102 @@ export function AdminStatsScreen({ stats, onRefresh }) {
     </View>
   );
   function runCheck() { onRefresh && onRefresh(); }
+}
+
+// ---------------------------------------------------------------- admin: engineering agent setup
+export function AdminEngineeringScreen({ onOpenBot }) {
+  const [data, setData] = useState(null);
+  const [machineId, setMachineId] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [error, setError] = useState('');
+  const load = async () => {
+    setLoading(true); setError('');
+    try { const next = await api('/api/admin/engineering'); setData(next); setMachineId(next?.deployment?.machine_id || ''); }
+    catch (e) { setError(String(e.message || e)); }
+    finally { setLoading(false); }
+  };
+  const saveConfig = async () => {
+    if (savingConfig) return;
+    setSavingConfig(true); setError('');
+    try { setData(await api('/api/admin/engineering/config', { method: 'PUT', body: JSON.stringify({ machine_id: machineId.trim() }) })); }
+    catch (e) { setError(String(e.message || e)); }
+    finally { setSavingConfig(false); }
+  };
+  useEffect(() => { load(); }, []);
+  const openEngineer = async () => {
+    if (creating) return;
+    setCreating(true); setError('');
+    try {
+      const result = await api('/api/admin/engineering/bot', { method: 'POST', body: '{}' });
+      if (result && result.bot && onOpenBot) onOpenBot(result.bot);
+      else setError('The server did not return the Engineering Bot.');
+    } catch (e) { setError(String(e.message || e)); }
+    finally { setCreating(false); }
+  };
+  return (
+    <View style={W.screen}>
+      <WebTopBar title="Admin · engineering" showBack conn={false} account="admin" onAvatar={() => {}} />
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 32, gap: 12 }} showsVerticalScrollIndicator={false}>
+        <View style={[W.card, { padding: 16, gap: 8 }]}>
+          <Text style={{ color: C.text, fontSize: 18, fontWeight: '900' }}>Fix ZerotheBot with an engineering agent</Text>
+          <Text style={W.gSub}>The Admin Engineer works in a private copy of the source. It can inspect files, make edits, run a short list of isolated checks, and show you the diff in chat.</Text>
+          <Text style={W.gSub}>It cannot use the shared computer or other users’ integrations. Release builds are separate and always ask for your approval.</Text>
+          {loading ? <ActivityIndicator style={{ marginVertical: 8 }} /> : (
+            <>
+              <View style={{ padding: 12, borderRadius: 12, backgroundColor: data?.source?.available ? C.okSoft : C.warnSoft }}>
+                <Text style={{ color: C.text, fontWeight: '800', fontSize: 12 }}>Source checkout</Text>
+                <Text style={W.gSub}>{data?.source?.available ? `${data.source.root_name || 'ZerotheBot'} · private copy per task` : (data?.source?.reason || 'Unavailable')}</Text>
+              </View>
+              <View style={{ padding: 12, borderRadius: 12, backgroundColor: data?.source?.sandbox_available ? C.okSoft : C.warnSoft }}>
+                <Text style={{ color: C.text, fontWeight: '800', fontSize: 12 }}>Isolated checks</Text>
+                <Text style={W.gSub}>{data?.source?.sandbox_available ? 'Available · Python compile, backend tests, Android JS bundle' : (data?.source?.sandbox_reason || 'Sandbox unavailable; checks will fail closed')}</Text>
+              </View>
+              <Pressable disabled={!data?.source?.available || creating} onPress={openEngineer} style={[W.wideBlack, { marginTop: 4, opacity: !data?.source?.available || creating ? 0.55 : 1 }]}>
+                <Text style={{ color: '#fff', fontWeight: '800', textAlign: 'center' }}>{creating ? 'Opening…' : data?.bot ? 'Open Admin Engineer chat' : 'Create Admin Engineer'}</Text>
+              </Pressable>
+            </>
+          )}
+          {error ? <Text style={{ color: C.bad, fontSize: 12 }}>{error}</Text> : null}
+        </View>
+        <View style={[W.card, { padding: 16, gap: 9 }]}>
+          <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>InstaBox release target</Text>
+          <Text style={W.gSub}>Use the running ZerotheBot InstaBox build/service machine. Its ID can be detected from the current Android build configuration. The API key stays in the server’s encrypted connector vault.</Text>
+          <TextInput value={machineId} onChangeText={setMachineId} autoCapitalize="none" autoCorrect={false}
+            placeholder="m_…" placeholderTextColor={C.faint}
+            style={{ minHeight: 44, borderWidth: 1, borderColor: C.line, borderRadius: 12, backgroundColor: C.panel, color: C.text, paddingHorizontal: 12, fontSize: 13 }} />
+          <Text style={W.gSub}>{data?.deployment?.configured ? 'Deployment is configured · every release still asks you to approve.' : 'Deployment is not configured yet.'}</Text>
+          <Pressable onPress={saveConfig} disabled={savingConfig} style={[W.pillBtn, { alignItems: 'center', opacity: savingConfig ? 0.55 : 1 }]}>
+            <Text style={{ color: C.primary, fontWeight: '800' }}>{savingConfig ? 'Saving…' : 'Save release target'}</Text>
+          </Pressable>
+        </View>
+        <View style={[W.card, { padding: 16, gap: 8 }]}>
+          <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>Recent engineering tasks</Text>
+          {!data?.tasks?.length ? <Text style={W.gSub}>No workspaces yet.</Text> : data.tasks.map((task) => (
+            <View key={task.id} style={{ paddingVertical: 8, borderTopWidth: 1, borderColor: C.line }}>
+              <Text style={{ color: C.text, fontWeight: '700', fontSize: 12 }}>{task.title}</Text>
+              <Text style={W.gSub}>{task.status} · {task.last_check ? `${task.last_check}: ${task.last_check_status}` : 'checks not run'}</Text>
+            </View>
+          ))}
+        </View>
+        <View style={[W.card, { padding: 16, gap: 8 }]}>
+          <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>Release receipts</Text>
+          {!data?.releases?.length ? <Text style={W.gSub}>Published releases will show their exact files, check result, APK hash, and link here.</Text> : data.releases.map((release) => (
+            <View key={release.id} style={{ paddingVertical: 9, borderTopWidth: 1, borderColor: C.line, gap: 3 }}>
+              <Text style={{ color: C.text, fontWeight: '700', fontSize: 12 }}>{new Date((release.created_at || 0) * 1000).toLocaleString()} · {release.status}</Text>
+              <Text style={W.gSub}>{(release.files || []).length} changed files · {release.check_id || 'no check'}: {release.check_status || 'unknown'} · restart {release.backend_restart || 'unknown'}</Text>
+              <Text style={W.gSub} numberOfLines={1}>SHA-256 · {release.apk_sha256 || 'not returned'}</Text>
+              <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap' }}>
+                {!!release.apk_url && <Pressable onPress={() => Linking.openURL(release.apk_url).catch(() => Alert.alert('Could not open APK link'))} style={[W.pillBtn, { alignSelf: 'flex-start', marginTop: 3 }]}><Text style={W.pillBtnT}>Download this APK</Text></Pressable>}
+                {!!release.bundle_url && <Pressable onPress={() => { const { base, token } = conf(); Linking.openURL(base + release.bundle_url + '?token=' + encodeURIComponent(token)).catch(() => Alert.alert('Could not open review bundle')); }} style={[W.pillBtn, { alignSelf: 'flex-start', marginTop: 3 }]}><Text style={W.pillBtnT}>Download source and report</Text></Pressable>}
+              </View>
+            </View>
+          ))}
+        </View>
+      </ScrollView>
+    </View>
+  );
 }
 
 // ---------------------------------------------------------------- admin: users list
@@ -2114,6 +2898,7 @@ export function ApprovalCenterView({ conn, account, onAvatar, onOpenThread }) {
   };
 
   const priceText = (item) => {
+    if (item.category === 'access') return '';
     const c = item.currency || '$';
     const p = item.price || '';
     return p ? c + ' ' + p : (c === '$' ? 'Price not shown' : '');
@@ -2127,7 +2912,7 @@ export function ApprovalCenterView({ conn, account, onAvatar, onOpenThread }) {
           {loading ? <View style={{ padding: 20 }}><ActivityIndicator /></View> :
             items.length === 0 ? (
               <View style={[W.card, { alignItems: 'center', padding: 30 }]}>
-                <Text style={{ fontSize: 40 }}>✅</Text>
+                <Icon name="check" size={38} color={C.ok} width={2.6} />
                 <Text style={{ color: C.text, fontWeight: '700', marginTop: 10 }}>All caught up</Text>
                 <Text style={W.gSub} textAlign='center'>No actions waiting for your approval.</Text>
               </View>
@@ -2138,7 +2923,7 @@ export function ApprovalCenterView({ conn, account, onAvatar, onOpenThread }) {
                     <Image source={{ uri: item.image_url }} style={{ width: 70, height: 70, borderRadius: 10 }} />
                   ) : (
                     <View style={{ width: 70, height: 70, borderRadius: 10, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
-                      <Text style={{ fontSize: 28 }}>🤖</Text>
+                      <Icon name="robot" size={28} color={C.muted} />
                     </View>
                   )}
                   <View style={{ flex: 1, minWidth: 0 }}>
@@ -2149,9 +2934,8 @@ export function ApprovalCenterView({ conn, account, onAvatar, onOpenThread }) {
                       {item.merchant ? <Text style={{ color: C.muted, fontSize: 11, fontWeight: '600' }}>{item.merchant}</Text> : null}
                       <Text style={{ color: C.muted, fontSize: 11 }}>{item.action || item.category}</Text>
                     </View>
-                    <Text style={{ color: priceText(item).includes('not') ? C.muted : C.ok, fontWeight: '800', fontSize: 16, marginTop: 6 }}>
-                      {priceText(item)}
-                    </Text>
+                    {item.category === 'access' && (item.resources || []).length > 1 ? <Text style={{ color: C.muted, fontSize: 11, marginTop: 5 }} numberOfLines={2}>{item.resources.map((r) => r.title || r.resource).join(' · ')}</Text> : null}
+                    {!!priceText(item) && <Text style={{ color: priceText(item).includes('not') ? C.muted : C.ok, fontWeight: '800', fontSize: 16, marginTop: 6 }}>{priceText(item)}</Text>}
                   </View>
                   <View style={{ gap: 8 }}>
                     <Pressable onPress={() => decide(item, false)} disabled={deciding[item.id]}
@@ -2160,12 +2944,19 @@ export function ApprovalCenterView({ conn, account, onAvatar, onOpenThread }) {
                         {deciding[item.id] ? '…' : 'Deny'}
                       </Text>
                     </Pressable>
-                    <Pressable onPress={() => decide(item, true)} disabled={deciding[item.id]}
-                      style={[W.wideBlack, { paddingHorizontal: 16, paddingVertical: 8, minWidth: 70 }]}>
-                      <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>
-                        {deciding[item.id] ? '…' : 'Allow'}
-                      </Text>
-                    </Pressable>
+                    {item.category === 'access' && (item.resources || []).length > 1 ? (
+                      <Pressable onPress={() => onOpenThread && onOpenThread(item.thread_id, item.bot_name + ' · access request', item.bot_id)}
+                        style={[W.wideBlack, { paddingHorizontal: 12, paddingVertical: 8, minWidth: 80 }]}>
+                        <Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>Choose in chat</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable onPress={() => decide(item, true)} disabled={deciding[item.id]}
+                        style={[W.wideBlack, { paddingHorizontal: 16, paddingVertical: 8, minWidth: 70 }]}>
+                        <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>
+                          {deciding[item.id] ? '…' : 'Allow once'}
+                        </Text>
+                      </Pressable>
+                    )}
                   </View>
                 </Pressable>
               ))
@@ -2182,7 +2973,7 @@ export function MuseProfileView({ conn, account, onAvatar, onGoView }) {
     <View style={W.screen}>
       <View style={W.museHeader}>
         <View style={W.museAvatar}>
-          <Text style={W.museAvatarT}>🤖</Text>
+          <Icon name="robot" size={22} color={C.muted} />
         </View>
         <Text style={W.museName}>Muse</Text>
         <View style={W.museStatus}>
@@ -2190,10 +2981,10 @@ export function MuseProfileView({ conn, account, onAvatar, onGoView }) {
           <Text>Connected</Text>
         </View>
         <View style={W.museActionRow}>
-          <Pressable style={W.museActionBtn}><Text style={W.museActionIcon}>☰</Text><Text style={W.museActionT}>All</Text></Pressable>
-          <Pressable style={W.museActionBtn}><Text style={W.museActionIcon}>🛡</Text><Text style={W.museActionT}>Protect</Text></Pressable>
-          <Pressable style={W.museActionBtn}><Text style={W.museActionIcon}>⏱</Text><Text style={W.museActionT}>History</Text></Pressable>
-          <Pressable style={W.museActionBtn}><Text style={W.museActionIcon}>👆</Text><Text style={W.museActionT}>ID</Text></Pressable>
+          <Pressable style={W.museActionBtn}><Icon name="tools" size={17} color={C.text} /><Text style={W.museActionT}>All</Text></Pressable>
+          <Pressable style={W.museActionBtn}><Icon name="shield" size={17} color={C.text} /><Text style={W.museActionT}>Protect</Text></Pressable>
+          <Pressable style={W.museActionBtn}><Icon name="routines" size={17} color={C.text} /><Text style={W.museActionT}>History</Text></Pressable>
+          <Pressable style={W.museActionBtn}><Icon name="info" size={17} color={C.text} /><Text style={W.museActionT}>ID</Text></Pressable>
         </View>
       </View>
       <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 2 }} showsVerticalScrollIndicator={false}>
@@ -2204,7 +2995,7 @@ export function MuseProfileView({ conn, account, onAvatar, onGoView }) {
           </View>
           <View style={[W.museCard, { flexDirection: 'row', gap: 12, padding: 14 }]}>
             <View style={{ width: 48, height: 48, borderRadius: 12, backgroundColor: '#f6f9ff', alignItems: 'center', justifyContent: 'center' }}>
-              <Text style={{ fontSize: 22 }}>📧</Text>
+              <Icon name="mail" size={22} color={C.primary} />
             </View>
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={W.museTitle}>Allow Muse to send emails in Gmail?</Text>
@@ -2223,7 +3014,7 @@ export function MuseProfileView({ conn, account, onAvatar, onGoView }) {
             <Text style={W.museSection}>Approvals history</Text>
             <View style={[W.museCard, { padding: 0 }]}>
               <View style={[W.museHistoryItem, { borderBottomWidth: 0 }]}>
-                <View style={W.museHistoryIcon}>🛒</View>
+                <View style={W.museHistoryIcon}><Icon name="cart" size={19} color={C.primary} /></View>
                 <View style={W.museHistoryText}>
                   <Text style={W.museHistoryTitle}>Create a spend request</Text>
                   <Text style={W.museHistorySub}>To buy new headcovers for $56.00 at Dor…</Text>
@@ -2231,7 +3022,7 @@ export function MuseProfileView({ conn, account, onAvatar, onGoView }) {
                 <Text style={W.museHistoryRight}>Allowed for this task · 3:34pm</Text>
               </View>
               <View style={W.museHistoryItem}>
-                <View style={W.museHistoryIcon}>📸</View>
+                <View style={W.museHistoryIcon}><Icon name="camera" size={19} color={C.primary} /></View>
                 <View style={W.museHistoryText}>
                   <Text style={W.museHistoryTitle}>Post to Instagram</Text>
                   <Text style={W.museHistorySub}>Share 3 photos as a post to your account</Text>
@@ -2251,12 +3042,88 @@ export function MuseProfileView({ conn, account, onAvatar, onGoView }) {
 // the vendor's sign-in in the system browser; the server deep-links back to
 // zerothebot://plugins/... once the grant is done.
 const CONNECTOR_ICONS = {
-  gmail: '📧', gcal: '📅', google_calendar: '📅', calendar: '📅',
-  healthex: '💊', opentable: '🍽', facebook: '👥', instagram: '📸',
-  peloton: '🚲', plaid: '🏦', function: '🩺',
+  gmail: 'gmail', google_calendar: 'googlecalendar', gcal: 'googlecalendar',
+  gdocs: 'googledocs', gdrive: 'googledrive', slack: 'slack', notion: 'notion', linear: 'linear',
+  'google-calendar': 'googlecalendar', 'google-drive': 'googledrive', 'google-analytics': 'googleanalytics',
+  jira: 'jira', github: 'github', 'atlassian-rovo': 'atlassian', 'monday-com': 'mondaydotcom',
+  'next-js': 'nextdotjs', 'microsoft-learn-docs': 'microsoft', 'microsoft-work-iq-outlook-teams-m365': 'microsoft',
 };
-function connectorIcon(p) {
-  return CONNECTOR_ICONS[String(p.id || '').toLowerCase()] || (p.oauth ? '🔗' : '🧩');
+const DIRECTORY_PROVIDER_ALIASES = {
+  'google mail': ['gmail'], 'gmail': ['gmail'], 'google calendar': ['google_calendar', 'gcal'],
+  'google drive': ['gdrive'], 'google docs': ['gdocs'], 'google sheets': ['gdocs'],
+  'google workspace': ['gmail', 'google_calendar', 'gdrive', 'gdocs'],
+  'microsoft teams': ['teams'], 'teams': ['teams'], 'microsoft outlook': ['outlook'],
+  'hubspot crm': ['hubspot'], 'salesforce crm': ['salesforce'], 'quickbooks online': ['quickbooks'],
+  'xero accounting': ['xero'], 'zoom meetings': ['zoom'], 'whatsapp business': ['whatsapp'],
+};
+function directoryKey(value) { return String(value || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+const PROVIDER_ALIASES = {
+  googlemail: 'gmail', googlegmail: 'gmail', googlecalendar: 'googlecalendar',
+  googledrive: 'googledrive', googledocs: 'googledocs', microsoftteams: 'teams',
+  microsoftoutlook: 'outlook', whatsappbusiness: 'whatsapp', xeroaccounting: 'xero',
+  quickbooksonline: 'quickbooks', salesforcecrm: 'salesforce', jira: 'atlassian',
+  jiraconfluence: 'atlassian',
+};
+function providerKey(value) {
+  const k = directoryKey(value);
+  return PROVIDER_ALIASES[k] || k;
+}
+function isVerifiedDirectoryMcp(entry) {
+  const registry = (entry && entry.registry) || {};
+  return registry.verified === 'vendor-docs'
+    || (registry.verified_registry === true && registry.verified_vendor_server === true);
+}
+// Connection status proven by a real MCP handshake, keyed "<catalog-kind>:<id>".
+const LIVE_ENTRIES = (ConnectorLive && ConnectorLive.entries) || {};
+function liveEntry(kind, entry, entries = LIVE_ENTRIES) {
+  const bucket = kind === 'mcp' ? 'mcps' : kind;
+  return entries[bucket + ':' + String((entry && entry.id) || '')] || null;
+}
+function liveLabel(live) {
+  if (!live) return '';
+  if (live.status === 'ready') return 'Ready' + (live.tools ? ' · ' + live.tools + ' tools' : '');
+  if (live.status === 'needs_auth') return 'Sign-in required';
+  if (live.status === 'needs_credentials') return 'Credential required';
+  if (live.status === 'blocked') return 'Blocked · not the publisher';
+  if (live.status === 'dead') return 'Unavailable';
+  return '';
+}
+function liveCountsFor(kind, entries = LIVE_ENTRIES) {
+  const k = kind === 'mcp' ? 'mcps' : kind;
+  const by = entries === LIVE_ENTRIES ? ((ConnectorLive && ConnectorLive.by_kind && ConnectorLive.by_kind[k]) || null) : null;
+  if (by) return by;
+  const out = {};
+  Object.keys(entries).forEach((key) => {
+    if (!key.startsWith(k + ':')) return;
+    const s = (entries[key] && entries[key].status) || 'no_endpoint';
+    out[s] = (out[s] || 0) + 1;
+  });
+  return out;
+}
+function liveSummary(kind, entries = LIVE_ENTRIES) {
+  const c = liveCountsFor(kind, entries);
+  const parts = [];
+  if (c.ready) parts.push(c.ready + ' ready');
+  if (c.needs_auth) parts.push(c.needs_auth + ' sign-in');
+  if (c.needs_credentials) parts.push(c.needs_credentials + ' need credentials');
+  if (c.blocked) parts.push(c.blocked + ' blocked');
+  return parts.join(' · ');
+}
+function findDirectoryConnector(entry, plugins) {
+  const names = [entry && entry.name, ...(DIRECTORY_PROVIDER_ALIASES[String(entry && entry.name || '').toLowerCase()] || [])];
+  const keys = new Set(names.map(directoryKey).filter(Boolean));
+  return (plugins || []).find((p) => keys.has(directoryKey(p.id)) || keys.has(directoryKey(p.name))) || null;
+}
+function ConnectorIcon({ plugin, size = 19 }) {
+  const id = String(plugin && plugin.id || '').toLowerCase();
+  const brand = BrandIcons[CONNECTOR_ICONS[id] || id];
+  if (!brand) {
+    // Do not invent a logo from the provider name. Unknown providers remain
+    // usable only when their endpoint/auth contract is verified, and use a
+    // neutral connector glyph until an official brand asset is available.
+    return <View style={{ width: size + 12, height: size + 12, borderRadius: (size + 12) / 3, alignItems: 'center', justifyContent: 'center', backgroundColor: C.panel2 }}><Icon name="plug" size={size * .8} color={C.muted} /></View>;
+  }
+  return <Svg width={size} height={size} viewBox="0 0 24 24">{brand.paths.map((d, i) => <Path key={i} d={d} fill={brand.color} />)}</Svg>;
 }
 function mcpDot(status) {
   if (status === 'connected') return C.ok;
@@ -2265,8 +3132,44 @@ function mcpDot(status) {
   return C.warn;
 }
 
+// Curated from vendor documentation. These are configuration starters, not claims
+// that credentials or provider-side permissions have already been granted.
+// Verified 2026-11 against each vendor's own docs (no third-party proxies).
+const MCP_STARTERS = [
+  { name: 'Microsoft Learn', transport: 'Streamable HTTP', auth: 'No sign-in needed — public docs service', noauth: true, url: 'https://learn.microsoft.com/api/mcp', docs: 'https://learn.microsoft.com/en-us/training/support/mcp', config: null },
+  { name: 'Cloudinary', transport: 'Streamable HTTP', auth: 'OAuth sign-in (or API-key headers)', oauth: true, url: 'https://asset-management.mcp.cloudinary.com/mcp', docs: 'https://cloudinary.com/documentation/cloudinary_llm_mcp', config: null },
+  { name: 'Replicate', transport: 'Streamable HTTP', auth: 'Sign-in supplies your Replicate API token', oauth: true, url: 'https://mcp.replicate.com', docs: 'https://replicate.com/docs/reference/mcp', config: null },
+  { name: 'LaunchDarkly', transport: 'Streamable HTTP', auth: 'OAuth sign-in (2h tokens, re-auth ~90 days)', oauth: true, url: 'https://mcp.launchdarkly.com/mcp', docs: 'https://launchdarkly.com/docs/home/getting-started/mcp-hosted.md', config: null },
+  { name: 'Jam', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.jam.dev/mcp', docs: 'https://jam.dev/docs/jam-mcp', config: null },
+  { name: 'Buildkite', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.buildkite.com/mcp', docs: 'https://buildkite.com/docs/apis/mcp-servers', config: null },
+  { name: 'Netlify', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.netlify.com/mcp', docs: 'https://docs.netlify.com/build/zaraz/configure/mcp', config: null },
+  { name: 'Expo (EAS)', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.expo.dev/mcp', docs: 'https://docs.expo.dev/mcp/', config: null },
+  { name: 'Prisma', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.prisma.io/mcp', docs: 'https://www.prisma.io/docs/postgres/mcp', config: null },
+  { name: 'PlanetScale', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.pscale.dev/mcp/planetscale', docs: 'https://planetscale.com/docs/mcp', config: null },
+  { name: 'Sanity', transport: 'Streamable HTTP', auth: 'OAuth sign-in or Bearer token', oauth: true, url: 'https://mcp.sanity.io', docs: 'https://www.sanity.io/docs/mcp', config: null },
+  { name: 'Upstash', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.upstash.com/mcp', docs: 'https://upstash.com/docs/index/mcp', config: null },
+  { name: 'Asana', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.asana.com/v2/mcp', docs: 'https://developers.asana.com/docs/asana-mcp', config: null },
+  { name: 'Trello (Atlassian)', transport: 'Streamable HTTP', auth: 'OAuth sign-in', oauth: true, url: 'https://mcp.trello.com/v1/mcp', docs: 'https://developer.atlassian.com/cloud/trello/mcp/', config: null },
+  { name: 'Twilio', transport: 'Streamable HTTP', auth: 'OAuth sign-in or API key', url: 'https://mcp.twilio.com/mcp', oauth: true, docs: 'https://www.twilio.com/docs/mcp', config: null },
+  { name: 'Plaid Dashboard', transport: 'Streamable HTTP', auth: 'Bearer dashboard/API token', url: 'https://api.dashboard.plaid.com/mcp/', oauth: false, docs: 'https://plaid.com/docs/mcp-dashboard/', config: null },
+  { name: 'Cloudflare', transport: 'Streamable HTTP', auth: 'OAuth sign-in, or a scoped API token', oauth: true, url: 'https://mcp.cloudflare.com/mcp', docs: 'https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/', config: { mcpServers: { cloudflare: { url: 'https://mcp.cloudflare.com/mcp', headers: { Authorization: 'Bearer YOUR_CLOUDFLARE_API_TOKEN' } } } } },
+  { name: 'Webflow', transport: 'Streamable HTTP', auth: 'Webflow OAuth sign-in', oauth: true, url: 'https://mcp.webflow.com/mcp', docs: 'https://developers.webflow.com/mcp/reference/getting-started', config: null },
+  { name: 'Google Analytics', transport: 'Local stdio', auth: 'Google ADC or service-account credentials on the backend', url: '', docs: 'https://developers.google.com/analytics/devguides/MCP', config: { mcpServers: { 'google-analytics': { command: 'uvx', args: ['--from', 'analytics-mcp', 'google-analytics-mcp'], env: { GOOGLE_APPLICATION_CREDENTIALS: '/absolute/path/on/backend/credentials.json', GOOGLE_CLOUD_PROJECT: 'YOUR_PROJECT_ID' } } } } },
+  { name: 'Google Notebook', transport: 'Streamable HTTP', auth: 'Google OAuth access token with the notebook scope + project ID', url: 'https://notebook.googleapis.com/mcp', docs: 'https://developers.google.com/notebook/docs/mcp', config: { mcpServers: { 'google-notebook': { url: 'https://notebook.googleapis.com/mcp', headers: { Authorization: 'Bearer YOUR_GOOGLE_NOTEBOOK_ACCESS_TOKEN', 'x-goog-user-project': 'YOUR_PROJECT_ID' } } } } },
+  // Vendors that (per their docs) currently ship a local server only — config JSON,
+  // run on your backend; the process capability already exists there (stdio transport).
+  { name: 'Firebase', transport: 'Local stdio', auth: 'Firebase CLI login on the backend', url: '', docs: 'https://firebase.google.com/docs/ai-assistance/mcp-server', config: { mcpServers: { firebase: { command: 'npx', args: ['-y', 'firebase-tools@latest', 'mcp'], env: {} } } } },
+  { name: 'Snyk', transport: 'Local stdio', auth: 'Snyk CLI login or SNYK_TOKEN on the backend', url: '', docs: 'https://docs.snyk.io/agent-security/agentic-security-with-snyk-studio/getting-started-with-snyk-studio', config: { mcpServers: { snyk: { command: 'snyk', args: ['mcp'], env: { SNYK_TOKEN: 'YOUR_SNYK_TOKEN' } } } } },
+  { name: 'Convex', transport: 'Local stdio', auth: 'Convex CLI session on the backend', url: '', docs: 'https://docs.convex.dev/ai/convex-mcp-server', config: { mcpServers: { convex: { command: 'npx', args: ['-y', 'convex@latest', 'mcp', 'start'], env: {} } } } },
+  { name: 'GitGuardian', transport: 'Local stdio', auth: 'GitGuardian API key (env) on the backend', url: '', docs: 'https://docs.gitguardian.com/ggmcp-docs/overview', config: { mcpServers: { gitguardian: { command: 'uvx', args: ['--from', 'git+https://github.com/GitGuardian/gg-mcp.git', 'developer-mcp-server'], env: { GITGUARDIAN_API_KEY: 'YOUR_GG_KEY' } } } } },
+];
+
 export function ConnectorsView({ conn, account, onAvatar }) {
+  const [connectorTab, setConnectorTab] = useState('apps');
   const [plugins, setPlugins] = useState([]);
+  const [catalog, setCatalog] = useState([]);
+  const [installAllowed, setInstallAllowed] = useState(false);
+  const [liveStatuses, setLiveStatuses] = useState(LIVE_ENTRIES);
   const [mcps, setMcps] = useState([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
@@ -2278,27 +3181,67 @@ export function ConnectorsView({ conn, account, onAvatar }) {
   const [mcpAdd, setMcpAdd] = useState(false);
   const [mcpJson, setMcpJson] = useState('');
   const [mcpBusy, setMcpBusy] = useState(false);
+  const [customSource, setCustomSource] = useState('');
+  const [directoryCategory, setDirectoryCategory] = useState('All');
+  const [directoryLimit, setDirectoryLimit] = useState(36);
+  const [registryResults, setRegistryResults] = useState([]);
+  const [registryQuery, setRegistryQuery] = useState('');
+  const [registryOpen, setRegistryOpen] = useState(false);
+  const [authEntry, setAuthEntry] = useState(null);
+  const [authHeaderName, setAuthHeaderName] = useState('Authorization');
+  const [authHeaderValue, setAuthHeaderValue] = useState('');
 
+  const refreshRef = useRef(false);
   const refresh = useCallback(async () => {
+    // One refresh at a time: the public tunnel is slow and a second pass would
+    // queue behind the first, making the screen look frozen.
+    if (refreshRef.current) return;
+    refreshRef.current = true;
     try {
-      const pl = await pluginsList();
-      setPlugins((pl && pl.plugins) || []);
-      setErr('');
-    } catch (e) {
-      setErr(String(e.message || e));
+      // The plugin list is the screen's primary content. Show it as soon as it
+      // lands instead of waiting for the MCP/live-status calls underneath.
+      try {
+        const pl = await pluginsList();
+        setPlugins((pl && pl.plugins) || []);
+        setCatalog((pl && pl.catalog) || []);
+        setInstallAllowed(!!(pl && pl.install_allowed));
+        setErr('');
+      } catch (e) {
+        setErr(String(e.message || e));
+      } finally {
+        setLoading(false);
+      }
+      // Enrich with MCP servers and live handshake status in parallel. These
+      // must never keep the connector list hidden.
+      const [mcRes, liveRes] = await Promise.allSettled([
+        mcpList(),
+        connectorLive(undefined, '', ''),
+      ]);
+      if (mcRes.status === 'fulfilled') {
+        setMcps(Array.isArray(mcRes.value) ? mcRes.value : []);
+      }
+      if (liveRes.status === 'fulfilled') {
+        const live = liveRes.value;
+        const entries = {};
+        (live && live.entries || []).forEach((row) => { entries[row.kind + ':' + row.id] = row; });
+        setLiveStatuses((previous) => ({ ...previous, ...entries }));
+      }
+    } finally {
+      refreshRef.current = false;
     }
-    try {
-      const mc = await mcpList();
-      setMcps(Array.isArray(mc) ? mc : []);
-    } catch (e) { /* a failed MCP list must not blank the connectors */ }
-    setLoading(false);
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => { setDirectoryLimit(36); setDirectoryCategory('All'); }, [connectorTab]);
+  useEffect(() => { setDirectoryLimit(36); }, [q]);
 
   // Back from the OAuth browser: the server deep-links zerothebot://plugins/go?pid=…
   useEffect(() => {
-    const handle = (u) => { if (String(u || '').startsWith('zerothebot://plugins')) refresh(); };
+    const handle = (u) => {
+      const url = String(u || '');
+      if (url.startsWith('zerothebot://plugins')) refresh();
+      if (url.startsWith('zerothebot://mcp-auth')) setTimeout(refresh, 1200);
+    };
     let sub = null;
     try { sub = Linking.addEventListener('url', handle); } catch (e) { /* older RN */ }
     Linking.getInitialURL().then((u) => { if (u) handle(u); }).catch(() => {});
@@ -2306,11 +3249,54 @@ export function ConnectorsView({ conn, account, onAvatar }) {
   }, [refresh]);
 
   const needle = q.trim().toLowerCase();
+  // A provider can be listed as an App, Plugin and MCP. Pick one canonical
+  // entry across all three buckets so the user never sees duplicate setup
+  // cards. Connected adapters outrank verified ready handshakes, which outrank
+  // OAuth candidates; vendor-owned sources outrank generic directory records.
+  const bestDirectory = {};
+  ['apps', 'plugins', 'mcp'].forEach((bucket) => {
+    (ConnectorDirectory[bucket] || []).forEach((item) => {
+      const live = liveEntry(bucket, item, liveStatuses);
+      const provider = bucket === 'apps' && findDirectoryConnector(item, plugins);
+      const status = provider && provider.connected ? 'connected' : (live && live.status);
+      const bundle = Number(item.skillCount || 0) > 0;
+      if (!['connected', 'ready', 'needs_auth'].includes(status) && !bundle) return;
+      const source = String((live && live.source) || '');
+      const score = (status === 'connected' ? 1000 : status === 'ready' ? 700 : status === 'needs_auth' ? 500 : 300)
+        + (source === 'vendor-docs' ? 30 : source === 'registry' ? 20 : 0)
+        + (Number(item.skillCount || 0) > 0 ? 15 : 0)
+        + Number((live && live.tools) || 0);
+      const key = providerKey(item.name || item.id);
+      if (!key || !bestDirectory[key] || score > bestDirectory[key].score) {
+        bestDirectory[key] = { bucket, id: item.id, score };
+      }
+    });
+  });
+  const directoryItems = (ConnectorDirectory[connectorTab] || []).filter((item) => {
+    const live = liveEntry(connectorTab, item, liveStatuses);
+    const provider = connectorTab === 'apps' && findDirectoryConnector(item, plugins);
+    // The APK should show only a real, verified provider connection. Directory
+    // names with no endpoint, dead endpoints, or blocked proxies stay hidden.
+    const usable = !!provider || !!(live && ['ready', 'needs_auth'].includes(live.status)) || Number(item.skillCount || 0) > 0;
+    const winner = bestDirectory[providerKey(item.name || item.id)];
+    return usable && !!winner && winner.bucket === connectorTab && winner.id === item.id;
+  });
+  const directoryCategories = ['All', ...Array.from(new Set(directoryItems.map((item) => item.category).filter(Boolean)))];
+  const matchedDirectory = directoryItems.filter((item) => {
+    const matchesQuery = !needle || [item.name, item.description, item.publisher, item.category].some((v) => String(v || '').toLowerCase().includes(needle));
+    const matchesCategory = directoryCategory === 'All' || item.category === directoryCategory;
+    return matchesQuery && matchesCategory;
+  });
+  const visibleDirectory = matchedDirectory.slice(0, directoryLimit);
   const shown = needle
     ? plugins.filter((p) => String(p.name || '').toLowerCase().includes(needle) || String(p.description || '').toLowerCase().includes(needle))
     : plugins;
   const connected = shown.filter((p) => p.connected);
   const available = shown.filter((p) => !p.connected);
+
+  const shownCatalog = (needle
+    ? catalog.filter((p) => String(p.name || '').toLowerCase().includes(needle) || String(p.description || '').toLowerCase().includes(needle))
+    : catalog).filter((p) => !p.installed);
 
   const openCfg = (p) => {
     const vals = {};
@@ -2347,6 +3333,42 @@ export function ConnectorsView({ conn, account, onAvatar }) {
     }
   };
 
+  const testConnector = async (p) => {
+    setBusy('test:' + p.id);
+    try {
+      const result = await pluginTest(undefined, p.id);
+      Alert.alert(p.name || p.id, result.message || 'Connection test passed.');
+      await refresh();
+    } catch (e) { Alert.alert('Connection test failed', String(e.message || e)); }
+    finally { setBusy(''); }
+  };
+
+  const installCatalogPlugin = (entry) => Alert.alert('Install ' + (entry.name || entry.id) + '?',
+    'This installs the connector on the ZerotheBot backend. Review its publisher, source, permissions and required credentials before connecting it.',
+    [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Install', onPress: async () => {
+        setBusy('install:' + entry.id);
+        try { await pluginInstall(undefined, entry.source || entry.sourceUrl); await refresh(); }
+        catch (e) { Alert.alert('Could not install connector', String(e.message || e)); }
+        finally { setBusy(''); }
+      } },
+    ]);
+
+  const installCustomPlugin = () => {
+    const source = customSource.trim();
+    if (!source || busy) return;
+    Alert.alert('Install custom connector?', 'Connector code will run on the ZerotheBot backend. Only install code from a source you trust.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Install', onPress: async () => {
+        setBusy('install:custom');
+        try { await pluginInstall(undefined, source); setCustomSource(''); await refresh(); }
+        catch (e) { Alert.alert('Could not install connector', String(e.message || e)); }
+        finally { setBusy(''); }
+      } },
+    ]);
+  };
+
   const saveCfg = async () => {
     if (cfgBusy || !cfg) return;
     setCfgBusy(true);
@@ -2376,6 +3398,185 @@ export function ConnectorsView({ conn, account, onAvatar }) {
     }
   };
 
+  const connectMcpOAuth = async (provider) => {
+    if (!provider || !provider.url || mcpBusy) return;
+    setMcpBusy(true);
+    try {
+      const existing = (mcps || []).find((server) => server.url === provider.url || server.name === provider.name);
+      const saved = await mcpSave(undefined, {
+        ...(existing ? { id: existing.id } : {}),
+        name: provider.name, transport: 'http', url: provider.url,
+        auth_mode: 'oauth', enabled: true,
+      });
+      const serverId = saved && saved.id;
+      if (!serverId) throw new Error('The server was saved, but no MCP server ID was returned.');
+      const flow = await mcpAuthStart(undefined, serverId);
+      if (flow && flow.auth_url) {
+        await Linking.openURL(flow.auth_url);
+      } else if (flow && flow.status === 'connected') {
+        Alert.alert('Already connected', provider.name + ' is authorized and connected.');
+      } else {
+        Alert.alert('Provider sign-in', 'The MCP server is ' + String((flow && flow.status) || 'starting') + '. Check its status in MCP servers.');
+      }
+      await refresh();
+    } catch (e) {
+      Alert.alert('Could not start provider sign-in', String(e.message || e));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  // Public, credential-free MCP servers (e.g. Microsoft Learn docs): no sign-in at all.
+  const connectMcpNoauth = async (provider) => {
+    if (!provider || !provider.url || mcpBusy) return;
+    setMcpBusy(true);
+    try {
+      const existing = (mcps || []).find((server) => server.url === provider.url || server.name === provider.name);
+      await mcpSave(undefined, {
+        ...(existing ? { id: existing.id } : {}),
+        name: provider.name, transport: 'http', url: provider.url,
+        auth_mode: 'none', enabled: true,
+      });
+      Alert.alert('Connected', provider.name + ' was added and connects without a sign-in.');
+      await refresh();
+    } catch (e) {
+      Alert.alert('Could not connect server', String(e.message || e));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const connectAllReady = async () => {
+    setMcpBusy(true);
+    try {
+      const res = await connectorConnectAll(undefined, 40);
+      const added = (res && res.added) || [];
+      const failed = (res && res.failed) || [];
+      Alert.alert('Verified connectors',
+        added.length + ' connected' + (failed.length ? ', ' + failed.length + ' could not start' : '') + '.');
+      await refresh();
+    } catch (e) {
+      Alert.alert('Could not connect verified connectors', String(e.message || e));
+    } finally { setMcpBusy(false); }
+  };
+
+  const connectLiveConnector = async (entry, kind, headers = null) => {
+    if (!entry || mcpBusy) return;
+    const bucket = kind === 'mcp' ? 'mcps' : kind;
+    setMcpBusy(true);
+    try {
+      const res = await connectorConnect(undefined, bucket, entry.id, headers);
+      if (res && res.auth && res.auth.auth_url) {
+        await Linking.openURL(res.auth.auth_url);
+      } else if (res && res.auth_required) {
+        Alert.alert('Sign-in needed', (entry.name || 'This connector') + ' was added. Finish its sign-in in MCP servers.');
+      } else {
+        const server = res && res.server;
+        if (server && server.status === 'connected') {
+          Alert.alert('Connected', (entry.name || 'Connector') + ' is connected and its tools are available to your Bots.');
+        } else if (server && server.status === 'error') {
+          Alert.alert('Connection failed', (entry.name || 'Connector') + ' was saved, but its MCP handshake failed. Check the provider credential and server status in MCP servers.');
+        } else {
+          Alert.alert('Connecting', (entry.name || 'Connector') + ' was saved. ZerotheBot is checking the server connection; see MCP servers for its live status.');
+        }
+      }
+      if (headers) { setAuthEntry(null); setAuthHeaderValue(''); }
+      await refresh();
+      setTimeout(() => refresh(), 1500);
+    } catch (e) {
+      Alert.alert('Could not connect ' + (entry.name || 'connector'), String(e.message || e));
+    } finally { setMcpBusy(false); }
+  };
+
+  const verifyLiveConnector = async (entry, kind) => {
+    const bucket = kind === 'mcp' ? 'mcps' : kind;
+    setMcpBusy(true);
+    try {
+      const res = await connectorVerify(undefined, bucket, entry.id);
+      setLiveStatuses((previous) => ({ ...previous, [bucket + ':' + entry.id]: res }));
+      const msg = res.status === 'ready' ? 'Verified: ' + (res.tools || 0) + ' tools available.'
+        : res.status === 'needs_auth' ? 'This server is live and needs a sign-in to use.'
+        : res.status === 'needs_credentials' ? 'This provider does not advertise redirect sign-in yet. ZerotheBot will not ask you to paste a key; use a provider endpoint that supports OAuth.'
+        : 'Not usable: ' + (res.reason || res.status);
+      Alert.alert(entry.name || 'Connector', msg);
+    } catch (e) { Alert.alert('Verification failed', String(e.message || e)); }
+    finally { setMcpBusy(false); }
+  };
+
+  const saveConnectorCredentials = () => {
+    const name = String(authHeaderName || '').trim();
+    const value = String(authHeaderValue || '').trim();
+    if (!authEntry || !name || !value) {
+      Alert.alert('Credentials required', 'Enter the authentication header and value supplied by this provider.');
+      return;
+    }
+    connectLiveConnector(authEntry.entry, authEntry.kind, { [name]: value });
+  };
+
+  const findMcpOptions = async (entry, kind) => {
+    // A proven handshake always wins: connect it directly instead of guessing.
+    const live = liveEntry(kind || 'mcp', entry, liveStatuses);
+    if (live && ['ready', 'needs_auth', 'needs_credentials'].includes(live.status) && live.endpoint) {
+      await connectLiveConnector(entry, kind || 'mcp');
+      return;
+    }
+    // Catalog matching can produce candidate URLs from third-party records or
+    // fuzzy name matches. Only vendor-documented or vendor-verified Registry
+    // endpoints are safe to launch directly. Resolve all other entries against
+    // the live official MCP Registry and let the user choose a returned server.
+    if (entry && entry.registry && entry.registry.endpoint && isVerifiedDirectoryMcp(entry)) {
+      await connectMcpOAuth({ name: entry.name, url: entry.registry.endpoint });
+      return;
+    }
+    setMcpBusy(true);
+    setRegistryQuery(entry.name);
+    try {
+      const result = await mcpRegistrySearch(undefined, entry.name);
+      setRegistryResults((result && result.results) || []);
+      setRegistryOpen(true);
+    } catch (e) { Alert.alert('MCP discovery failed', String(e.message || e)); }
+    finally { setMcpBusy(false); }
+  };
+
+  const connectRegistryRemote = async (server, remote) => {
+    if (!server || !remote || !remote.url || mcpBusy) return;
+    if (remote.transport === 'sse') {
+      setMcpBusy(true);
+      try {
+        await mcpSave(undefined, { name: server.name, transport: 'sse', url: remote.url, enabled: true, auth_mode: 'none' });
+        setRegistryOpen(false); await refresh();
+      } catch (e) { Alert.alert('Could not connect MCP server', String(e.message || e)); }
+      finally { setMcpBusy(false); }
+      return;
+    }
+    await connectMcpOAuth({ name: server.name, url: remote.url });
+    setRegistryOpen(false);
+  };
+
+  const installRegistryPackage = async (server, pkg) => {
+    if (!server || !pkg || mcpBusy) return;
+    const envs = pkg.environment || [];
+    if (envs.some((e) => e.isRequired && !e.value)) {
+      Alert.alert('Provider credentials needed', 'This server requires provider credentials. Use the provider’s OAuth connector when available; otherwise its required credential fields must be configured before the server can start.');
+      return;
+    }
+    const args = (pkg.runtime_arguments || []).map((a) => a.value).filter((v) => typeof v === 'string');
+    const version = pkg.version && pkg.version !== 'latest' ? '@' + pkg.version : '';
+    args.push(pkg.identifier + version);
+    for (const a of pkg.package_arguments || []) if (a.default != null) args.push(String(a.default));
+    Alert.alert('Install MCP server on your backend?', server.name + ' will run as a backend process so your Bots can use its tools. Install only if you trust this publisher.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Install', onPress: async () => {
+        setMcpBusy(true);
+        try {
+          await mcpSave(undefined, { name: server.name, transport: 'stdio', command: pkg.runtime, args, env: {}, enabled: true });
+          setRegistryOpen(false); await refresh();
+        } catch (e) { Alert.alert('Could not install MCP runtime', String(e.message || e)); }
+        finally { setMcpBusy(false); }
+      } },
+    ]);
+  };
+
   const mcpRestartOne = async (s) => {
     try { await mcpRestart(undefined, s.id); await refresh(); }
     catch (e) { Alert.alert('MCP server', String(e.message || e)); }
@@ -2383,6 +3584,103 @@ export function ConnectorsView({ conn, account, onAvatar }) {
   const mcpDeleteOne = async (s) => {
     try { await mcpDelete(undefined, s.id); await refresh(); }
     catch (e) { Alert.alert('MCP server', String(e.message || e)); }
+  };
+
+  const openDirectorySource = (entry) => {
+    if (!entry || !entry.sourceUrl) return;
+    Linking.openURL(entry.sourceUrl).catch((e) => Alert.alert('Could not open source', String(e.message || e)));
+  };
+
+  const directoryCard = (entry, kind) => {
+    const providerPlugin = findDirectoryConnector(entry, plugins);
+    const providerIsAvailable = !!providerPlugin;
+    const installablePlugin = (catalog || []).find((p) => directoryKey(p.id) === directoryKey(entry.id) || directoryKey(p.name) === directoryKey(entry.name));
+    const skillPackCount = Number(entry.skillCount || 0);
+    const importableOpenAiSkill = kind === 'plugins' && skillPackCount > 0;
+    const configuredMcp = kind === 'mcp' && (mcps || []).find((s) => String(s.name || '').toLowerCase() === String(entry.name || '').toLowerCase());
+    const verifiedMcpEndpoint = isVerifiedDirectoryMcp(entry);
+    const hasUnverifiedEndpoint = !!(entry.registry && entry.registry.endpoint && !verifiedMcpEndpoint);
+    const live = liveEntry(kind, entry, liveStatuses);
+    const liveText = liveLabel(live);
+    const referenceStatus = configuredMcp ? ' · ' + configuredMcp.status
+      : liveText ? ' · ' + liveText
+      : providerIsAvailable ? ' · App connection available'
+      : hasUnverifiedEndpoint ? ' · MCP endpoint needs verification'
+      : ' · Reference listing';
+    const liveReady = !!live && live.status === 'ready';
+    const liveAuth = !!live && live.status === 'needs_auth';
+    const liveCredentials = !!live && live.status === 'needs_credentials';
+    const liveBlocked = !!live && live.status === 'blocked';
+    const liveDead = !!live && live.status === 'dead';
+    const liveActionLabel = liveReady ? 'Connect' : liveAuth ? 'Sign in' : liveCredentials ? 'Check OAuth' : liveBlocked ? 'Blocked' : liveDead ? 'Retry' : (verifiedMcpEndpoint ? 'Connect' : hasUnverifiedEndpoint ? 'Verify' : 'Find');
+    const liveAction = () => {
+      if (liveReady || liveAuth) return connectLiveConnector(entry, kind);
+      if (liveCredentials) {
+        // Re-verify first. The backend upgrades the entry to redirect OAuth
+        // when the provider publishes RFC 9728 metadata; never force users
+        // to paste a key from a catalogue card.
+        return verifyLiveConnector(entry, kind);
+      }
+      if (liveBlocked) return Alert.alert('Blocked for your safety', 'This endpoint is not operated by ' + (entry.name || 'the publisher') + '. ZerotheBot refuses it so your data cannot be routed through a third party.');
+      if (liveDead) return verifyLiveConnector(entry, kind);
+      return findMcpOptions(entry, kind);
+    };
+    return (
+      <View key={kind + ':' + entry.id} style={[W.museCard, { padding: 11 }]}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+          <View style={{ width: 36, height: 36, borderRadius: 11, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
+            <ConnectorIcon plugin={entry} size={20} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={{ color: C.text, fontWeight: '700', fontSize: 13.5 }} numberOfLines={1}>{entry.name}</Text>
+            {!!entry.description && <Text style={{ color: C.muted, fontSize: 11, marginTop: 2 }} numberOfLines={2}>{entry.description}</Text>}
+            <Text style={{ color: liveBlocked ? C.bad : C.muted, fontSize: 10, marginTop: 3 }} numberOfLines={1}>{entry.publisher ? entry.publisher + ' · ' : ''}{entry.category || 'Directory'}{referenceStatus}{entry.remote ? ' · Remote' : ''}{entry.tools ? ' · ' + entry.tools + ' tools' : ''}{entry.skillCount ? ' · ' + entry.skillCount + ' skills' : ''}{entry.stars ? ' · ' + entry.stars + ' stars' : ''}{entry.archived ? ' · Archived' : ''}</Text>
+          </View>
+          {kind === 'mcp' && !configuredMcp ? <Pressable disabled={!!mcpBusy || liveBlocked} onPress={liveAction} style={{ backgroundColor: liveBlocked ? C.panel2 : C.primary, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 7, opacity: mcpBusy ? .6 : 1 }}><Text style={{ color: liveBlocked ? C.muted : '#fff', fontWeight: '800', fontSize: 11 }}>{mcpBusy ? 'Working…' : liveActionLabel}</Text></Pressable> : null}
+          {kind === 'apps' && providerPlugin && !providerPlugin.connected ? <Pressable disabled={!!busy} onPress={() => doConnect(providerPlugin)} style={{ backgroundColor: C.primary, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 7 }}><Text style={{ color: '#fff', fontWeight: '800', fontSize: 11 }}>{providerPlugin.oauth ? 'Sign in' : 'Connect'}</Text></Pressable> : null}
+          {kind === 'apps' && !providerPlugin ? <Pressable disabled={!!mcpBusy || liveBlocked} onPress={liveAction} style={{ backgroundColor: liveBlocked ? C.panel2 : C.primary, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 7, opacity: mcpBusy ? .6 : 1 }}><Text style={{ color: liveBlocked ? C.muted : '#fff', fontWeight: '800', fontSize: 11 }}>{mcpBusy ? 'Working…' : liveActionLabel}</Text></Pressable> : null}
+          {kind === 'plugins' && installablePlugin && installAllowed ? <Pressable disabled={!!busy} onPress={() => installCatalogPlugin(installablePlugin)} style={{ backgroundColor: C.primary, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 7 }}><Text style={{ color: '#fff', fontWeight: '800', fontSize: 11 }}>Install</Text></Pressable> : null}
+          {kind === 'plugins' && !installablePlugin ? <Pressable disabled={!!mcpBusy || liveBlocked} onPress={liveAction} style={{ backgroundColor: liveBlocked ? C.panel2 : C.primary, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 7, opacity: mcpBusy ? .6 : 1 }}><Text style={{ color: liveBlocked ? C.muted : '#fff', fontWeight: '800', fontSize: 11 }}>{mcpBusy ? 'Working…' : liveActionLabel}</Text></Pressable> : null}
+          {importableOpenAiSkill ? <Pressable disabled={!!busy} onPress={() => installPluginSkills(entry)} style={{ backgroundColor: C.primary, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 7, opacity: busy ? .6 : 1 }}><Text style={{ color: '#fff', fontWeight: '800', fontSize: 11 }}>{busy === 'skill:' + entry.id ? 'Adding…' : 'Add ' + (skillPackCount > 1 ? skillPackCount + ' skills' : 'skill')}</Text></Pressable> : null}
+          {configuredMcp ? <Text style={{ color: C.ok, fontWeight: '800', fontSize: 10 }}>Added</Text> : null}
+        </View>
+      </View>
+    );
+  };
+
+  const importOpenAiPlugin = async (entry) => {
+    if (busy) return;
+    setBusy('skill:' + entry.id);
+    try {
+      const result = await api('/api/skills/import/openai-plugin', { method: 'POST', body: JSON.stringify({ plugin_id: entry.id }) });
+      Alert.alert('Plugin skills added', (result.count || 0) + ' workflow skill(s) were imported as drafts. Review and activate them in Skills before assigning them to Bots.');
+    } catch (e) { Alert.alert('Could not add plugin skills', String(e.message || e)); }
+    finally { setBusy(''); }
+  };
+
+  const installPluginSkills = async (entry) => {
+    if (busy) return;
+    setBusy('skill:' + entry.id);
+    try {
+      let count = 0;
+      let active = false;
+      try {
+        // Preferred: the server has the pack staged, so scripts and assets are
+        // copied too and the skills go straight in as active.
+        const res = await api('/api/plugins/' + encodeURIComponent(entry.id) + '/install-skills', { method: 'POST', body: '{}' });
+        count = (res && res.installed ? res.installed.length : 0);
+        active = true;
+      } catch (e) {
+        // Fallback: pull the published SKILL.md files over the network.
+        const res = await api('/api/skills/import/openai-plugin', { method: 'POST', body: JSON.stringify({ plugin_id: entry.id }) });
+        count = (res && res.count) || 0;
+      }
+      Alert.alert('Skills added',
+        count + ' skill(s) from ' + (entry.name || entry.id) + ' are ready.'
+        + (active ? ' Your Bots can use them now.' : ' They were imported as drafts — activate them in Skills to use them.'));
+      await refresh();
+    } catch (e) { Alert.alert('Could not add plugin skills', String(e.message || e)); }
+    finally { setBusy(''); }
   };
 
   const pill = (label, color, onPress, disabled) => (
@@ -2395,14 +3693,20 @@ export function ConnectorsView({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Connectors" showBack conn={conn} account={account} onAvatar={onAvatar} />
+      <View style={{ flexDirection: 'row', marginHorizontal: 16, marginTop: 8, marginBottom: 4, padding: 3, borderRadius: 13, backgroundColor: C.panel2 }}>
+        {['apps', 'plugins', 'mcp'].map((tab) => <Pressable key={tab} onPress={() => setConnectorTab(tab)} accessibilityRole="tab" accessibilityState={{ selected: connectorTab === tab }} style={{ flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 10, backgroundColor: connectorTab === tab ? C.bg : 'transparent' }}>
+          <Text style={{ color: connectorTab === tab ? C.primary : C.muted, fontSize: 13, fontWeight: '800' }}>{tab === 'apps' ? 'Apps' : tab === 'plugins' ? 'Plugins' : 'MCPs'}</Text>
+        </Pressable>)}
+      </View>
       <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
+          {connectorTab === 'apps' ? <DeviceBridge onMsg={(message) => Alert.alert('Device Bridge', String(message || ''))} /> : null}
           <View style={[W.card, { padding: 12, marginBottom: 14 }]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
               <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
-                <Text style={{ fontSize: 16 }}>🔍</Text>
+                <Icon name="search" size={16} color={C.muted} />
               </View>
-              <TextInput style={{ flex: 1, color: C.text, fontSize: 14 }} placeholder="Search connectors"
+              <TextInput style={{ flex: 1, color: C.text, fontSize: 14 }} placeholder={'Search ' + (connectorTab === 'mcp' ? 'MCPs' : connectorTab) + ' and connected services'}
                 placeholderTextColor={C.muted} value={q} onChangeText={setQ} />
             </View>
           </View>
@@ -2413,44 +3717,110 @@ export function ConnectorsView({ conn, account, onAvatar }) {
             <View>
               {!!err && <Text style={{ color: C.bad, fontSize: 13, marginBottom: 10 }}>{err}</Text>}
 
+              {connectorTab === 'apps' ? <>
               {!!connected.length && <Text style={W.museSection}>Connected</Text>}
               {connected.map((p) => (
                 <View key={p.id} style={[W.museCard, { padding: 12 }]}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
-                      <Text style={{ fontSize: 18 }}>{connectorIcon(p)}</Text>
+                      <ConnectorIcon plugin={p} size={20} />
                     </View>
-                    <View style={{ flex: 1 }}>
+                    <View style={{ flex: 1, minWidth: 110 }}>
                       <Text style={{ color: C.text, fontWeight: '600', fontSize: 14 }} numberOfLines={1}>{p.name || p.id}</Text>
                       {!!p.description && <Text style={{ color: C.muted, fontSize: 12, marginTop: 2 }} numberOfLines={2}>{p.description}</Text>}
                     </View>
                     <View style={{ flexDirection: 'row', gap: 8 }}>
                       {!!(p.fields || []).length && pill('Configure', C.text, () => openCfg(p), false)}
+                      {pill(busy === 'test:' + p.id ? 'Testing…' : 'Test', C.primary, () => testConnector(p), !!busy)}
                       {pill(busy === p.id ? '…' : 'Disconnect', C.bad, () => doDisconnect(p), !!busy)}
                     </View>
                   </View>
+                  {p.setup_url ? <Pressable onPress={() => Linking.openURL(p.setup_url).catch((e) => Alert.alert('Could not open setup', String(e.message || e)))} style={{ marginTop: 7 }}><Text style={{ color: C.primary, fontSize: 11.5, fontWeight: '700' }}>{p.setup_label || 'Open official setup'} ↗</Text></Pressable> : null}
                 </View>
               ))}
 
               <Text style={W.museSection}>Available</Text>
               {available.length ? available.map((p) => (
                 <View key={p.id} style={[W.museCard, { padding: 12 }]}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                     <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
-                      <Text style={{ fontSize: 18 }}>{connectorIcon(p)}</Text>
+                      <ConnectorIcon plugin={p} size={20} />
                     </View>
-                    <View style={{ flex: 1 }}>
+                    <View style={{ flex: 1, minWidth: 110 }}>
                       <Text style={{ color: C.text, fontWeight: '600', fontSize: 14 }} numberOfLines={1}>{p.name || p.id}</Text>
                       {!!p.description && <Text style={{ color: C.muted, fontSize: 12, marginTop: 2 }} numberOfLines={2}>{p.description}</Text>}
                     </View>
-                    {pill(busy === p.id ? '…' : (p.oauth ? 'Sign in' : 'Connect'), C.ok, () => doConnect(p), !!busy)}
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginLeft: 'auto' }}>
+                      {!!(p.fields || []).length && pill('Configure', C.text, () => openCfg(p), !!busy)}
+                      {p.configured ? pill(busy === 'test:' + p.id ? 'Testing…' : 'Test', C.primary, () => testConnector(p), !!busy) : null}
+                      {pill(busy === p.id ? '…' : (p.oauth ? 'Sign in' : 'Connect'), C.ok, () => doConnect(p), !!busy)}
+                    </View>
                   </View>
+                  {p.setup_url ? <Pressable onPress={() => Linking.openURL(p.setup_url).catch((e) => Alert.alert('Could not open setup', String(e.message || e)))} style={{ marginTop: 7 }}><Text style={{ color: C.primary, fontSize: 11.5, fontWeight: '700' }}>{p.setup_label || 'Open official setup'} ↗</Text></Pressable> : null}
                 </View>
               )) : (
-                <Text style={{ color: C.muted, fontSize: 13, marginHorizontal: 16 }}>No other connectors yet.</Text>
+              <Text style={{ color: C.muted, fontSize: 13, marginHorizontal: 16 }}>No other app connections yet.</Text>
               )}
 
+              <View style={{ marginTop: 18 }}>
+                <Text style={[W.museSection, { marginBottom: 3 }]}>Verified Apps · {directoryItems.length.toLocaleString()}</Text>
+                <Text style={{ color: C.muted, fontSize: 11, marginBottom: 9 }}>{liveSummary('apps', liveStatuses) ? liveSummary('apps', liveStatuses) + '. ' : ''}Verified OAuth services open the publisher sign-in. API-token services save their credentials securely. Listings without a verified endpoint remain directory references.</Text>
+                {visibleDirectory.map((entry) => directoryCard(entry, 'apps'))}
+                {matchedDirectory.length > visibleDirectory.length ? <Pressable onPress={() => setDirectoryLimit((n) => n + 36)} style={[W.museCard, { padding: 12, alignItems: 'center' }]}><Text style={{ color: C.primary, fontWeight: '800', fontSize: 12 }}>Load more · {matchedDirectory.length - visibleDirectory.length} remaining</Text></Pressable> : null}
+                {!matchedDirectory.length ? <Text style={{ color: C.muted, fontSize: 12, padding: 12 }}>No app listings match this search.</Text> : null}
+              </View>
+
+              </> : connectorTab === 'plugins' ? <>
+              {!!shownCatalog.length && <Text style={[W.museSection, { marginTop: 18 }]}>Discover Plugins</Text>}
+              {shownCatalog.map((entry) => (
+                <View key={entry.id} style={[W.museCard, { padding: 12 }]}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                    <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}><ConnectorIcon plugin={entry} size={20} /></View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ color: C.text, fontWeight: '700', fontSize: 14 }} numberOfLines={1}>{entry.name || entry.id}</Text>
+                      {!!entry.description && <Text style={{ color: C.muted, fontSize: 11.5, marginTop: 2 }} numberOfLines={2}>{entry.description}</Text>}
+                      {!!entry.publisher && <Text style={{ color: C.muted, fontSize: 10.5, marginTop: 2 }} numberOfLines={1}>Publisher: {entry.publisher}</Text>}
+                    </View>
+                    {pill(busy === 'install:' + entry.id ? '…' : (installAllowed ? 'Install' : 'Unavailable'), C.primary, () => installCatalogPlugin(entry), !!busy || !installAllowed)}
+                  </View>
+                </View>
+              ))}
+              {installAllowed && <View style={[W.museCard, { padding: 12, marginTop: 8 }]}>
+                <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>Install custom connector</Text>
+                <Text style={{ color: C.muted, fontSize: 11.5, marginTop: 3 }}>Use a trusted plugin repository URL or server path containing a plugin manifest.</Text>
+                <TextInput value={customSource} onChangeText={setCustomSource} placeholder="https://… or server path" placeholderTextColor={C.muted} autoCapitalize="none" autoCorrect={false} style={{ borderWidth: 1, borderColor: C.line, borderRadius: 10, padding: 10, color: C.text, marginTop: 8 }} />
+                <Pressable disabled={!customSource.trim() || !!busy} onPress={installCustomPlugin} style={{ backgroundColor: C.solid, borderRadius: 10, padding: 9, alignItems: 'center', marginTop: 8, opacity: !customSource.trim() || !!busy ? .5 : 1 }}><Text style={{ color: C.onSolid, fontWeight: '800' }}>{busy === 'install:custom' ? 'Installing…' : 'Install custom connector'}</Text></Pressable>
+              </View>}
+              <View style={{ marginTop: 18 }}>
+                <Text style={[W.museSection, { marginBottom: 3 }]}>Verified Plugins · {directoryItems.length.toLocaleString()}</Text>
+                <Text style={{ color: C.muted, fontSize: 11, marginBottom: 9 }}>{liveSummary('plugins', liveStatuses) ? liveSummary('plugins', liveStatuses) + '. ' : ''}Skill-pack plugins import their published workflows; MCP-backed plugins connect to a verified publisher endpoint. Listings without a verified integration remain references.</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
+                  {directoryCategories.map((category) => <Pressable key={category} onPress={() => { setDirectoryCategory(category); setDirectoryLimit(36); }} style={{ backgroundColor: directoryCategory === category ? C.primary : C.panel2, borderRadius: 999, paddingHorizontal: 11, paddingVertical: 7, marginRight: 6 }}><Text style={{ color: directoryCategory === category ? '#fff' : C.text, fontWeight: '700', fontSize: 10.5 }}>{category}</Text></Pressable>)}
+                </ScrollView>
+                {visibleDirectory.map((entry) => directoryCard(entry, 'plugins'))}
+                {matchedDirectory.length > visibleDirectory.length ? <Pressable onPress={() => setDirectoryLimit((n) => n + 36)} style={[W.museCard, { padding: 12, alignItems: 'center' }]}><Text style={{ color: C.primary, fontWeight: '800', fontSize: 12 }}>Load more · {matchedDirectory.length - visibleDirectory.length} remaining</Text></Pressable> : null}
+                {!matchedDirectory.length ? <Text style={{ color: C.muted, fontSize: 12, padding: 12 }}>No plugin listings match this search.</Text> : null}
+              </View>
+              </> : <>
               <Text style={[W.museSection, { marginTop: 18 }]}>MCP servers</Text>
+              <View style={[W.museCard, { padding: 13, marginBottom: 10 }]}>
+                <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>Connect a service from your MCP reference</Text>
+                <Text style={{ color: C.muted, fontSize: 12, lineHeight: 17, marginTop: 4 }}>Use a provider sign-in flow when offered, or paste the provider’s documented MCP configuration. OAuth tokens and secret headers are stored in the encrypted credential vault and are never returned to the app.</Text>
+                {MCP_STARTERS.map((starter) => (
+                  <View key={starter.name} style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line, paddingTop: 9, marginTop: 9 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Text style={{ color: C.text, fontWeight: '700', flex: 1 }}>{starter.name}</Text>
+                      <Text style={{ color: C.muted, fontSize: 10.5 }}>{starter.transport}</Text>
+                    </View>
+                    <Text style={{ color: C.muted, fontSize: 11.5, marginTop: 3 }}>{starter.auth}</Text>
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 7 }}>
+                      {starter.oauth || starter.noauth ? <Pressable disabled={mcpBusy} onPress={() => (starter.noauth ? connectMcpNoauth(starter) : connectMcpOAuth(starter))} style={{ backgroundColor: C.primary, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 6, opacity: mcpBusy ? .55 : 1 }}><Text style={{ color: '#fff', fontWeight: '800', fontSize: 11.5 }}>{mcpBusy ? 'Starting…' : starter.noauth ? 'Connect' : 'Connect with OAuth'}</Text></Pressable> : null}
+                      <Pressable onPress={() => Linking.openURL(starter.docs)} style={{ backgroundColor: C.panel2, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 6 }}><Text style={{ color: C.text, fontWeight: '700', fontSize: 11.5 }}>Official setup docs</Text></Pressable>
+                      {starter.config ? <Pressable onPress={() => { setMcpJson(JSON.stringify(starter.config, null, 2)); setMcpAdd(true); }} style={{ backgroundColor: C.primarySoft, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 6 }}><Text style={{ color: C.primary, fontWeight: '800', fontSize: 11.5 }}>Use config</Text></Pressable> : null}
+                    </View>
+                  </View>
+                ))}
+              </View>
               {mcps.map((s) => (
                 <View key={s.id} style={[W.museCard, { padding: 12 }]}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
@@ -2462,6 +3832,7 @@ export function ConnectorsView({ conn, account, onAvatar }) {
                       </Text>
                     </View>
                     <View style={{ flexDirection: 'row', gap: 8 }}>
+                      {s.auth_mode === 'oauth' ? pill(s.status === 'connected' ? 'Reconnect' : 'Sign in', C.primary, () => connectMcpOAuth(s), !!mcpBusy) : null}
                       {pill('Restart', C.text, () => mcpRestartOne(s), false)}
                       {pill('Delete', C.bad, () => mcpDeleteOne(s), false)}
                     </View>
@@ -2471,10 +3842,43 @@ export function ConnectorsView({ conn, account, onAvatar }) {
               <Pressable onPress={() => setMcpAdd(true)} style={[W.museCard, { padding: 14, alignItems: 'center' }]}>
                 <Text style={{ color: C.text, fontWeight: '800', fontSize: 13 }}>+ Add MCP server</Text>
               </Pressable>
+              {liveCountsFor('mcps', liveStatuses).ready > 0 ? (
+                <Pressable disabled={!!mcpBusy} onPress={connectAllReady} style={[W.museCard, { padding: 14, alignItems: 'center', backgroundColor: C.primary, opacity: mcpBusy ? .6 : 1 }]}>
+                  <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>{mcpBusy ? 'Connecting…' : 'Connect all ' + liveCountsFor('mcps', liveStatuses).ready + ' verified'}</Text>
+                </Pressable>
+              ) : null}
+              <View style={{ marginTop: 18 }}>
+                <Text style={[W.museSection, { marginBottom: 3 }]}>Verified MCPs · {directoryItems.length.toLocaleString()}</Text>
+                <Text style={{ color: C.muted, fontSize: 11, marginBottom: 9 }}>{liveSummary('mcp', liveStatuses) ? liveSummary('mcp', liveStatuses) + '. ' : ''}Listings with a verified endpoint can connect. OAuth servers open sign-in; token servers accept a securely stored credential. Other listings need a verified endpoint or adapter before they can be used.</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
+                  {directoryCategories.map((category) => <Pressable key={category} onPress={() => { setDirectoryCategory(category); setDirectoryLimit(36); }} style={{ backgroundColor: directoryCategory === category ? C.primary : C.panel2, borderRadius: 999, paddingHorizontal: 11, paddingVertical: 7, marginRight: 6 }}><Text style={{ color: directoryCategory === category ? '#fff' : C.text, fontWeight: '700', fontSize: 10.5 }}>{category}</Text></Pressable>)}
+                </ScrollView>
+                {visibleDirectory.map((entry) => directoryCard(entry, 'mcp'))}
+                {matchedDirectory.length > visibleDirectory.length ? <Pressable onPress={() => setDirectoryLimit((n) => n + 36)} style={[W.museCard, { padding: 12, alignItems: 'center' }]}><Text style={{ color: C.primary, fontWeight: '800', fontSize: 12 }}>Load more · {matchedDirectory.length - visibleDirectory.length} remaining</Text></Pressable> : null}
+                {!matchedDirectory.length ? <Text style={{ color: C.muted, fontSize: 12, padding: 12 }}>No MCP listings match this search.</Text> : null}
+              </View>
+              </>}
             </View>
           )}
         </View>
       </ScrollView>
+
+      <Modal visible={!!authEntry} transparent animationType="fade" onRequestClose={() => setAuthEntry(null)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', alignItems: 'center', justifyContent: 'center', padding: 22 }}>
+          <View style={{ backgroundColor: C.bg, borderRadius: 18, padding: 18, width: '100%', maxWidth: 460 }}>
+            <Text style={{ color: C.text, fontWeight: '800', fontSize: 17 }}>{authEntry?.entry?.name || 'Connector'} access</Text>
+            <Text style={{ color: C.muted, fontSize: 12, lineHeight: 18, marginTop: 6 }}>This verified endpoint requires an API credential. ZerotheBot stores the value in its encrypted secret vault and sends it only to this connector’s verified endpoint.</Text>
+            <Text style={{ color: C.muted, fontSize: 12, marginTop: 14, marginBottom: 5 }}>Header name</Text>
+            <TextInput value={authHeaderName} onChangeText={setAuthHeaderName} autoCapitalize="none" autoCorrect={false} style={{ borderWidth: 1, borderColor: C.line, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 9, color: C.text }} placeholder="Authorization or X-API-Key" placeholderTextColor={C.muted} />
+            <Text style={{ color: C.muted, fontSize: 12, marginTop: 11, marginBottom: 5 }}>Credential value</Text>
+            <TextInput value={authHeaderValue} onChangeText={setAuthHeaderValue} secureTextEntry autoCapitalize="none" autoCorrect={false} style={{ borderWidth: 1, borderColor: C.line, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 9, color: C.text }} placeholder="Bearer token or API key" placeholderTextColor={C.muted} />
+            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 9, marginTop: 16 }}>
+              <Pressable onPress={() => setAuthEntry(null)} style={{ backgroundColor: C.panel2, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 9 }}><Text style={{ color: C.text, fontWeight: '700' }}>Cancel</Text></Pressable>
+              <Pressable disabled={mcpBusy} onPress={saveConnectorCredentials} style={{ backgroundColor: C.primary, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 9, opacity: mcpBusy ? .6 : 1 }}><Text style={{ color: '#fff', fontWeight: '800' }}>{mcpBusy ? 'Connecting…' : 'Save and connect'}</Text></Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* connector fields: API keys, regions, custom OAuth clients */}
       <Modal visible={!!cfg} transparent animationType="fade" onRequestClose={() => setCfg(null)}>
@@ -2510,7 +3914,7 @@ export function ConnectorsView({ conn, account, onAvatar }) {
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.35)', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
           <View style={{ backgroundColor: C.bg, borderRadius: 18, padding: 18, width: '100%' }}>
             <Text style={{ color: C.text, fontWeight: '800', fontSize: 16 }}>Add MCP server</Text>
-            <Text style={{ color: C.muted, fontSize: 12, marginTop: 4 }}>Paste the standard config JSON (mcpServers).</Text>
+            <Text style={{ color: C.muted, fontSize: 12, marginTop: 4, lineHeight: 17 }}>Paste standard mcpServers JSON for Streamable HTTP, SSE or local stdio servers. For a custom remote OAuth MCP, add "auth_mode": "oauth" to its server entry, save it, then use Sign in on its card. Secret headers and environment values are encrypted at rest and masked after saving.</Text>
             <TextInput
               style={{ borderWidth: 1, borderColor: C.line, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, color: C.text, fontSize: 13, marginTop: 12, minHeight: 110, textAlignVertical: 'top' }}
               placeholder="mcpServers JSON" placeholderTextColor={C.muted} value={mcpJson}
@@ -2525,6 +3929,28 @@ export function ConnectorsView({ conn, account, onAvatar }) {
                 <Text style={{ color: C.onSolid, fontWeight: '700', fontSize: 13 }}>{mcpBusy ? 'Adding…' : 'Add'}</Text>
               </Pressable>
             </View>
+          </View>
+        </View>
+      </Modal>
+      <Modal visible={registryOpen} transparent animationType="fade" onRequestClose={() => setRegistryOpen(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'center', padding: 18 }}>
+          <View style={{ maxHeight: '82%', backgroundColor: C.bg, borderRadius: 18, padding: 16 }}>
+            <Text style={{ color: C.text, fontWeight: '900', fontSize: 17 }}>Connect {registryQuery}</Text>
+            <Text style={{ color: C.muted, fontSize: 11.5, marginTop: 4, marginBottom: 10 }}>Choose a compatible server from the MCP Registry. OAuth opens the provider sign-in; local packages are installed on your backend only after confirmation.</Text>
+            <ScrollView keyboardShouldPersistTaps="handled">
+              {registryResults.map((server, i) => <View key={server.registry_name || String(i)} style={[W.museCard, { padding: 11, marginBottom: 8 }]}>
+                <Text style={{ color: C.text, fontWeight: '800', fontSize: 13 }}>{server.name}</Text>
+                <Text style={{ color: C.muted, fontSize: 10.5, marginTop: 2 }}>{server.registry_name}{server.version ? ' · v' + server.version : ''}</Text>
+                {!!server.description && <Text style={{ color: C.muted, fontSize: 11.5, marginTop: 5 }} numberOfLines={3}>{server.description}</Text>}
+                {(server.remotes || []).map((remote, j) => <Pressable key={'r' + j} disabled={!!mcpBusy} onPress={() => connectRegistryRemote(server, remote)} style={{ backgroundColor: C.primary, borderRadius: 9, padding: 8, alignItems: 'center', marginTop: 7 }}><Text style={{ color: '#fff', fontWeight: '800', fontSize: 11.5 }}>{mcpBusy ? 'Connecting…' : 'Connect · ' + remote.transport}</Text></Pressable>)}
+                {(server.packages || []).map((pkg, j) => {
+                  const needsSetup = (pkg.environment || []).some((e) => e.isRequired && !e.value) || (pkg.package_arguments || []).some((a) => a.isRequired && a.default == null);
+                  return <Pressable key={'p' + j} disabled={!!mcpBusy || needsSetup} onPress={() => installRegistryPackage(server, pkg)} style={{ backgroundColor: needsSetup ? C.panel2 : C.primary, borderRadius: 9, padding: 8, alignItems: 'center', marginTop: 7, opacity: needsSetup ? .65 : 1 }}><Text style={{ color: needsSetup ? C.muted : '#fff', fontWeight: '800', fontSize: 11.5 }}>{needsSetup ? 'Credentials or setup required' : 'Install · ' + pkg.registry_type}</Text></Pressable>;
+                })}
+              </View>)}
+              {!registryResults.length ? <Text style={{ color: C.muted, padding: 16, textAlign: 'center' }}>No compatible registry entries found for this name.</Text> : null}
+            </ScrollView>
+            <Pressable onPress={() => setRegistryOpen(false)} style={{ backgroundColor: C.panel2, borderRadius: 10, padding: 10, alignItems: 'center', marginTop: 8 }}><Text style={{ color: C.text, fontWeight: '800' }}>Close</Text></Pressable>
           </View>
         </View>
       </Modal>
@@ -2546,12 +3972,12 @@ export function IdeasView({ conn, account, onAvatar }) {
   })(); }, []);
   const ideas = [];
   const gmail = plugins.find((p) => p.id === 'gmail');
-  if (gmail && !gmail.connected) ideas.push({ icon: '📧', title: 'Connect Gmail', sub: 'Link your inbox so Bots can draft follow-ups, summarize threads and turn emails into approvals.' });
-  if (!(bots || []).length) ideas.push({ icon: '🤖', title: 'Create your first Bot', sub: 'Give it a job in plain language — it will ask for the tools it needs and check in before acting.' });
-  if (!(mcps || []).length) ideas.push({ icon: '🔌', title: 'Add an MCP server', sub: 'MCP servers hand your Bots extra tools. Paste a config in Connectors and the tools appear for every Bot you grant.' });
+  if (gmail && !gmail.connected) ideas.push({ icon: 'mail', title: 'Connect Gmail', sub: 'Link your inbox so Bots can draft follow-ups, summarize threads and turn emails into approvals.' });
+  if (!(bots || []).length) ideas.push({ icon: 'robot', title: 'Create your first Bot', sub: 'Give it a job in plain language — it will ask for the tools it needs and check in before acting.' });
+  if (!(mcps || []).length) ideas.push({ icon: 'plug', title: 'Add an MCP server', sub: 'MCP servers hand your Bots extra tools. Paste a config in Connectors and the tools appear for every Bot you grant.' });
   const unconnected = plugins.filter((p) => !p.connected && p.id !== 'gmail').slice(0, 3);
-  for (const p of unconnected) ideas.push({ icon: connectorIcon(p), title: 'Connect ' + (p.name || p.id), sub: String(p.description || 'Available in Connectors.') });
-  if (!ideas.length) ideas.push({ icon: '✅', title: 'You are all set up', sub: 'Connectors, Bots and tools look good. New ideas appear here as your account grows.' });
+  for (const p of unconnected) ideas.push({ plugin: p, icon: null, title: 'Connect ' + (p.name || p.id), sub: String(p.description || 'Available in Connectors.') });
+  if (!ideas.length) ideas.push({ icon: 'check', title: 'You are all set up', sub: 'Connectors, Bots and tools look good. New ideas appear here as your account grows.' });
   return (
     <View style={W.screen}>
       <WebTopBar title="Ideas" showBack conn={conn} account={account} onAvatar={onAvatar} />
@@ -2561,7 +3987,7 @@ export function IdeasView({ conn, account, onAvatar }) {
           {ideas.map((idea, i) => (
             <Pressable key={i} onPress={onAvatar} style={[W.museCard, { flexDirection: 'row', gap: 10, padding: 12 }]}>
               <View style={{ width: 40, height: 40, borderRadius: 10, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
-                <Text style={{ fontSize: 18 }}>{idea.icon}</Text>
+                {idea.plugin ? <ConnectorIcon plugin={idea.plugin} size={21} /> : <Icon name={idea.icon} size={18} color={C.primary} />}
               </View>
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={W.museTitle}>{idea.title}</Text>
@@ -2580,14 +4006,17 @@ export function IdeasView({ conn, account, onAvatar }) {
 // A goal is a mission a Bot works toward on a cadence: it checks the real
 // state, does the next step, posts a one-line progress note, and marks the
 // goal done when it is achieved.
-export function GoalsView({ conn, account, onAvatar }) {
+export function GoalsView({ conn, account, onAvatar, onOpenThread }) {
   const [goals, setGoals] = useState(null);
   const [bots, setBots] = useState([]);
+  const [followups, setFollowups] = useState([]);
   const [form, setForm] = useState(null);        // {bot_id, title, target, cadence}
   const [busy, setBusy] = useState('');
+  const [goalFilter, setGoalFilter] = useState('active');
+  const [goalActivity, setGoalActivity] = useState({});
   const load = useCallback(async () => {
     try { const d = await api('/api/goals'); setGoals(Array.isArray(d) ? d : (d.goals || [])); } catch (e) { setGoals([]); }
-    try { const d = await api('/api/bots'); setBots(Array.isArray(d) ? d : (d.bots || [])); } catch (e) { /* ignore */ }
+    try { const d = await api('/api/bots'); const list = Array.isArray(d) ? d : (d.bots || []); setBots(list); const f = await api('/api/followups').catch(() => []); setFollowups(Array.isArray(f) ? f : (f.followups || [])); } catch (e) { /* ignore */ }
   }, []);
   useEffect(() => { load(); }, [load]);
   const act = async (gid, fn) => {
@@ -2599,7 +4028,7 @@ export function GoalsView({ conn, account, onAvatar }) {
     if (!form || !form.bot_id || !String(form.title || '').trim()) return;
     setBusy('new');
     try {
-      await api('/api/goals', { method: 'POST', body: JSON.stringify({
+      await api(form.id ? '/api/goals/' + encodeURIComponent(form.id) : '/api/goals', { method: form.id ? 'PUT' : 'POST', body: JSON.stringify({
         bot_id: form.bot_id, title: form.title, target: form.target || '', cadence_minutes: form.cadence || 360,
       }) });
       setForm(null);
@@ -2607,8 +4036,15 @@ export function GoalsView({ conn, account, onAvatar }) {
     } catch (e) { Alert.alert('Could not create goal', String(e.message || e)); }
     setBusy('');
   };
-  const chip = (st) => st === 'active' ? ['🎯', C.ok] : st === 'paused' ? ['⏸', C.muted] : st === 'done' ? ['✅', C.ok] : ['⚠️', C.bad];
+  const toggleActivity = async (g) => {
+    if (goalActivity[g.id]) { setGoalActivity((v) => ({ ...v, [g.id]: null })); return; }
+    setGoalActivity((v) => ({ ...v, [g.id]: { loading: true } }));
+    try { const d = await api('/api/goals/' + encodeURIComponent(g.id) + '/activity?limit=60'); setGoalActivity((v) => ({ ...v, [g.id]: d })); }
+    catch (e) { setGoalActivity((v) => ({ ...v, [g.id]: { error: String(e.message || e), events: [] } })); }
+  };
+  const chip = (st) => st === 'active' ? ['target', C.ok] : st === 'paused' ? ['pause', C.muted] : st === 'done' ? ['check', C.ok] : ['info', C.bad];
   const CADENCES = [['60', 'Every hour'], ['360', 'Every 6 hours'], ['1440', 'Every day'], ['10080', 'Every week']];
+  const shownGoals = (goals || []).filter((g) => goalFilter === 'all' || (goalFilter === 'completed' ? ['done', 'completed'].includes(g.status) : goalFilter === 'failed' ? ['failed', 'error'].includes(g.status) : g.status === goalFilter));
   return (
     <View style={W.screen}>
       <WebTopBar title="Goals" showBack conn={conn} account={account} onAvatar={onAvatar} />
@@ -2618,7 +4054,7 @@ export function GoalsView({ conn, account, onAvatar }) {
             <Pressable onPress={() => setForm({ bot_id: (bots[0] || {}).id || '', title: '', target: '', cadence: 360 })}
               style={[W.museCard, { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14 }]}
               disabled={!bots.length}>
-              <Text style={{ fontSize: 22 }}>🎯</Text>
+              <Icon name="target" size={22} color={C.primary} />
               <View style={{ flex: 1 }}>
                 <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>New goal</Text>
                 <Text style={W.museSub}>{bots.length ? 'Give a Bot an outcome to work toward on its own schedule.' : 'Create a Bot first — goals need a Bot to do the work.'}</Text>
@@ -2627,7 +4063,7 @@ export function GoalsView({ conn, account, onAvatar }) {
             </Pressable>
           ) : (
             <View style={[W.museCard, { padding: 14, gap: 8 }]}>
-              <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>New goal</Text>
+              <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>{form.id ? 'Edit goal' : 'New goal'}</Text>
               <View style={{ flexDirection: 'row', gap: 8 }}>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
                   {bots.map((b) => (
@@ -2653,7 +4089,7 @@ export function GoalsView({ conn, account, onAvatar }) {
               </View>
               <View style={{ flexDirection: 'row', gap: 8 }}>
                 <Pressable onPress={create} disabled={busy === 'new'} style={[W.wideBlack, { flex: 1, opacity: busy === 'new' ? 0.5 : 1 }]}>
-                  <Text style={{ color: '#fff', fontWeight: '800', textAlign: 'center' }}>{busy === 'new' ? 'Starting…' : 'Start the goal'}</Text>
+                  <Text style={{ color: '#fff', fontWeight: '800', textAlign: 'center' }}>{busy === 'new' ? 'Saving…' : form.id ? 'Save changes' : 'Start the goal'}</Text>
                 </Pressable>
                 <Pressable onPress={() => setForm(null)} style={[W.museCard, { paddingHorizontal: 16, justifyContent: 'center' }]}>
                   <Text style={{ color: C.muted, fontWeight: '700' }}>Cancel</Text>
@@ -2661,35 +4097,46 @@ export function GoalsView({ conn, account, onAvatar }) {
               </View>
             </View>
           )}
+          {Array.isArray(goals) && <View style={[W.museCard, { padding: 13, marginTop: 10, marginBottom: 12, backgroundColor: C.primarySoft }]}><Text style={{ color: C.text, fontSize: 15, fontWeight: '800' }}>{goals.filter((g) => g.status === 'active').length} active goals</Text><Text style={[W.museSub, { marginTop: 3 }]}>{goals.filter((g) => ['done', 'completed'].includes(g.status)).length} completed · {goals.filter((g) => g.status === 'paused').length} paused</Text></View>}
+          <Text style={W.museSection}>Scheduled follow-ups</Text>
+          {!followups.length ? <Text style={[W.museSub,{marginBottom:10}]}>No follow-ups are scheduled for your agents.</Text> : followups.map((f) => <View key={f.id} style={[W.museCard,{padding:11,marginBottom:7,flexDirection:'row',alignItems:'center',gap:9}]}><View style={{flex:1}}><Text style={{color:C.text,fontWeight:'800'}}>{f.note || 'Agent follow-up'}</Text><Text style={W.museSub}>{(bots.find((b)=>b.id===f.bot_id)||{}).name || 'Agent'} · due {f.due_at ? new Date(Number(f.due_at)*1000).toLocaleString() : 'time unavailable'}</Text></View>{f.thread_id && onOpenThread ? <Pressable onPress={()=>onOpenThread(f.thread_id,'Follow-up',f.bot_id)} style={W.tlChip}><Text style={W.tlChipT}>Open</Text></Pressable> : null}<Pressable onPress={()=>act(f.id,()=>api('/api/followups/'+encodeURIComponent(f.id),{method:'DELETE'}))} style={W.tlChip}><Text style={[W.tlChipT,{color:C.bad}]}>Cancel</Text></Pressable></View>)}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingVertical: 8 }}>
+            {['active', 'completed', 'paused', 'failed', 'all'].map((f) => <Pressable key={f} onPress={() => setGoalFilter(f)} style={[W.tlChip, goalFilter === f && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, goalFilter === f && { color: C.onSolid }]}>{f[0].toUpperCase() + f.slice(1)}</Text></Pressable>)}
+          </ScrollView>
           <Text style={W.museSection}>Your goals</Text>
           {goals === null ? <Text style={W.museSub}>Loading…</Text> : !goals.length ? (
             <Text style={W.museSub}>No goals yet. A goal turns a Bot into a long-running mission: it works, reports progress, and tells you when it is done.</Text>
-          ) : goals.map((g) => {
+          ) : shownGoals.length === 0 ? <Text style={W.museSub}>No goals in this group yet.</Text> : shownGoals.map((g) => {
             const [icon, col] = chip(g.status);
             return (
               <View key={g.id} style={[W.museCard, { padding: 12, gap: 4 }]}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <Text style={{ fontSize: 16 }}>{g.bot_emoji || '🤖'}</Text>
                   <Text style={{ color: C.text, fontWeight: '800', fontSize: 14, flex: 1 }} numberOfLines={1}>{g.title}</Text>
-                  <Text style={{ color: col, fontSize: 11, fontWeight: '800' }}>{icon} {g.status}</Text>
+                  <View style={{ width: 18, height: 18 }}><Icon name={icon} size={16} color={col} /></View>
+                  <Text style={{ color: col, fontSize: 11, fontWeight: '800' }}>{g.status}</Text>
                 </View>
                 <Text style={W.museSub}>{g.bot_name || 'Bot'} · checks every {g.cadence_minutes >= 1440 ? Math.round(g.cadence_minutes / 1440) + ' day(s)' : g.cadence_minutes >= 60 ? Math.round(g.cadence_minutes / 60) + ' hour(s)' : g.cadence_minutes + ' min'}</Text>
+                {g.next_run_at && g.status === 'active' ? <Text style={W.museSub}>Next check · {new Date(Number(g.next_run_at) * 1000).toLocaleString()}</Text> : null}
+                {g.last_report_at ? <Text style={W.museSub}>Last progress · {new Date(Number(g.last_report_at) * 1000).toLocaleString()}</Text> : null}
                 {!!g.progress && (
                   <View style={{ backgroundColor: C.panel2, borderRadius: 10, padding: 8, marginTop: 2 }}>
-                    <Text style={{ color: C.text, fontSize: 12 }} numberOfLines={3}>📈 {g.progress}</Text>
+                    <Text style={{ color: C.text, fontSize: 12 }} numberOfLines={3}>{g.progress}</Text>
                   </View>
                 )}
                 <View style={{ flexDirection: 'row', gap: 6, marginTop: 4 }}>
+                  <Pressable onPress={() => setForm({ id: g.id, bot_id: g.bot_id, title: g.title || '', target: g.target || '', cadence: Number(g.cadence_minutes || 360) })} style={[W.pillBtn, { backgroundColor: C.panel2, paddingHorizontal: 12 }]}><Text style={{ color: C.text, fontWeight: '700', fontSize: 12 }}>Edit</Text></Pressable>
+                  <Pressable onPress={() => toggleActivity(g)} style={[W.pillBtn, { backgroundColor: C.panel2, paddingHorizontal: 12 }]}><Text style={{ color: C.primary, fontWeight: '700', fontSize: 12 }}>{goalActivity[g.id] ? 'Hide activity' : 'Activity'}</Text></Pressable>
                   {g.status === 'active' && (
                     <Pressable onPress={() => act(g.id, () => api('/api/goals/' + g.id + '/run', { method: 'POST', body: '{}' }))}
                       disabled={busy === g.id} style={[W.pillBtn, { backgroundColor: C.panel2, paddingHorizontal: 12 }]}>
                       <Text style={{ color: C.text, fontWeight: '700', fontSize: 12 }}>{busy === g.id ? '…' : 'Work on it now'}</Text>
                     </Pressable>
                   )}
-                  <Pressable onPress={() => act(g.id, () => api('/api/goals/' + g.id, { method: 'PUT', body: JSON.stringify({ status: g.status === 'paused' ? 'active' : 'paused' }) }))}
+                  {['active', 'paused'].includes(g.status) && <Pressable onPress={() => act(g.id, () => api('/api/goals/' + g.id, { method: 'PUT', body: JSON.stringify({ status: g.status === 'paused' ? 'active' : 'paused' }) }))}
                     disabled={busy === g.id} style={[W.pillBtn, { backgroundColor: C.panel2, paddingHorizontal: 12 }]}>
                     <Text style={{ color: C.text, fontWeight: '700', fontSize: 12 }}>{g.status === 'paused' ? 'Resume' : 'Pause'}</Text>
-                  </Pressable>
+                  </Pressable>}
                   <Pressable onPress={() => Alert.alert('Delete goal?', g.title, [
                     { text: 'Cancel', style: 'cancel' },
                     { text: 'Delete', style: 'destructive', onPress: () => act(g.id, () => api('/api/goals/' + g.id, { method: 'DELETE' })) },
@@ -2697,9 +4144,92 @@ export function GoalsView({ conn, account, onAvatar }) {
                     <Text style={{ color: C.bad, fontWeight: '700', fontSize: 12 }}>Delete</Text>
                   </Pressable>
                 </View>
+                {!!goalActivity[g.id] && <View style={{ marginTop: 9, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }}><Text style={{ color: C.text, fontWeight: '800', marginBottom: 6 }}>Goal activity</Text>{goalActivity[g.id].loading ? <Text style={W.museSub}>Loading history…</Text> : goalActivity[g.id].error ? <Text style={{ color: C.bad, fontSize: 12 }}>{goalActivity[g.id].error}</Text> : !(goalActivity[g.id].events || []).length ? <Text style={W.museSub}>No execution history recorded yet.</Text> : (goalActivity[g.id].events || []).map((ev) => <View key={ev.id} style={{ paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line }}><Text style={{ color: C.text, fontSize: 12, fontWeight: '700' }}>{ev.title} · {ev.status || ev.type}</Text><Text style={[W.museSub, { marginTop: 2 }]} numberOfLines={3}>{ev.details}</Text><Text style={[W.museSub, { fontSize: 10 }]}>{ev.created_at ? new Date(Number(ev.created_at) * 1000).toLocaleString() : ''}</Text></View>)}</View>}
               </View>
             );
           })}
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+// Saved interactive mini-apps created from a Bot's safe `ui` app reply.
+// Their controls continue in the originating Bot chat, where normal approvals apply.
+export function SpacesView({ conn, account, onAvatar, onOpenThread }) {
+  const [spaces, setSpaces] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const load = useCallback(async () => {
+    try {
+      const d = await api('/api/spaces');
+      setSpaces(Array.isArray(d) ? d : (d.spaces || []));
+      setError('');
+    } catch (e) {
+      setSpaces([]);
+      setError(String(e.message || e));
+    }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const update = async (space, patch) => {
+    setBusy(space.id);
+    try { await api('/api/spaces/' + encodeURIComponent(space.id), { method: 'PUT', body: JSON.stringify(patch) }); await load(); }
+    catch (e) { Alert.alert('Could not update Space', String(e.message || e)); }
+    finally { setBusy(''); }
+  };
+  const remove = (space) => Alert.alert('Delete this Space?', space.title, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: async () => {
+      setBusy(space.id);
+      try { await api('/api/spaces/' + encodeURIComponent(space.id), { method: 'DELETE' }); await load(); }
+      catch (e) { Alert.alert('Could not delete Space', String(e.message || e)); }
+      finally { setBusy(''); }
+    } },
+  ]);
+  const reply = async (space, message) => {
+    if (!space.thread_id || !space.bot_id) {
+      Alert.alert('Open the Bot chat', 'This Space is not linked to a conversation.');
+      return;
+    }
+    try {
+      await api('/api/threads/' + encodeURIComponent(space.thread_id) + '/messages', {
+        method: 'POST', body: JSON.stringify({ text: String(message || '').slice(0, 2000) }),
+      });
+      if (onOpenThread) onOpenThread(space.thread_id, space.title, space.bot_id);
+    } catch (e) { Alert.alert('Could not send to Bot', String(e.message || e)); }
+  };
+
+  return (
+    <View style={W.screen}>
+      <WebTopBar title="Spaces" showBack conn={conn} account={account} onAvatar={onAvatar} />
+      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+        <View style={{ paddingHorizontal: 16 }}>
+          <Text style={W.gSub}>Save an interactive app from a Bot chat to keep it handy. Space controls send requests back to that Bot, where action approvals still apply.</Text>
+          {error ? <Text style={{ color: C.bad, fontSize: 12, marginTop: 10 }}>{error}</Text> : null}
+          {spaces === null ? <ActivityIndicator style={{ marginTop: 20 }} /> : !spaces.length ? (
+            <View style={[W.museCard, { alignItems: 'center', padding: 24, marginTop: 12 }]}>
+              <Icon name="workflow" size={28} color={C.primary} />
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 8 }}>No saved Spaces yet</Text>
+              <Text style={[W.museSub, { textAlign: 'center', marginTop: 4 }]}>When a Bot builds an interactive planner, tracker or dashboard in chat, tap “Save and pin as a Space.”</Text>
+            </View>
+          ) : spaces.map((space) => (
+            <View key={space.id} style={[W.museCard, { padding: 13, marginTop: 10 }]}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <View style={{ width: 34, height: 34, borderRadius: 11, backgroundColor: C.primarySoft, alignItems: 'center', justifyContent: 'center' }}><Icon name="workflow" size={18} color={C.primary} /></View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={{ color: C.text, fontSize: 15, fontWeight: '800' }} numberOfLines={1}>{space.title}</Text>
+                  <Text style={W.museSub} numberOfLines={2}>{space.description || 'Interactive Space'} · {space.bot_name || 'Your Bot'}</Text>
+                </View>
+              </View>
+              {(space.components || []).map((block, i) => <View key={i} style={{ marginTop: 8 }}>{uiBlock(block, (msg) => reply(space, msg), 'space_' + space.id + '_' + i)}</View>)}
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 10 }}>
+                {space.thread_id && onOpenThread ? <Pressable onPress={() => onOpenThread(space.thread_id, space.title, space.bot_id)} style={W.tlChip}><Text style={W.tlChipT}>Open Bot chat</Text></Pressable> : null}
+                <Pressable disabled={busy === space.id} onPress={() => update(space, { pinned: !space.pinned })} style={W.tlChip}><Text style={W.tlChipT}>{space.pinned ? 'Unpin' : 'Pin to Home'}</Text></Pressable>
+                <Pressable disabled={busy === space.id} onPress={() => remove(space)} style={W.tlChip}><Text style={[W.tlChipT, { color: C.bad }]}>Delete</Text></Pressable>
+              </View>
+            </View>
+          ))}
         </View>
       </ScrollView>
     </View>
@@ -2734,7 +4264,7 @@ export function FinanceView({ conn, account, onAvatar }) {
               <Text style={W.financeCardSub}>{week != null ? Number(week).toLocaleString() : '0'} tokens this week{cap ? ' of ' + cap : ' (no cap)'}.</Text>
             </View>
             <View style={{ width: 64, height: 64, borderRadius: 16, backgroundColor: 'rgba(255,255,255,.15)', alignItems: 'center', justifyContent: 'center' }}>
-              <Text style={{ fontSize: 24 }}>📊</Text>
+              <Icon name="chart" size={24} color={C.primary} />
             </View>
           </View>
           <View style={{ marginTop: 16 }}>
@@ -2749,7 +4279,7 @@ export function FinanceView({ conn, account, onAvatar }) {
             <Text style={{ color: C.text, fontWeight: '700', fontSize: 14 }}>Bank & card tracking</Text>
             <Text style={W.gSub} marginTop={2}>Connect a finance connector and your Bots can watch subscriptions and flag waste.</Text>
             <View style={[W.museCard, { padding: 14, alignItems: 'center' }]}>
-              <Text style={{ fontSize: 22 }}>🏦</Text>
+              <Icon name="bank" size={22} color={C.primary} />
               <Text style={{ color: C.text, fontWeight: '700', fontSize: 13, marginTop: 6 }}>No finance connector yet</Text>
               <Text style={{ color: C.muted, fontSize: 12, marginTop: 2, textAlign: 'center' }}>Open Connectors to link one. Until then this screen shows your real ZerotheBot spend only.</Text>
             </View>
@@ -2843,20 +4373,32 @@ export function EmailConfigScreen({ conn, account, onAvatar }) {
 }
 
 // ---------------------------------------------------------------- Tier 2: Web search
-export function SearchScreen({ conn, account, onAvatar }) {
+export function SearchScreen({ conn, account, onAvatar, onOpenBot, onOpenThread, onGoView, onOpenFile }) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [kind, setKind] = useState('all');
+  const [searched, setSearched] = useState(false);
 
   const doSearch = async () => {
-    if (!query.trim() || loading) return;
+    if (query.trim().length < 2 || loading) return;
     setLoading(true);
     try {
-      const d = await webSearch(undefined, query);
-      setResults(d.results || []);
+      const d = kind === 'web' ? await webSearch(undefined, query.trim()) : await api(`/api/search/global?q=${encodeURIComponent(query.trim())}${kind === 'all' ? '' : `&kinds=${encodeURIComponent(kind)}`}&limit=80`);
+      setResults((d.results || []).map((r) => kind === 'web' ? { ...r, type: 'web' } : r));
+      setSearched(true);
     } catch (e) {
-      Alert.alert('Search failed', String(e.message || e));
+      setResults([]); setSearched(true);
+      Alert.alert('Workspace search failed', String(e.message || e));
     } finally { setLoading(false); }
+  };
+  const openResult = (r) => {
+    if (r.type === 'web' && /^https?:\/\//i.test(String(r.url || ''))) return Linking.openURL(r.url);
+    if (r.type === 'agent' && onOpenBot) return onOpenBot(r.bot_id);
+    if (['message', 'conversation'].includes(r.type) && r.thread_id && onOpenThread) return onOpenThread(r.thread_id, r.title, r.bot_id);
+    if (r.type === 'workspace_file' && onOpenFile) return onOpenFile(r.workspace_path || r.snippet);
+    const view = { goal: 'goals', followup: 'goals', file: 'files', activity: 'actionlog', task: 'routines', memory: 'memory', skill: 'skills' }[r.type];
+    if (view && onGoView) onGoView(view);
   };
 
   return (
@@ -2865,29 +4407,34 @@ export function SearchScreen({ conn, account, onAvatar }) {
       <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <View style={[W.museCard, { flexDirection: 'row', gap: 8, marginBottom: 14, padding: 12 }]}>
-            <TextInput style={{ flex: 1, color: C.text, fontSize: 14 }} placeholder="Search the web…" value={query} onChangeText={setQuery} onSubmitEditing={doSearch} />
+            <TextInput style={{ flex: 1, color: C.text, fontSize: 14 }} placeholder="Search agents, chats, files, goals…" value={query} onChangeText={setQuery} onSubmitEditing={doSearch} returnKeyType="search" />
             <Pressable onPress={doSearch} disabled={loading} style={[W.pillBtn, { backgroundColor: C.solid, paddingHorizontal: 14 }]}>
               <Text style={{ color: '#fff', fontWeight: '800' }}>Search</Text>
             </Pressable>
           </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 12 }}>
+            {['all', 'agents', 'conversations', 'messages', 'files', 'skills', 'goals', 'tasks', 'activity', 'memory', 'web'].map((k) => <Pressable key={k} onPress={() => { setKind(k); setSearched(false); }} style={[W.tlChip, kind === k && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, kind === k && { color: C.primary }]}>{k[0].toUpperCase() + k.slice(1)}</Text></Pressable>)}
+          </ScrollView>
           {loading && <View style={{ padding: 20 }}><ActivityIndicator /></View>}
           {results.length > 0 && (
             <>
               <Text style={W.museSection} marginTop={8}>Results</Text>
               {results.map((r, i) => (
-                <Pressable key={i} style={[W.museCard, { padding: 12, marginBottom: 8 }]} onPress={() => Linking.openURL(r.url)}>
+                <Pressable key={r.type + r.id + i} style={[W.museCard, { padding: 12, marginBottom: 8 }]} onPress={() => openResult(r)}>
                   <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={{ color: C.text, fontWeight: '700', fontSize: 14 }} numberOfLines={2}>{r.title}</Text>
-                    <Text style={{ color: C.ok, fontSize: 11, marginTop: 2 }}>{r.url}</Text>
-                    <Text style={W.museSub} marginTop={4}>{r.snippet}</Text>
+                    <Text style={{ color: C.primary, fontWeight: '700', fontSize: 10, textTransform: 'uppercase' }}>{r.type}{r.bot_name ? ' · ' + r.bot_name : ''}</Text>
+                    <Text style={{ color: C.text, fontWeight: '700', fontSize: 14, marginTop: 3 }} numberOfLines={2}>{r.title}</Text>
+                    {r.url ? <Text style={{ color: C.ok, fontSize: 11, marginTop: 2 }} numberOfLines={1}>{r.url}</Text> : null}
+                    <Text style={W.museSub} marginTop={4} numberOfLines={4}>{r.snippet}</Text>
+                    {r.status ? <Text style={[W.museSub, { marginTop: 4 }]}>Status: {r.status}</Text> : null}
                   </View>
-                  <Text style={{ color: C.muted, fontSize: 11 }}>▸</Text>
+                  <Text style={{ color: C.muted, fontSize: 11 }}>Open ›</Text>
                 </Pressable>
               ))}
             </>
           )}
           {results.length === 0 && !loading && (
-            <Text style={W.mutedC} style={{ paddingHorizontal: 4, marginTop: 6 }}>No results yet. Enter a query and tap Search.</Text>
+            <Text style={[W.mutedC, { paddingHorizontal: 4, marginTop: 6 }]}>{searched ? 'No matching workspace records.' : 'Search across your agents and workspace records.'}</Text>
           )}
         </View>
       </ScrollView>
@@ -2901,6 +4448,22 @@ export function ImageUnderstandScreen({ conn, account, onAvatar }) {
   const [prompt, setPrompt] = useState('Describe this image in detail.');
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
+
+  const chooseImage = async () => {
+    try {
+      const picked = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85, base64: true });
+      if (picked.canceled || !picked.assets || !picked.assets[0]) return;
+      const asset = picked.assets[0];
+      let b64 = asset.base64;
+      if (!b64 && asset.uri) b64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
+      if (!b64) throw new Error('The selected image could not be read.');
+      const mime = asset.mimeType || 'image/jpeg';
+      setImageData('data:' + mime + ';base64,' + b64);
+      setResult(null);
+    } catch (e) {
+      Alert.alert('Could not open image', String(e.message || e));
+    }
+  };
 
   const doAnalyze = async () => {
     if (!imageData || loading) return;
@@ -2924,12 +4487,12 @@ export function ImageUnderstandScreen({ conn, account, onAvatar }) {
               <Image source={{ uri: imageData }} style={{ width: 160, height: 160, borderRadius: 16 }} />
             ) : (
               <View style={{ width: 160, height: 160, borderRadius: 16, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
-                <Text style={{ fontSize: 40 }}>📷</Text>
+                <Icon name="camera" size={38} color={C.muted} />
               </View>
             )}
           </View>
-          <Pressable style={[W.wideBlack, { marginBottom: 10 }]} onPress={() => Alert.alert('Image picker', 'Image upload via camera/photo library coming in next build. For now, paste a base64 image data URI below.')}>
-            <Text style={{ color: '#fff', fontWeight: '800' }}>Choose Image (simulated)</Text>
+          <Pressable style={[W.wideBlack, { marginBottom: 10 }]} onPress={chooseImage}>
+            <Text style={{ color: '#fff', fontWeight: '800' }}>Choose Image</Text>
           </Pressable>
           <TextInput style={[W.input, { marginBottom: 10 }]} value={prompt} onChangeText={setPrompt} placeholder="Describe this image…" />
           <Pressable onPress={doAnalyze} disabled={loading || !imageData}
@@ -3022,7 +4585,7 @@ export function CodeExecuteScreen({ conn, account, onAvatar }) {
       <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Python Code</Text>
-          <Text style={W.gSub} marginBottom={8}>Safe sandbox — no network, filesystem, or system access.</Text>
+          <Text style={W.gSub} marginBottom={8}>Runs in a temporary InstaBox Linux VM for up to 30 seconds. Its own filesystem and network are available; do not include secrets.</Text>
           <View style={[W.museCard, { marginBottom: 12 }]}>
             <TextInput style={{ ...W.input, height: 200, textAlignVertical: 'top', paddingTop: 12 }} value={code} onChangeText={setCode} multiline numberOfLines={12} />
           </View>
@@ -3103,7 +4666,7 @@ export function AgentCollaborateScreen({ conn, account, onAvatar, onOpenThread }
                   <Pressable key={i} onPress={() => onOpenThread && onOpenThread(a.thread_id, a.bot, a.bot_id)}
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 }}>
                     <View style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
-                      <Text style={{ fontSize: 14 }}>🤖</Text>
+                      <Icon name="robot" size={14} color={C.muted} />
                     </View>
                     <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={{ color: C.text, fontWeight: '600', fontSize: 13 }}>{a.bot}</Text>
@@ -3698,13 +5261,45 @@ export function SmartControlView({ conn, account, onAvatar }) {
 }
 
 // ---------------------------------------------------------------- audit logs
-export function AuditLogView({ conn, account, onAvatar }) {
+export function AuditLogView({ conn, account, onAvatar, bots = [] }) {
   const [logs, setLogs] = useState([]);
+  const [q, setQ] = useState('');
+  const [category, setCategory] = useState('all');
+  const [agentFilter, setAgentFilter] = useState('all');
+  const [dateFilter, setDateFilter] = useState('all');
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState('');
 
   const load = useCallback(async () => {
-    try { const d = await api('/api/audit/logs'); setLogs(d.audit_logs || []); } catch (e) { setLogs([]); }
-  }, []);
+    setLoading(true);
+    try {
+      const [a, actions, approvals] = await Promise.all([
+        api('/api/audit/logs?limit=200').catch(() => ({ audit_logs: [] })),
+        api('/api/actions?limit=300').catch(() => []),
+        api('/api/approvals?status=all&limit=200').catch(() => []),
+      ]);
+      const names = Object.fromEntries((bots || []).map((b) => [String(b.id), b.name]));
+      const audit = (a.audit_logs || []).map((r) => ({ ...r, source: 'system', ts: Number(r.created_at || 0) }));
+      const toolEvents = (Array.isArray(actions) ? actions : actions.actions || []).map((r) => ({ id: 'action:' + r.id, action: r.tool || 'Tool action', target: r.path || r.url || '', details: r.result || r.args || '', status: r.status || 'unknown', bot_id: r.bot_id, bot_name: names[r.bot_id] || 'Agent', source: 'tools', ts: Number(r.ts || 0) }));
+      const approvalEvents = (Array.isArray(approvals) ? approvals : []).map((r) => ({ id: 'approval:' + r.id, action: 'Approval ' + (r.status || 'pending'), target: r.summary || r.tool || '', details: r.reason || r.answer || '', status: r.status, bot_id: r.bot_id, bot_name: names[r.bot_id] || 'Agent', source: 'approvals', ts: Number(r.decided_at || r.created_at || 0) }));
+      setLogs([...audit, ...toolEvents, ...approvalEvents].sort((x, y) => y.ts - x.ts)); setErr('');
+    } catch (e) { setLogs([]); setErr(String(e.message || e)); }
+    setLoading(false);
+  }, [bots]);
   useEffect(() => { load(); }, [load]);
+  const visible = logs.filter((l) => {
+    const hay = [l.action, l.target, l.details].map((x) => typeof x === 'string' ? x : JSON.stringify(x || '')).join(' ').toLowerCase();
+    if (q.trim() && !hay.includes(q.trim().toLowerCase())) return false;
+    if (agentFilter !== 'all' && String(l.bot_id || '') !== agentFilter) return false;
+    if (dateFilter !== 'all' && l.ts < Date.now() / 1000 - Number(dateFilter) * 86400) return false;
+    if (category === 'all') return true;
+    if (category === 'files') return /file|upload|download|document/.test((String(l.action) + ' ' + String(l.target)).toLowerCase());
+    if (category === 'handoffs') return /handoff|delegate|swarm|agent.?to.?agent/.test((String(l.action) + ' ' + String(l.details)).toLowerCase());
+    const kind = String(l.action || '').toLowerCase();
+    if (category === 'approvals') return l.source === 'approvals' || /approv|denied|reject/.test(kind);
+    if (category === 'tools') return l.source === 'tools' || /tool|action|run|execute/.test(kind);
+    return /setting|login|account|system|security/.test(kind);
+  });
 
   return (
     <View style={W.screen}>
@@ -3712,17 +5307,20 @@ export function AuditLogView({ conn, account, onAvatar }) {
         account={account} onAvatar={onAvatar} />
       <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
-          <Pressable onPress={load} style={[W.tlChip, { backgroundColor: C.solid, alignSelf: 'flex-start' }]}>
-            <Text style={[W.tlChipT, { color: C.onSolid }]}>Refresh</Text>
-          </Pressable>
+          <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}><TextInput value={q} onChangeText={setQ} placeholder="Search actions, details, files…" placeholderTextColor={C.muted} style={[W.input, { flex: 1 }]} /><Pressable onPress={load} style={[W.tlChip, { backgroundColor: C.solid }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>{loading ? '…' : 'Refresh'}</Text></Pressable></View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingVertical: 10 }}>{['all', 'approvals', 'tools', 'files', 'handoffs', 'system'].map((c) => <Pressable key={c} onPress={() => setCategory(c)} style={[W.tlChip, category === c && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, category === c && { color: C.primary }]}>{c[0].toUpperCase() + c.slice(1)}</Text></Pressable>)}</ScrollView>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 8 }}>{['all', '1', '7', '30'].map((d) => <Pressable key={d} onPress={() => setDateFilter(d)} style={[W.tlChip, dateFilter === d && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, dateFilter === d && { color: C.primary }]}>{d === 'all' ? 'Any time' : d + ' days'}</Text></Pressable>)}</ScrollView>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 6 }}>{[['all', 'All agents'], ...(bots || []).filter((b) => !b.archived).map((b) => [String(b.id), b.name])].map(([id, name]) => <Pressable key={id} onPress={() => setAgentFilter(id)} style={[W.tlChip, agentFilter === id && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, agentFilter === id && { color: C.primary }]}>{name}</Text></Pressable>)}</ScrollView>
+          {!!err && <Text style={{ color: C.bad, fontSize: 12, marginBottom: 8 }}>{err}</Text>}
           <Text style={[W.section, { marginBottom: 8, marginTop: 14 }]}>Audit Trail</Text>
-          {!logs.length ? <Text style={W.mutedC}>No audit entries yet.</Text> : (
-            logs.map((l) => (
-              <View key={l.id} style={W.tlRow}>
+          {!visible.length ? <Text style={W.mutedC}>{q || category !== 'all' ? 'No matching audit entries.' : 'No audit entries yet.'}</Text> : (
+            visible.map((l) => (
+                  <View key={String(l.id) + l.source} style={W.tlRow}>
                 <View style={[W.tlDot, { backgroundColor: C.muted }]} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={W.tlWho} numberOfLines={1}>{l.action || 'event'}</Text>
-                  <Text style={W.tlWhen}>{agoTime(l.created_at)}{l.target ? ' · ' + l.target : ''}</Text>
+                  <Text style={W.tlWhen}>{l.bot_name ? l.bot_name + ' · ' : ''}{agoTime(l.ts || l.created_at)}{l.target ? ' · ' + l.target : ''}</Text>
+                  {l.status ? <Text style={[W.tlWhen, { color: l.status === 'error' || l.status === 'failed' ? C.bad : C.muted }]}>Status: {l.status}</Text> : null}
                   {l.details ? <Text style={{ color: C.muted, fontSize: 11 }}>{String(l.details).slice(0, 200)}</Text> : null}
                 </View>
               </View>
@@ -3732,6 +5330,216 @@ export function AuditLogView({ conn, account, onAvatar }) {
       </ScrollView>
     </View>
   );
+}
+
+// Reference screens: live account notifications and model/provider health.
+// These are backed by the platform APIs; they never synthesize activity.
+export function ControlCentreView({ conn, account, onAvatar, bots = [], busy = {} }) {
+  const [stats, setStats] = useState(null);
+  const [services, setServices] = useState(null);
+  const [err, setErr] = useState('');
+  const load = useCallback(async () => {
+    const [analytics, status, device, computer, providers, notifications] = await Promise.allSettled([
+      api('/api/analytics/system'), api('/api/status'), api('/api/device/status'), api('/api/computer'), api('/api/providers'), api('/api/notifications?unread_only=1&limit=100'),
+    ]);
+    const value = (r) => r.status === 'fulfilled' ? r.value : null;
+    const s = value(status), c = value(computer), d = value(device);
+    setStats(value(analytics));
+    setServices({
+      api: analytics.status === 'fulfilled' ? 'online' : 'unavailable',
+      database: analytics.status === 'fulfilled' ? 'responding' : 'unavailable',
+      browser: s && s.computer ? (s.computer.browser_error ? 'error' : s.computer.browser && s.computer.browser.running ? 'available' : 'idle') : 'unknown',
+      computer: c ? (c.sandbox && c.sandbox.available ? 'sandbox available' : 'sandbox unavailable') : 'unknown',
+      device: d ? (d.connected === false || Number(d.connected || d.devices || 0) === 0 ? 'not connected' : 'connected') : 'unknown',
+      providers: value(providers) ? `${(value(providers).providers || value(providers)).length} configured · not tested` : 'unknown',
+      alerts: value(notifications) ? (Array.isArray(value(notifications)) ? value(notifications).length : (value(notifications).notifications || []).length) : null,
+      scheduler: 'not monitored by this server API',
+    });
+    setErr(analytics.status === 'rejected' ? String(analytics.reason && analytics.reason.message || analytics.reason) : '');
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const actualBusy = stats && stats.busy ? Object.keys(stats.busy).length : Object.keys(busy || {}).length;
+  const tiles = [
+    ['Bots', bots.filter((b) => !b.archived).length, C.primary],
+      ['Task runs', stats ? stats.total_turns : '—', C.violet],
+    ['Uptime', stats ? stats.uptime_hours + 'h' : '—', C.ok],
+    ['Tokens this week', stats ? Number(stats.week_tokens || 0).toLocaleString() : '—', C.orangeT],
+  ];
+  return <View style={W.screen}>
+    <WebTopBar title="Control Centre" showBack conn={conn} showSearch showNew={false} account={account} onAvatar={onAvatar} />
+    <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
+      <View style={[W.museCard, { flexDirection: 'row', alignItems: 'center', padding: 14, gap: 10, marginBottom: 12 }]}><View style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: err ? C.bad : C.ok }} /><View style={{ flex: 1 }}><Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>{err ? 'Platform status partially unavailable' : 'Live platform health'}</Text><Text style={W.museSub}>{err || (conn ? 'Live connection active' : 'Service API responding')}</Text></View><Pressable onPress={load} style={W.tlChip}><Text style={W.tlChipT}>Refresh</Text></Pressable></View>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{tiles.map(([label, value, color]) => <View key={label} style={[W.museCard, { width: '48%', minHeight: 82, padding: 12 }]}><Text style={[W.museSub, { color }]}>{label}</Text><Text style={{ color: C.text, fontWeight: '900', fontSize: 20, marginTop: 5 }} numberOfLines={1}>{value}</Text></View>)}</View>
+      <Text style={W.museSection}>Active processes</Text>
+      {actualBusy ? <View style={[W.museCard, { padding: 13, flexDirection: 'row', alignItems: 'center', gap: 10 }]}><View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: C.ok }} /><View style={{ flex: 1 }}><Text style={{ color: C.text, fontWeight: '800' }}>Agent executions</Text><Text style={W.museSub}>{actualBusy} currently active</Text></View><Text style={{ color: C.primary, fontWeight: '800' }}>Live</Text></View> : <Text style={W.museSub}>No active executions right now.</Text>}
+      <View style={[W.museCard, { padding: 13, marginTop: 10 }]}><Text style={{ color: C.text, fontWeight: '800' }}>Agents</Text>{bots.filter((b) => !b.archived).slice(0, 12).map((b) => <View key={b.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line }}><Text style={{ fontSize: 17 }}>{b.emoji || '🤖'}</Text><Text style={{ color: C.text, flex: 1, fontWeight: '700' }} numberOfLines={1}>{b.name}</Text><Text style={{ color: busy[b.id] ? C.primary : C.ok, fontSize: 11, fontWeight: '700' }}>{busy[b.id] ? 'Working' : 'Ready'}</Text></View>)}{!bots.length && <Text style={[W.museSub, { marginTop: 8 }]}>No agents created yet.</Text>}</View>
+      <Text style={W.museSection}>Connected services</Text>
+      {!services ? <Text style={W.museSub}>Checking live service endpoints…</Text> : Object.entries(services).map(([name, value]) => { const label = String(value); const healthy = ['online','responding','available','connected','sandbox available'].includes(label); const unknown = ['unknown','not monitored by this server API'].includes(label); return <View key={name} style={[W.museCard,{padding:11,marginBottom:7,flexDirection:'row',alignItems:'center',gap:8}]}><View style={{width:8,height:8,borderRadius:4,backgroundColor:healthy?C.ok:unknown?C.muted:C.warn}}/><Text style={{color:C.text,fontWeight:'700',flex:1,textTransform:'capitalize'}}>{name.replace(/_/g,' ')}</Text><Text style={{color:healthy?C.ok:unknown?C.muted:C.warn,fontSize:12}}>{value === null ? 'No unread alerts' : label}</Text></View>; })}
+    </ScrollView>
+  </View>;
+}
+
+export function NotificationsView({ conn, account, onAvatar, onOpenThread }) {
+  const [items, setItems] = useState(null);
+  const [filter, setFilter] = useState('all');
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    try { const d = await api('/api/notifications?limit=100'); setItems(Array.isArray(d) ? d : (d.notifications || [])); setError(''); }
+    catch (e) { setError(readableError(e, 'Notifications could not be loaded. Check your connection and try again.')); setItems([]); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const readOne = async (n) => {
+    try { await api('/api/notifications/' + n.id + '/read', { method: 'POST', body: '{}' }); await load(); }
+    catch (e) { Alert.alert('Could not update notification', String(e.message || e)); }
+  };
+  const readAll = async () => {
+    try { await api('/api/notifications/read', { method: 'POST', body: '{}' }); await load(); }
+    catch (e) { Alert.alert('Could not mark notifications read', String(e.message || e)); }
+  };
+  const categoryOf = (n) => {
+    const k = String(n.kind || n.type || n.title || '').toLowerCase();
+    if (/approv|question|takeover/.test(k)) return 'approval';
+    if (/finish|complete|done/.test(k)) return 'completed';
+    if (/fail|error|crash/.test(k)) return 'failed';
+    if (/handoff|delegate/.test(k)) return 'handoff';
+    if (/followup|reminder|goal/.test(k)) return 'reminder';
+    return 'system';
+  };
+  const visible = (items || []).filter((n) => filter === 'all' || (filter === 'unread' ? !n.read : categoryOf(n) === filter));
+  const openNotification = async (n) => {
+    if (!n.read) await readOne(n);
+    if (n.thread_id && onOpenThread) onOpenThread(n.thread_id, n.title || 'Agent update', n.bot_id);
+  };
+  return (
+    <View style={W.screen}>
+      <WebTopBar title="Notifications" showBack conn={conn} showSearch showNew={false} account={account} onAvatar={onAvatar} />
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 14 }}>
+          {['all', 'unread', 'approval', 'completed', 'failed', 'handoff', 'reminder', 'system'].map((f) => <Pressable key={f} onPress={() => setFilter(f)} style={[W.tlChip, filter === f && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, filter === f && { color: C.onSolid }]}>{f === 'all' ? 'All' : f === 'unread' ? 'Unread' : f[0].toUpperCase() + f.slice(1)}</Text></Pressable>)}
+          <View style={{ flex: 1 }} />
+          <Pressable onPress={readAll} style={W.tlChip}><Text style={W.tlChipT}>Mark all read</Text></Pressable>
+        </View>
+        {!!error && <View style={{ marginBottom: 10, flexDirection: 'row', alignItems: 'center', gap: 10 }}><Text style={{ color: C.bad, flex: 1 }}>{error}</Text><Pressable onPress={load} style={W.tlChip}><Text style={W.tlChipT}>Retry</Text></Pressable></View>}
+          {items === null ? <Text style={W.mutedC}>Loading notifications…</Text> : !visible.length ? <Text style={W.mutedC}>{filter === 'unread' ? 'You are all caught up.' : 'No notifications in this category.'}</Text> : visible.map((n) => (
+          <Pressable key={n.id} onPress={() => openNotification(n)} style={[W.museCard, { padding: 13, marginBottom: 8, flexDirection: 'row', gap: 10, alignItems: 'flex-start', borderColor: n.read ? C.line : C.primary + '55' }]}>
+            <View style={{ width: 9, height: 9, borderRadius: 5, marginTop: 5, backgroundColor: n.read ? C.muted : C.primary }} />
+            <View style={{ flex: 1 }}><Text style={{ color: C.primary, fontWeight: '800', fontSize: 10, textTransform: 'uppercase' }}>{categoryOf(n)}</Text><Text style={{ color: C.text, fontWeight: '800', fontSize: 13, marginTop: 2 }}>{n.title || n.type || 'Notification'}</Text><Text style={[W.museSub, { marginTop: 3 }]}>{n.body || n.message || ''}</Text><Text style={[W.museSub, { fontSize: 10.5, marginTop: 5 }]}>{n.bot_name ? n.bot_name + ' · ' : ''}{agoTime(n.created_at || n.ts)}{n.thread_id ? ' · Open conversation' : ''}</Text></View>
+          </Pressable>
+        ))}
+      </ScrollView>
+    </View>
+  );
+}
+
+export function ProvidersView({ conn, account, onAvatar }) {
+  const [rows, setRows] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [tested, setTested] = useState({});
+  const [editing, setEditing] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const load = useCallback(async () => {
+    try { const d = await api('/api/providers'); setRows(Array.isArray(d) ? d : (d.providers || d.profiles || [])); setError(''); }
+    catch (e) { setRows([]); setError(String(e.message || e)); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const test = async (p) => {
+    setBusy(p.id); setTested((v) => ({ ...v, [p.id]: null }));
+    try { const d = await api('/api/providers/' + encodeURIComponent(p.id) + '/test', { method: 'POST', body: JSON.stringify({ full: true }) }); setTested((v) => ({ ...v, [p.id]: { ok: !!(d.chat && d.chat.ok), count: (d.models || []).length, models: d.models || [], warnings: d.warnings || [], chatError: d.chat && d.chat.error || '' } })); }
+    catch (e) { setTested((v) => ({ ...v, [p.id]: { ok: false, error: String(e.message || e) } })); }
+    setBusy('');
+  };
+  const saveProvider = async () => {
+    if (!editing) return;
+    setSaving(true);
+    try {
+      const pid = editing.is_new
+        ? String(editing.id || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 64)
+        : editing.id;
+      if (!pid) throw new Error('Enter a provider ID using letters, numbers, dots, dashes or underscores.');
+      if (editing.is_new && (rows || []).some((row) => row.id === pid)) throw new Error('That provider ID already exists. Choose another ID.');
+      const payload = { label: editing.label, kind: editing.kind, base_url: editing.base_url, model: editing.model,
+        needs_key: editing.needs_key !== false, make_default: !!editing.make_default };
+      if (String(editing.api_key || '').trim()) payload.api_key = editing.api_key.trim();
+      if (String(editing.fallback_api_key || '').trim()) payload.fallback_api_key = editing.fallback_api_key.trim();
+      if (editing.clear_fallback) payload.fallback_api_keys = [];
+      await api('/api/providers/' + encodeURIComponent(pid), { method: 'PUT', body: JSON.stringify(payload) });
+      setEditing(null); await load();
+    } catch (e) { Alert.alert('Could not save provider', String(e.message || e)); }
+    setSaving(false);
+  };
+  const addCustomProvider = () => setEditing({ id: 'custom-' + Date.now().toString(36), label: '', kind: 'openai',
+    base_url: '', model: '', api_key: '', fallback_api_key: '', clear_fallback: false,
+    make_default: false, needs_key: true, is_new: true });
+  return (
+    <View style={W.screen}>
+      <WebTopBar title="Models & Providers" showBack conn={conn} showSearch showNew={false} account={account} onAvatar={onAvatar} />
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
+        <View style={[W.museCard, { padding: 14, marginBottom: 14, backgroundColor: C.primarySoft }]}><Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>Provider connections</Text><Text style={[W.museSub, { marginTop: 4 }]}>Set the default provider, endpoint and model; save credentials securely; configure fallback keys; and test the saved connection. Stored keys are never displayed.</Text></View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 9, marginBottom: 12 }}><Pressable onPress={addCustomProvider} style={[W.pillBtn, { backgroundColor: C.solid }]}><Text style={{ color: C.onSolid, fontWeight: '800' }}>＋ Add custom provider</Text></Pressable><Text style={[W.museSub, { flex: 1, minWidth: 170 }]}>OpenAI-compatible APIs and Anthropic-compatible endpoints are supported.</Text></View>
+        {!!error && <Text style={{ color: C.bad, marginBottom: 10 }}>{error}</Text>}
+        {rows === null ? <Text style={W.mutedC}>Loading providers…</Text> : !rows.length ? <Text style={W.mutedC}>No providers are configured on this server.</Text> : rows.map((p) => {
+          const result = tested[p.id];
+          return <View key={p.id} style={[W.museCard, { padding: 13, marginBottom: 9 }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}><View style={{ width: 38, height: 38, borderRadius: 12, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: C.primary, fontWeight: '900', fontSize: 17 }}>{String(p.label || p.id || '?').slice(0, 1).toUpperCase()}</Text></View><View style={{ flex: 1 }}><Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>{p.label || p.id}{p.is_default ? ' · Default' : ''}</Text><Text style={W.museSub}>{p.model || 'Provider default model'} · {p.key_set ? 'Credential saved' : p.needs_key === false ? 'No key required' : 'Credential needed'}</Text><Text style={[W.museSub, { color: result ? (result.ok ? C.ok : C.bad) : C.muted }]}>{result ? (result.ok ? 'Connection verified' : 'Last connection test failed') : 'Connection not tested this session'}</Text></View><View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: result ? (result.ok ? C.ok : C.bad) : C.muted }} /></View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 9, gap: 8, flexWrap: 'wrap' }}><Pressable onPress={() => test(p)} disabled={busy === p.id} style={[W.tlChip, { backgroundColor: C.solid, opacity: busy === p.id ? 0.6 : 1 }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>{busy === p.id ? 'Testing…' : 'Test model & chat'}</Text></Pressable><Pressable onPress={() => setEditing({ id: p.id, label: p.label || p.id, kind: p.kind || 'openai', base_url: p.base_url || '', model: p.model || '', api_key: '', fallback_api_key: '', clear_fallback: false, make_default: !!p.is_default, needs_key: p.needs_key !== false, is_new: false })} style={W.tlChip}><Text style={W.tlChipT}>Configure</Text></Pressable>{result && <Text style={{ color: result.ok ? C.ok : C.bad, fontSize: 11, flex: 1 }}>{result.ok ? `${result.count} models; live chat OK` : (result.error || result.chatError || 'Provider did not complete a test chat')}</Text>}</View>
+            {!!(result && result.ok && result.models.length) && <Text style={[W.museSub, { marginTop: 7 }]} numberOfLines={3}>Available models: {result.models.slice(0, 12).map((m) => typeof m === 'string' ? m : m.id || m.name).join(' · ')}</Text>}
+            {!!(result && result.ok && result.warnings.length) && <Text style={[W.museSub, { color: C.warn, marginTop: 6 }]}>{result.warnings.join(' · ')}</Text>}
+          </View>;
+        })}
+        <Pressable onPress={load} style={[W.tlChip, { alignSelf: 'flex-start', marginTop: 4 }]}><Text style={W.tlChipT}>Refresh providers</Text></Pressable>
+      </ScrollView>
+      <Modal visible={!!editing} transparent animationType="slide" onRequestClose={() => setEditing(null)}>
+        <View style={{ flex: 1, justifyContent: 'flex-end', backgroundColor: '#0007' }}><View style={{ maxHeight: '90%', backgroundColor: C.card, borderTopLeftRadius: 22, borderTopRightRadius: 22, padding: 18, paddingBottom: 28 }}>
+          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 12 }}><Text style={{ color: C.text, fontSize: 18, fontWeight: '900', marginBottom: 4 }}>{editing && editing.is_new ? 'Add custom provider' : 'Configure provider'}</Text><Text style={[W.museSub, { marginBottom: 14 }]}>Credentials stay on the server and are never loaded back into this form. Save first, then test the connection from the provider card.</Text>
+            {editing && editing.is_new && <View style={{ marginBottom: 10 }}><Text style={[W.museSub,{marginBottom:4}]}>Provider ID</Text><TextInput value={editing.id} onChangeText={(v) => setEditing((x) => ({ ...x, id: v }))} autoCapitalize="none" style={W.input} placeholder="custom-provider" placeholderTextColor={C.muted} /></View>}
+            <Text style={[W.museSub,{marginBottom:5}]}>API format</Text><View style={{ flexDirection: 'row', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}><Pressable onPress={() => setEditing((x) => ({ ...x, kind: 'openai' }))} style={[W.tlChip, editing && editing.kind === 'openai' && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, editing && editing.kind === 'openai' && { color: C.primary }]}>OpenAI-compatible</Text></Pressable><Pressable onPress={() => setEditing((x) => ({ ...x, kind: 'anthropic' }))} style={[W.tlChip, editing && editing.kind === 'anthropic' && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, editing && editing.kind === 'anthropic' && { color: C.primary }]}>Anthropic-compatible</Text></Pressable></View>
+            {[['label','Display name'],['base_url','Base URL'],['model','Default model']].map(([k,label]) => <View key={k} style={{ marginBottom: 10 }}><Text style={[W.museSub,{marginBottom:4}]}>{label}</Text><TextInput value={editing && editing[k]} onChangeText={(v) => setEditing((x) => ({ ...x, [k]: v }))} autoCapitalize="none" style={W.input} placeholder={label} placeholderTextColor={C.muted} /></View>)}
+            {!!(tested[editing && editing.id] && tested[editing.id].ok && tested[editing.id].models.length) && <View style={{marginBottom:10}}><Text style={[W.museSub,{marginBottom:5}]}>Choose a model found by the last connection test</Text><View style={{flexDirection:'row',flexWrap:'wrap',gap:6}}>{tested[editing.id].models.slice(0,20).map((m,i)=>{const id=typeof m==='string'?m:m.id||m.name;return id?<Pressable key={i} onPress={()=>setEditing((x)=>({...x,model:String(id)}))} style={[W.tlChip,editing.model===String(id)&&{backgroundColor:C.primarySoft}]}><Text style={[W.tlChipT,editing.model===String(id)&&{color:C.primary}]}>{String(id)}</Text></Pressable>:null})}</View></View>}
+            <View style={{ marginBottom: 10 }}><Text style={[W.museSub,{marginBottom:4}]}>API key · leave blank to keep saved key</Text><TextInput value={editing && editing.api_key} onChangeText={(v) => setEditing((x) => ({ ...x, api_key: v }))} autoCapitalize="none" secureTextEntry style={W.input} placeholder="Enter new API key" placeholderTextColor={C.muted} /></View>
+            <View style={{ marginBottom: 10 }}><Text style={[W.museSub,{marginBottom:4}]}>Fallback keys · optional, comma or newline separated</Text><TextInput value={editing && editing.fallback_api_key} onChangeText={(v) => setEditing((x) => ({ ...x, fallback_api_key: v }))} autoCapitalize="none" secureTextEntry multiline style={[W.input,{minHeight:60,textAlignVertical:'top'}]} placeholder="Add fallback keys" placeholderTextColor={C.muted} /></View>
+            <Pressable onPress={() => setEditing((x) => ({ ...x, needs_key: x.needs_key === false }))} style={{ flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 8 }}><Text style={{ fontSize: 17, color: C.primary }}>{editing && editing.needs_key !== false ? '☑' : '□'}</Text><Text style={{ color: C.text, fontWeight: '700' }}>Endpoint requires an API key</Text></Pressable>
+            <Pressable onPress={() => setEditing((x) => ({ ...x, clear_fallback: !x.clear_fallback }))} style={{ flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 8 }}><Text style={{ fontSize: 17, color: C.primary }}>{editing && editing.clear_fallback ? '☑' : '□'}</Text><Text style={{ color: C.text, fontWeight: '700' }}>Remove all saved fallback keys</Text></Pressable>
+            <Pressable onPress={() => setEditing((x) => ({ ...x, make_default: !x.make_default }))} style={{ flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 10 }}><Text style={{ fontSize: 17, color: C.primary }}>{editing && editing.make_default ? '☑' : '□'}</Text><Text style={{ color: C.text, fontWeight: '700' }}>Use as default model provider</Text></Pressable>
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}><Pressable onPress={saveProvider} disabled={saving} style={[W.pillBtn,{backgroundColor:C.solid,flex:1}]}><Text style={{color:C.onSolid,fontWeight:'800',textAlign:'center'}}>{saving ? 'Saving…' : 'Save provider'}</Text></Pressable><Pressable onPress={() => setEditing(null)} style={[W.pillBtn,{backgroundColor:C.panel2}]}><Text style={{color:C.text,fontWeight:'700'}}>Cancel</Text></Pressable></View>
+          </ScrollView>
+        </View></View>
+      </Modal>
+    </View>
+  );
+}
+
+export function AccountSecurityView({ conn, account, onAvatar, onGoView, onSignOut, bots = [] }) {
+  const [profile, setProfile] = useState(null);
+  const [sessions, setSessions] = useState(null);
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    const [meResult, sessionResult] = await Promise.allSettled([api('/api/me'), api('/api/sessions')]);
+    if (meResult.status === 'fulfilled') setProfile(meResult.value);
+    else setError(String(meResult.reason && meResult.reason.message || meResult.reason));
+    if (sessionResult.status === 'fulfilled') setSessions(sessionResult.value.sessions || []);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const revoke = async (s) => {
+    Alert.alert('Sign out this session?', 'You will need to sign in again on this device.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Sign out', style: 'destructive', onPress: async () => { try { await api('/api/sessions/' + encodeURIComponent(s.id), { method: 'DELETE' }); if (s.current && onSignOut) onSignOut(); await load(); } catch (e) { Alert.alert('Could not revoke session', String(e.message || e)); } } },
+    ]);
+  };
+  return <View style={W.screen}>
+    <WebTopBar title="Account & Security" showBack conn={conn} account={account} onAvatar={onAvatar} />
+    <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }}>
+      {!!error && <Text style={{ color: C.bad, marginBottom: 10 }}>{error}</Text>}
+      <View style={[W.museCard,{padding:15,marginBottom:12}]}><Text style={{color:C.text,fontSize:17,fontWeight:'900'}}>{profile && (profile.name || profile.email) || account || 'Account'}</Text><Text style={[W.museSub,{marginTop:3}]}>{profile && profile.email || account || 'Signed in account'}</Text><View style={{flexDirection:'row',gap:8,marginTop:10}}><Text style={[W.tlChipT,{color:C.primary,backgroundColor:C.primarySoft,padding:6,borderRadius:9}]}>{profile && profile.plan ? String(profile.plan).toUpperCase() : 'Plan information unavailable'}</Text>{profile && profile.is_admin ? <Text style={[W.tlChipT,{color:C.ok,backgroundColor:C.okSoft,padding:6,borderRadius:9}]}>Administrator</Text> : null}</View></View>
+      <Text style={W.museSection}>Sessions</Text>
+      {sessions === null ? <Text style={W.museSub}>Loading session information…</Text> : !sessions.length ? <View style={[W.museCard,{padding:12,marginBottom:12}]}><Text style={W.museSub}>This sign-in method does not expose session details to the app, or no web session is active.</Text></View> : sessions.map((s) => <View key={s.id} style={[W.museCard,{padding:12,marginBottom:8,flexDirection:'row',alignItems:'center',gap:10}]}><Text style={{fontSize:20}}>📱</Text><View style={{flex:1}}><Text style={{color:C.text,fontWeight:'800'}}>{s.current ? 'This device' : 'Session'}</Text><Text style={W.museSub}>{s.expires_at ? 'Expires ' + new Date(Number(s.expires_at)*1000).toLocaleString() : 'Expiry unavailable'}</Text></View><Pressable onPress={() => revoke(s)} style={W.tlChip}><Text style={[W.tlChipT,{color:C.bad}]}>Revoke</Text></Pressable></View>)}
+      <Text style={W.museSection}>Access & integrations</Text>
+      {[["connectors","Plugins & MCP trust","Manage connected services and trust levels"],["apiKeys","API keys","Create and revoke application keys"],["providers","Models & providers","Configure providers without exposing stored secrets"],["set","App settings","Device, diagnostics and sign-in settings"]].map(([id,title,sub]) => <Pressable key={id} onPress={() => onGoView && onGoView(id)} style={[W.museCard,{padding:13,marginBottom:8,flexDirection:'row',alignItems:'center',gap:10}]}><View style={{flex:1}}><Text style={{color:C.text,fontWeight:'800'}}>{title}</Text><Text style={W.museSub}>{sub}</Text></View><Text style={{color:C.muted,fontSize:18}}>›</Text></Pressable>)}
+      <Text style={W.museSection}>Agent ownership</Text>
+      {(bots || []).filter((b) => !b.archived).map((b) => <View key={b.id} style={[W.museCard,{padding:11,marginBottom:7,flexDirection:'row',alignItems:'center',gap:8}]}><Text style={{fontSize:18}}>{b.emoji || '🤖'}</Text><View style={{flex:1}}><Text style={{color:C.text,fontWeight:'700'}}>{b.name}</Text><Text style={W.museSub}>Permissions: {Array.isArray(b.grants) ? (b.grants.length ? b.grants.join(', ') : 'none granted') : 'managed by server'}</Text></View></View>)}
+      <Text style={[W.museSub,{marginTop:8}]}>Stored provider secrets are masked by the server. Review each agent’s tool grants and approval mode before enabling consequential actions.</Text>
+    </ScrollView>
+  </View>;
 }
 
 // ---------------------------------------------------------------- api keys
@@ -3755,6 +5563,10 @@ export function ApiKeysView({ conn, account, onAvatar }) {
       await load();
     } catch (e) { Alert.alert('Error', String(e.message || e)); }
   };
+  const deleteKey = (k) => Alert.alert('Revoke API key?', k.name + ' will stop working immediately.', [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Revoke', style: 'destructive', onPress: async () => { try { await api('/api/api-keys/' + encodeURIComponent(k.id), { method: 'DELETE' }); await load(); } catch (e) { Alert.alert('Could not revoke key', String(e.message || e)); } } },
+  ]);
 
   return (
     <View style={W.screen}>
@@ -3770,19 +5582,20 @@ export function ApiKeysView({ conn, account, onAvatar }) {
           </View>
           {secret ? (
             <View style={[W.tlChip, { backgroundColor: C.panel2, marginBottom: 12 }]}>
-              <Text style={{ color: C.text, fontFamily: 'monospace', fontSize: 11 }}>{secret}</Text>
+              <Text selectable style={{ color: C.text, fontFamily: 'monospace', fontSize: 11 }}>{secret}</Text>
               <Text style={{ color: C.muted, fontSize: 10, marginTop: 4 }}>Copy this secret now. It is not shown again.</Text>
             </View>
           ) : null}
           <Text style={[W.section, { marginBottom: 8 }]}>Keys</Text>
           {!keys.length ? <Text style={W.mutedC}>No API keys yet.</Text> : (
             keys.map((k) => (
-              <View key={k.id} style={W.tlRow}>
+                <View key={k.id} style={W.tlRow}>
                 <View style={[W.tlDot, { backgroundColor: k.active ? C.ok : C.bad }]} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={W.tlWho} numberOfLines={1}>{k.name}</Text>
                   <Text style={W.tlWhen}>{k.active ? 'Active' : 'Inactive'} · created {agoTime(k.created_at)}</Text>
                 </View>
+                <Pressable onPress={() => deleteKey(k)} style={W.tlChip}><Text style={[W.tlChipT,{color:C.bad}]}>Revoke</Text></Pressable>
               </View>
             ))
           )}
@@ -3811,4 +5624,3 @@ function auth_mod_plan_label(plan) {
 function auth_mod_all_plans() {
   return PLANS;
 }
-

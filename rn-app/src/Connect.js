@@ -1,7 +1,7 @@
 // Connectors & MCP servers: grant apps to your Bots from the phone.
 // Authorization and setup pages open in an in-app overlay (WebView), closing
 // automatically when the platform hands control back to the ZerotheBot server.
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, TextInput, Pressable, ScrollView, Modal, StyleSheet, ActivityIndicator, Linking, Platform, AppState, Alert } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
@@ -52,13 +52,18 @@ function Connectors() {
   const [overlay, setOverlay] = useState(null);   // {url, ptit, auto}
   // remember the last connect URL attempt for retry / debugging + external open
   const [externalUrl, setExternalUrl] = useState('');
+  const loadRef = useRef(false);
   const load = useCallback(async () => {
+    if (loadRef.current) return;
+    loadRef.current = true;
     try {
-      const d = await api('/api/plugins');
+      const d = await api('/api/plugins', { timeout: 30000 });
       setRows(d.plugins || []);
       setCatalog(d.catalog || []);
       setCanInstall(!!d.install_allowed);
+      setMsg('');
     } catch (e) { setMsg(String(e.message || e)); }
+    finally { loadRef.current = false; }
   }, []);
   useEffect(() => { load(); }, [load]);
   // Coming back from the system browser must refresh the list even when the deep
@@ -122,6 +127,31 @@ function Connectors() {
     } catch (e) { setMsg(pid + ': ' + (e.message || 'failed')); }
     setBusyId('');
   };
+  const addAccount = async (p, label) => {
+    const accountLabel = String(label || '').trim();
+    if (!accountLabel) { Alert.alert('Name this account', 'Use a label like work or personal so you can tell connected accounts apart.'); return; }
+    setBusyId(p.id + 'account'); setMsg('');
+    try {
+      const mobile = Platform.OS !== 'web';
+      const d = await api('/api/plugins/' + p.id + '/accounts/start' + (mobile ? '?mobile=1' : ''),
+        { method: 'POST', body: JSON.stringify({ label: accountLabel }) });
+      if (!/^https?:/.test(d.url || '')) throw new Error('Provider sign-in did not return a valid URL.');
+      if (mobile) {
+        setExternalUrl(d.url); setMsg('Finish signing in to ' + p.name + ' (' + accountLabel + ') in your browser…');
+        await Linking.openURL(d.url);
+      } else {
+        setOverlay({ url: d.url, name: p.name + ' · ' + accountLabel, auto: true, pid: p.id });
+      }
+      await load();
+    } catch (e) { setMsg(p.name + ': ' + (e.message || 'could not add account')); }
+    finally { setBusyId(''); }
+  };
+  const removeAccount = (p, account) => Alert.alert('Disconnect ' + (account.label || 'account') + '?',
+    'This removes this account’s saved sign-in from ZerotheBot. It does not delete data at the provider.',
+    [{ text: 'Cancel', style: 'cancel' }, { text: 'Disconnect', style: 'destructive', onPress: async () => {
+      try { await api('/api/plugins/' + p.id + '/accounts/' + encodeURIComponent(account.account_id), { method: 'DELETE' }); await load(); }
+      catch (e) { Alert.alert('Could not disconnect account', String(e.message || e)); }
+    } }]);
   const installOne = async (c) => {
     setBusyId('i:' + c.id); setMsg('');
     try {
@@ -183,7 +213,7 @@ function Connectors() {
       )}
       <ScrollView style={{ flex: 1 }} contentContainerStyle={st.list}>
         <DeviceBridge onMsg={setMsg} />
-        {rows.map((p) => <Row key={p.id} p={p} act={act} busyId={busyId} onMsg={setMsg} onRemove={removeOne} reload={load} />)}
+        {rows.map((p) => <Row key={p.id} p={p} act={act} busyId={busyId} onMsg={setMsg} onRemove={removeOne} reload={load} onAddAccount={addAccount} onRemoveAccount={removeAccount} />)}
 
         {!!avail.length && (
           <View style={st.card}>
@@ -237,12 +267,17 @@ function Connectors() {
 // ------------------------------------------------------- device bridge (phone)
 // Lets Bots act on this phone (open apps, tap, type) through the AccessibilityService
 // that ships inside the APK. The user must switch it on once in system settings.
-function DeviceBridge({ onMsg }) {
+export function DeviceBridge({ onMsg }) {
   const [stt, setStt] = useState(null);
   const [busy, setBusy] = useState('');
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const pollRef = useRef(false);
   const load = useCallback(async () => {
-    try { setStt(await api('/api/device/status')); }
+    if (pollRef.current) return;   // an 8 s timer must not stack on a slow answer
+    pollRef.current = true;
+    try { setStt(await api('/api/device/status', { timeout: 10000 })); }
     catch (e) { setStt({ connected: false, error: String(e.message || e) }); }
+    finally { pollRef.current = false; }
   }, []);
   useEffect(() => {
     load();
@@ -265,7 +300,22 @@ function DeviceBridge({ onMsg }) {
     } catch (e) { onMsg && onMsg(String(e.message || e)); }
     setBusy('');
   };
+  const savePolicy = async (policy) => {
+    if (policy === 'always') {
+      const go = await new Promise((resolve) => Alert.alert('Allow phone actions automatically?',
+        'Bots with access to the Device Bridge can open apps, inspect visible screen text, tap controls and type. This removes action-by-action approval for this phone.',
+        [{ text: 'Cancel', style: 'cancel', onPress: () => resolve(false) }, { text: 'Allow automatically', style: 'destructive', onPress: () => resolve(true) }]));
+      if (!go) return;
+    }
+    setPolicyBusy(true);
+    try {
+      const out = await api('/api/device/policy', { method: 'PUT', body: JSON.stringify({ policy }) });
+      setStt((prev) => ({ ...(prev || {}), policy: out.policy || policy }));
+    } catch (e) { Alert.alert('Could not update phone policy', String(e.message || e)); }
+    finally { setPolicyBusy(false); }
+  };
   const on = !!(stt && stt.connected);
+  const policy = ['ask', 'always', 'never'].includes(String(stt?.policy || 'ask')) ? String(stt?.policy || 'ask') : 'ask';
   return (
     <View style={st.card}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -280,6 +330,14 @@ function DeviceBridge({ onMsg }) {
       </Text>
       {!!(stt && stt.error) && <Text style={[l.cap, { color: C.bad }]}>{stt.error}</Text>}
       {on && <Text style={[l.cap, { color: C.ok }]}>Last seen {new Date((stt.last_seen || 0) * 1000).toLocaleTimeString()}</Text>}
+      <Text style={[l.cap, { color: C.text, fontWeight: '800', marginTop: 8 }]}>Bot permission on this phone</Text>
+      <View style={{ flexDirection: 'row', gap: 6 }}>
+        {[['ask', 'Ask each time'], ['always', 'Always allow'], ['never', 'Never allow']].map(([value, label]) => (
+          <Pressable key={value} disabled={policyBusy} onPress={() => savePolicy(value)} style={{ flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 12, borderWidth: 1, borderColor: policy === value ? C.primary : C.line, backgroundColor: policy === value ? C.primarySoft : C.panel2, opacity: policyBusy ? .55 : 1 }}>
+            <Text style={{ color: policy === value ? C.primary : C.text, fontSize: 10, fontWeight: '800', textAlign: 'center' }}>{label}</Text>
+          </Pressable>
+        ))}
+      </View>
       <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
         <Pressable onPress={enable} style={[l.btn, { flex: 1, backgroundColor: C.solid }]}><Text style={[l.btnT, { color: C.onSolid }]}>Enable on this phone</Text></Pressable>
         <Pressable onPress={test} disabled={busy === 'test'} style={[l.btn, { flex: 1, backgroundColor: C.panel2, borderWidth: 1, borderColor: C.line, opacity: busy === 'test' ? .5 : 1 }]}>
@@ -341,9 +399,10 @@ export function AuthModal({ o, onClose, onUrl }) {
   );
 }
 
-function Row({ p, act, busyId, onMsg, onRemove, reload }) {
+function Row({ p, act, busyId, onMsg, onRemove, reload, onAddAccount, onRemoveAccount }) {
   const [open, setOpen] = useState(false);
   const [vals, setVals] = useState({});
+  const [accountLabel, setAccountLabel] = useState('');
   const [saved, setSaved] = useState(false);
   const [busyLocal, setBusyLocal] = useState(false);
   const save = async () => {
@@ -359,7 +418,11 @@ function Row({ p, act, busyId, onMsg, onRemove, reload }) {
       if (onMsg) onMsg(p.name + ': ' + (e.message || 'could not save the keys'));
     }
   };
-  const chip = p.oauth && !p.connected ? ['not connected', C.warn] : p.configured ? ['ready', C.ok] : ['needs setup', C.warn];
+  const lifecycle = p.lifecycle_state || (p.oauth && !p.connected ? 'needs_auth' : p.configured ? 'connected' : 'needs_setup');
+  const chip = lifecycle === 'connected' ? [p.lifecycle_label || 'Connected', C.ok]
+    : lifecycle === 'disabled_by_policy' ? ['Disabled by policy', C.bad]
+    : lifecycle === 'expired' ? ['Reconnect required', C.warn]
+    : lifecycle === 'needs_auth' ? ['Sign-in required', C.warn] : ['Setup required', C.warn];
   const hasFields = (p.fields || []).length > 0;
   // One-field connectors (Notion, Linear, GitHub, Asana PAT, HubSpot private app,
   // X bearer, Mouser, Onshape keys) should not need a hidden form: paste the token
@@ -393,6 +456,13 @@ function Row({ p, act, busyId, onMsg, onRemove, reload }) {
       {!!p.managed && (
         <Text style={st.managed}>Uses this server’s Google app — just tap Connect, nothing to paste.</Text>
       )}
+      {!!(p.accounts || []).length && <View style={{ gap: 5, marginTop: 5 }}>
+        {(p.accounts || []).map((account) => <View key={account.account_id} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 }}>
+          <Text style={{ color: account.status === 'connected' ? C.ok : C.warn, fontSize: 11, fontWeight: '800' }}>●</Text>
+          <Text style={{ color: C.text, fontSize: 11, flex: 1 }}>{account.label} · {account.status === 'connected' ? 'Connected' : account.status === 'expired' ? 'Reconnect required' : 'Sign-in required'}</Text>
+          <Pressable onPress={() => onRemoveAccount && onRemoveAccount(p, account)} hitSlop={8}><Text style={{ color: C.bad, fontSize: 11, fontWeight: '700' }}>Disconnect</Text></Pressable>
+        </View>)}
+      </View>}
       {quick && !p.configured && (
         <View style={{ gap: 6, marginTop: 4 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -411,8 +481,12 @@ function Row({ p, act, busyId, onMsg, onRemove, reload }) {
       )}
       <View style={{ flexDirection: 'row', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
         {p.oauth ? (
-          <PBtn label={busyId === p.id + 'connect' ? 'opening…' : 'Connect'} onPress={() => act(p, 'connect')} />
+          <PBtn label={!p.allowed ? 'Disabled' : busyId === p.id + 'connect' ? 'opening…' : lifecycle === 'expired' ? 'Reconnect' : lifecycle === 'needs_auth' ? 'Authenticate' : 'Connect'} onPress={() => act(p, 'connect')} busy={!p.allowed || busyId === p.id + 'connect'} />
         ) : null}
+        {p.oauth && p.allowed && ((p.accounts || []).length + (['connected', 'expired'].includes(lifecycle) ? 1 : 0)) < Number(p.account_limit || 1) && <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 210 }}>
+          <TextInput style={[l.inl, { flex: 1, minWidth: 100 }]} value={accountLabel} onChangeText={setAccountLabel} placeholder="Account label (work)" placeholderTextColor={C.muted} autoCapitalize="words" />
+          <PBtn label={busyId === p.id + 'account' ? 'opening…' : 'Add account'} onPress={() => onAddAccount && onAddAccount(p, accountLabel)} busy={busyId === p.id + 'account'} />
+        </View>}
         {!!p.setup_url && <PBtn label={p.setup_label || 'Open setup'} ghost onPress={() => act(p, 'setup')} />}
         <PBtn label={busyId === p.id + 'test' ? 'testing…' : 'Test'} ghost onPress={() => act(p.id, 'test')} />
         {hasFields ? <PBtn label={open ? 'Hide setup' : 'Key / details'} ghost onPress={() => setOpen(!open)} /> : null}
@@ -433,6 +507,12 @@ function Row({ p, act, busyId, onMsg, onRemove, reload }) {
           {!!p.help && <Text style={l.help}>{p.help}</Text>}
         </View>
       )}
+      {p.provider_policy && <View style={{ marginTop: 5, padding: 9, borderRadius: 10, backgroundColor: C.panel2 }}>
+        <Text style={{ color: C.text, fontSize: 11, fontWeight: '800' }}>Provider access</Text>
+        <Text style={[l.cap, { marginBottom: 0 }]}>Auth: {(p.provider_policy.auth_methods || []).join(' + ') || 'not configured'} · accounts: {p.accounts?.length || (p.connected ? 1 : 0)}/{p.provider_policy.account_limit || 1}</Text>
+        <Text style={[l.cap, { marginBottom: 0 }]}>Read-only: {(p.provider_policy.read_only_tools || []).length} · approval-protected actions: {(p.provider_policy.approval_required_tools || []).length}</Text>
+        {!!(p.provider_policy.required_scopes || []).length && <Text style={[l.cap, { marginBottom: 0 }]} numberOfLines={3}>Requested access: {p.provider_policy.required_scopes.join(', ')}</Text>}
+      </View>}
       {!open && !!p.help && !!p.oauth ? null : null}
     </View>
   );
@@ -440,7 +520,7 @@ function Row({ p, act, busyId, onMsg, onRemove, reload }) {
 
 function PBtn({ label, onPress, ghost, busy }) {
   return (
-    <Pressable onPress={onPress} disabled={busy} style={({ pressed }) => [st.pb, !ghost && st.pbOn, pressed && { opacity: .85 }]}>
+    <Pressable onPress={onPress} disabled={busy} style={({ pressed }) => [st.pb, !ghost && st.pbOn, busy && { opacity: .48 }, pressed && { opacity: .85 }]}>
       <Text style={[st.pbT, !ghost && { color: C.onSolid }]}>{label}</Text>
     </Pressable>
   );

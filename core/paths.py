@@ -6,6 +6,7 @@ Everything the account owns lives under one data directory. The shared computer
 from __future__ import annotations
 
 import os
+import hashlib
 import sys
 from pathlib import Path
 
@@ -74,8 +75,16 @@ def workspace_dir() -> Path:
     return p
 
 
-def browser_profile_dir() -> Path:
-    return _sub("computer", "browser-profile")
+def browser_profile_dir(owner: str | None = None) -> Path:
+    """Persistent browser profile, partitioned by account when an owner is given.
+
+    The unscoped profile remains the legacy single-account location so existing
+    desktop/browser sessions keep working during account migration.
+    """
+    if not owner:
+        return _sub("computer", "browser-profile")
+    key = hashlib.sha256(owner.strip().lower().encode("utf-8")).hexdigest()[:32]
+    return _sub("computer", "browser-profiles", key)
 
 
 def screenshots_dir() -> Path:

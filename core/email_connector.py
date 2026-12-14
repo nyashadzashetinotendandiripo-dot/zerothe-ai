@@ -12,6 +12,8 @@ import imaplib
 import time
 from datetime import datetime, timedelta
 from email.header import decode_header
+from html import unescape
+import re
 from typing import Any
 
 from core import auth as auth_mod
@@ -86,6 +88,70 @@ class EmailConnector:
             # IMAP errors shouldn't crash the service; log and continue
             pass
         return results
+
+    def list_inbox(self, owner_email: str, limit: int = 20) -> list[dict] | None:
+        """List recent mailbox messages without changing their unread state.
+
+        Returns ``None`` when IMAP is not configured. Only fetches headers and
+        the first 2 KiB of each body, never attachment payloads.
+        """
+        cfg = self._imap_config(owner_email)
+        if not cfg:
+            return None
+        limit = max(1, min(int(limit or 20), 50))
+        client = None
+        try:
+            if cfg.get("use_ssl", True):
+                client = imaplib.IMAP4_SSL(cfg["host"], int(cfg.get("port") or 993), timeout=20)
+            else:
+                client = imaplib.IMAP4(cfg["host"], int(cfg.get("port") or 143), timeout=20)
+            client.login(cfg["username"], cfg["password"])
+            status, _ = client.select("INBOX", readonly=True)
+            if status != "OK":
+                raise RuntimeError("INBOX is unavailable")
+            status, data = client.uid("search", None, "ALL")
+            if status != "OK":
+                raise RuntimeError("Message search failed")
+            ids = (data[0] if data else b"").split()[-limit:][::-1]
+            items = []
+            fields = "(BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.2048> FLAGS)"
+            for uid in ids:
+                status, fetched = client.uid("fetch", uid, fields)
+                if status != "OK":
+                    continue
+                parts = [x for x in (fetched or []) if isinstance(x, tuple) and len(x) >= 2]
+                bodies = [x[1] for x in parts if isinstance(x[1], bytes)]
+                if not bodies:
+                    continue
+                header = bodies[0]
+                body = bodies[1] if len(bodies) > 1 else b""
+                msg = email.message_from_bytes(header + b"\r\n\r\n" + body)
+                subject = self._decode_header(msg.get("Subject", ""))
+                sender = self._decode_header(msg.get("From", ""))
+                preview = body.decode("utf-8", errors="replace")
+                preview = unescape(re.sub(r"<[^>]*>", " ", preview))
+                preview = re.sub(r"\s+", " ", preview).strip()[:500]
+                meta = b" ".join(x[0] for x in parts if isinstance(x[0], bytes))
+                items.append({
+                    "id": uid.decode("ascii", errors="replace"),
+                    "subject": subject,
+                    "sender": sender,
+                    "to": self._decode_header(msg.get("To", "")),
+                    "date": msg.get("Date", ""),
+                    "message_id": msg.get("Message-ID", ""),
+                    "snippet": preview,
+                    "body_preview": preview,
+                    "unread": b"\\Seen" not in meta,
+                })
+            return items
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("Could not read the configured IMAP inbox. Check the server, port, and account credentials.") from exc
+        finally:
+            if client is not None:
+                try:
+                    client.logout()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ---------------------------------------------------------------- parsing
     def _parse_message(self, msg) -> dict | None:

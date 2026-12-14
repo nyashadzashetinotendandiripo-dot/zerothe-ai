@@ -10,6 +10,7 @@ from pathlib import Path
 TEXT_EXT = {".txt", ".md", ".markdown", ".json", ".csv", ".tsv", ".log", ".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".xml", ".yml", ".yaml",
             ".toml", ".ini", ".cfg", ".sh", ".bat", ".ps1", ".sql", ".rst", ".tex", ".env.example"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+DOCUMENT_EXT = {".pdf", ".docx", ".xlsx", ".xlsm", ".pptx"}
 MAX_TEXT = 200_000          # bytes of text shown in a preview
 MAX_IMAGE = 6_000_000
 MAX_WALK = 20_000           # files looked at when listing recent files or searching
@@ -21,7 +22,7 @@ class FileError(ValueError):
 
 def kind_of(path: Path) -> str:
     ext = path.suffix.lower()
-    return "text" if ext in TEXT_EXT else "image" if ext in IMAGE_EXT else "other"
+    return "text" if ext in TEXT_EXT else "image" if ext in IMAGE_EXT else "document" if ext in DOCUMENT_EXT else "other"
 
 
 class Files:
@@ -123,6 +124,14 @@ class Files:
             return {**base, "text": raw.decode("utf-8", errors="replace"), "truncated": size > MAX_TEXT}
         if k == "image":
             return {**base, "too_big": size > MAX_IMAGE}
+        if k == "document":
+            # Keep the file-browser preview useful for office/PDF files without
+            # making the generic workspace reader pretend binary data is UTF-8.
+            try:
+                from . import render
+                return {**base, **render.inspect(p)}
+            except Exception:  # noqa: BLE001
+                return base
         # an unknown extension that is plainly text still previews
         head = p.read_bytes()[:4096]
         if head and b"\0" not in head:

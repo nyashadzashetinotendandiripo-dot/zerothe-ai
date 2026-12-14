@@ -31,7 +31,7 @@
   function avSpec(bot) { const p = avParse(bot); const seed = avHash((bot && (bot.id || bot.name)) || 'bot'); return { shape: p.shape || AV_SHAPES[seed % AV_SHAPES.length], color: p.color || AV_COLORS[(seed >>> 4) % AV_COLORS.length] }; }
   function avSVG(bot, size, badge) { const { shape, color } = avSpec(bot); const s = size || 40; return '<svg viewBox="0 0 100 100" width="' + s + '" height="' + s + '" aria-hidden="true"><g fill="' + color + '">' + avShapeSVG(shape) + '</g>' + AV_EYES + '</svg>' + (badge ? '<i class="av-badge">★</i>' : ''); }
   function avEl(bot, size, badge) { const s = size || 40; return '<span class="av" style="width:' + s + 'px;height:' + s + 'px">' + avSVG(bot, s, badge) + '</span>'; }
-  const S = { commands: [], bots: [], groups: [], busy: {}, approvals: [], thread: null, threads: [], items: [], stream: {}, view: 'home', es: null, lastEvent: 0, screenBot: null, screenTimer: null, titleBase: document.title, attach: [], rec: null, providers: [], templates: [], loaded: new Set(), mk: [], ib: { pend: [], hist: [], handoffs: [] }, cp: { cards: [], term: [], headless: false }, fl: { entries: [], mode: 'recent', cwd: '', current: null }, sk: { skills: [], recs: [], cur: '' }, rt: { rows: [], runs: [], sel: null }, pl: { plugins: [], catalog: [], mcp: [] }, us: {}, al: [], showHidden: false, theme: null, reply: null, palette: false, voice: null };
+  const S = { commands: [], bots: [], groups: [], busy: {}, approvals: [], thread: null, threads: [], items: [], stream: {}, view: 'home', es: null, lastEvent: 0, screenBot: null, screenTimer: null, titleBase: document.title, attach: [], rec: null, providers: [], templates: [], loaded: new Set(), mk: [], ib: { pend: [], hist: [], handoffs: [] }, cp: { cards: [], term: [], headless: false }, fl: { entries: [], mode: 'recent', cwd: '', current: null }, sk: { skills: [], recs: [], cur: '' }, rt: { rows: [], runs: [], sel: null }, pl: { plugins: [], catalog: [], mcp: [] }, us: {}, al: [], showHidden: false, theme: null, reply: null, palette: false, voice: null, mcpApps: Object.create(null), mcpAppModes: Object.create(null), mcpAppDeclaredModes: Object.create(null) };
 
   // ---------------------------------------------------------------- appearance
   // System / Light / Dark, remembered on this phone (localStorage). "System"
@@ -95,7 +95,7 @@
   // Markdown plus fenced ```ui JSON widgets. Protocol: core/uiblocks.py; the desktop
   // renders these natively in ui/blocks.py — this is the phone port of the same seven
   // components. Block actions can only send a chat reply or open a link.
-  const UI_TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards'];
+  const UI_TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'app'];
   const UI_MAX = 4;
   const UI_FENCE = /```ui[ \t]*\r?\n([\s\S]*?)```/g;
 
@@ -275,7 +275,19 @@
     return '<div class="ui ui-cards">' + out.join('') + '</div>';
   }
 
-  const UI_RENDER = { buttons: uiButtons, form: uiForm, table: uiTable, chart: uiChart, steps: uiSteps, stats: uiStats, calculator: uiCalc, cards: uiCards };
+  function uiApp(d) {
+    const parts = [];
+    if (d.title) parts.push(`<div class="ui-h2">${esc(d.title)}</div>`);
+    if (d.description) parts.push(`<div class="ui-cap">${esc(d.description)}</div>`);
+    const components = (Array.isArray(d.components) ? d.components : []).slice(0, 12)
+      .filter((item) => item && typeof item === 'object' && item.type !== 'app');
+    if (!components.length) parts.push('<div class="ui-note">This app preview has no components yet.</div>');
+    else parts.push(components.map((item) => uiBlock(item)).join(''));
+    parts.push('<div class="ui-cap">Safe preview · built from approved ZerotheBot components</div>');
+    return '<div class="ui ui-app">' + parts.join('') + '</div>';
+  }
+
+  const UI_RENDER = { buttons: uiButtons, form: uiForm, table: uiTable, chart: uiChart, steps: uiSteps, stats: uiStats, calculator: uiCalc, cards: uiCards, app: uiApp };
 
   function uiBlock(data) {
     if (data && typeof data === 'object' && UI_TYPES.indexOf(data.type) >= 0) {
@@ -417,6 +429,7 @@
       '<div class="g-main"><div class="g-name">' + esc(t.name) + '</div><div class="g-sub">' + esc(t.blurb || '') + '</div></div>' +
       '<button type="button" class="pill-btn tpl-add" data-add="' + esc(t.id) + '">Add</button></div>').join('');
     el.innerHTML =
+      '<div class="bots-hero"><div><div class="eyebrow">AGENT WORKSPACE</div><h2>Your Bots</h2><p>Specialists ready to plan, execute and report back.</p></div><button type="button" class="primary" id="bots-create">＋ Create</button></div>' +
       '<div class="searchrow" id="bots-search"' + (S.botSearch ? '' : ' hidden') + '><input id="bot-q" type="search" placeholder="Search Bots" value="' + esc(S.botQuery || '') + '"><button type="button" id="bot-q-x" class="ghost circ" aria-label="Clear">✕</button></div>' +
       (q ? '' : (favs.length ? '<div class="favrow">' + favHTML + '</div>' : '')) +
       (!S.bots.length && !q ? '<div class="empty"><div class="empty-h">Meet your first Bot</div><p class="muted">Bots you create show up here.</p><button id="empty-new" class="primary">Create a Bot</button></div>' : '') +
@@ -440,6 +453,7 @@
       catch (err) { b.disabled = false; b.textContent = 'Add'; toast('Could not add', err.message); }
     });
     const en = $('#empty-new'); if (en) en.onclick = () => openBotSheet();
+    const bc = $('#bots-create'); if (bc) bc.onclick = () => openBotSheet();
     const qi = $('#bot-q'); if (qi) { qi.oninput = () => { S.botQuery = qi.value; const pos = qi.selectionStart; renderBots(); const nq = $('#bot-q'); if (nq) { nq.focus(); nq.setSelectionRange(pos, pos); } }; }
     const qx = $('#bot-q-x'); if (qx) qx.onclick = () => { S.botQuery = ''; S.botSearch = false; renderBots(); };
   }
@@ -719,6 +733,146 @@
     const txt = p ? String(p.text || '').slice(0, 90) : '…';
     return '<div class="quote" data-goto="' + it.parent_id + '"><b>' + esc(who) + '</b> ' + esc(txt) + '</div>';
   }
+  function mcpAppResourceHTML(raw, csp) {
+    const domains = (key) => (Array.isArray(csp && csp[key]) ? csp[key] : []).filter((x) => typeof x === 'string' && /^(?:https:\/\/|wss:\/\/)[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(x)).slice(0, 24).join(' ') || "'none'";
+    const policy = ["default-src 'none'", "script-src 'unsafe-inline' 'unsafe-eval' data: " + domains('resourceDomains'),
+      "style-src 'unsafe-inline' data: " + domains('resourceDomains'), "img-src data: blob: " + domains('resourceDomains'),
+      "font-src data: " + domains('resourceDomains'), "media-src data: blob: " + domains('resourceDomains'),
+      "connect-src " + domains('connectDomains'), "frame-src " + domains('frameDomains'),
+      "base-uri 'self' " + domains('baseUriDomains'), "object-src 'none'", "form-action 'none'"].join('; ');
+    let html = String(raw || '');
+    if (!/<html(?:\s[^>]*)?>/i.test(html)) html = '<!doctype html><html><head></head><body>' + html + '</body></html>';
+    if (!/<head(?:\s[^>]*)?>/i.test(html)) html = html.replace(/<html(?:\s[^>]*)?>/i, (m) => m + '<head></head>');
+    return html.replace(/<head(?:\s[^>]*)?>/i, (m) => m + '<meta http-equiv="Content-Security-Policy" content="' + esc(policy) + '">');
+  }
+  function mcpAppFrameHTML(app, callId) {
+    const id = String(callId || 'mcp-app').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 90);
+    S.mcpApps[id] = app;
+    return '<div class="mcp-app-card"><div class="mcp-app-head"><b>Interactive MCP App</b><span>' + esc(app.server_name || app.uri || 'MCP connector') + '</span><button type="button" class="mcp-app-expand" data-mcp-expand="' + esc(id) + '">Expand</button></div><div class="mcp-app-slot">' +
+      '<iframe class="mcp-app-frame" data-mcp-app="' + esc(id) + '" title="Interactive MCP App" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" srcdoc="' + esc(mcpAppResourceHTML(app.html, app.csp)) + '"></iframe></div>' +
+      '<div class="mcp-app-note">Runs in a restricted sandbox. Connector actions and external links ask you first.</div></div>';
+  }
+  function ensureMcpAppModal() {
+    let modal = document.getElementById('mcp-app-modal');
+    if (modal) return modal;
+    modal = document.createElement('div'); modal.id = 'mcp-app-modal'; modal.hidden = true;
+    modal.innerHTML = '<div class="mcp-app-modal-head"><b>Interactive MCP App</b><button type="button" data-mcp-close>Close</button></div><div class="mcp-app-modal-content"></div>';
+    document.body.appendChild(modal);
+    return modal;
+  }
+  function setMcpAppDisplayMode(id, mode) {
+    const frame = [...document.querySelectorAll('iframe[data-mcp-app]')].find((f) => f.dataset.mcpApp === id);
+    if (!frame) return false;
+    if (mode === 'fullscreen' || mode === 'pip') {
+      const modal = ensureMcpAppModal();
+      const content = modal && modal.querySelector('.mcp-app-modal-content');
+      if (!modal || !content) return false;
+      if (!frame._mcpSlot) frame._mcpSlot = frame.parentElement;
+      content.appendChild(frame); modal.hidden = false; modal.dataset.mode = mode;
+      frame.classList.toggle('mcp-app-fullscreen-frame', mode === 'fullscreen');
+      frame.classList.toggle('mcp-app-pip-frame', mode === 'pip');
+      const close = modal.querySelector('[data-mcp-close]'); if (close) close.onclick = () => setMcpAppDisplayMode(id, 'inline');
+    } else {
+      if (frame._mcpSlot && frame._mcpSlot.isConnected) frame._mcpSlot.appendChild(frame);
+      frame.classList.remove('mcp-app-fullscreen-frame', 'mcp-app-pip-frame');
+      const modal = document.getElementById('mcp-app-modal'); if (modal) { modal.hidden = true; delete modal.dataset.mode; }
+    }
+    S.mcpAppModes[id] = mode;
+    mcpAppSend(frame, { jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { displayMode: mode } });
+    return true;
+  }
+  function mcpAppSend(frame, message) {
+    try { if (frame && frame.contentWindow) frame.contentWindow.postMessage(message, '*'); } catch (e) { /* iframe closed */ }
+  }
+  function mcpAppReply(frame, request, result, error) {
+    if (!request || request.id == null) return;
+    mcpAppSend(frame, error ? { jsonrpc: '2.0', id: request.id, error: { code: -32000, message: String(error).slice(0, 1000) } } : { jsonrpc: '2.0', id: request.id, result });
+  }
+  async function handleMcpAppMessage(event) {
+    const frame = [...document.querySelectorAll('iframe[data-mcp-app]')].find((f) => f.contentWindow === event.source);
+    if (!frame || event.origin !== 'null') return;
+    let msg = event.data;
+    if (typeof msg === 'string') { try { msg = JSON.parse(msg); } catch (e) { return; } }
+    if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') return;
+    const app = S.mcpApps[frame.dataset.mcpApp] || {};
+    const botId = String((S.thread && S.thread.botId) || '');
+    const threadId = String((S.thread && S.thread.id) || '');
+    const respond = (result, error) => mcpAppReply(frame, msg, result, error);
+    try {
+      if (msg.method === 'ui/initialize') {
+        respond({ protocolVersion: '2026-01-26', hostInfo: { name: 'ZerotheBot Web', version: '1.0' },
+          hostCapabilities: { openLinks: {}, serverTools: { listChanged: false }, serverResources: { listChanged: false }, sandbox: { permissions: {}, csp: app.csp || {} } },
+          hostContext: { toolInfo: { id: frame.dataset.mcpApp, tool: app.tool || {} }, theme: document.documentElement.dataset.theme || 'light',
+            displayMode: S.mcpAppModes[frame.dataset.mcpApp] || 'inline', availableDisplayModes: ['inline', 'fullscreen', 'pip'], containerDimensions: { maxWidth: 960, maxHeight: 900 },
+            locale: navigator.language || 'en', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+            styles: { variables: document.documentElement.dataset.theme === 'dark' ? {
+              '--color-background-primary': '#111827', '--color-background-secondary': '#1F2937',
+              '--color-text-primary': '#F9FAFB', '--color-text-secondary': '#D1D5DB', '--color-border-primary': '#374151',
+              '--color-accent': '#3B82F6', '--font-sans': 'system-ui, sans-serif',
+            } : {
+              '--color-background-primary': '#FFFFFF', '--color-background-secondary': '#F3F6FC',
+              '--color-text-primary': '#111827', '--color-text-secondary': '#475569', '--color-border-primary': '#E5E9F2',
+              '--color-accent': '#2563EB', '--font-sans': 'system-ui, sans-serif',
+            } },
+            platform: 'web', deviceCapabilities: { touch: matchMedia('(pointer: coarse)').matches, hover: matchMedia('(hover: hover)').matches } } });
+        const declared = msg.params && msg.params.appCapabilities && msg.params.appCapabilities.availableDisplayModes;
+        S.mcpAppDeclaredModes[frame.dataset.mcpApp] = Array.isArray(declared) ? declared.filter((x) => ['inline', 'fullscreen', 'pip'].includes(x)) : ['inline'];
+        return;
+      }
+      if (msg.method === 'ui/notifications/initialized' || msg.method === 'notifications/initialized') {
+        mcpAppSend(frame, { jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: (app.tool || {}).arguments || {} } });
+        mcpAppSend(frame, { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: app.tool_result || { content: [] } });
+        return;
+      }
+      if (msg.method === 'ping') { respond({}); return; }
+      if (msg.method === 'ui/notifications/size-changed') { const h = Number(msg.params && msg.params.height); if (Number.isFinite(h)) frame.style.height = Math.max(200, Math.min(760, Math.round(h))) + 'px'; return; }
+      if (msg.method === 'ui/notifications/request-teardown' || msg.method === 'ui/resource-teardown' || msg.method === 'notifications/message') { respond({}); return; }
+      if (msg.method === 'ui/message') {
+        const content = msg.params && msg.params.content;
+        const prompt = Array.isArray(content) ? content.map((x) => x && x.text || '').join('\n') : String((msg.params && (msg.params.text || (msg.params.content || {}).text)) || '');
+        if (prompt.trim()) postReply(prompt.trim(), 0); respond({}); return;
+      }
+      if (msg.method === 'ui/open-link') {
+        const url = String((msg.params && msg.params.url) || '');
+        if (!/^https:\/\//i.test(url)) { respond(null, 'Only HTTPS links can be opened.'); return; }
+        if (confirm('Open this link from ' + (app.server_name || 'the MCP app') + '?\n\n' + url)) { window.open(url, '_blank', 'noopener,noreferrer'); respond({}); }
+        else respond(null, 'User cancelled.');
+        return;
+      }
+      if (msg.method === 'ui/request-display-mode') {
+        const requested = String((msg.params && msg.params.mode) || 'inline');
+        const allowed = S.mcpAppDeclaredModes[frame.dataset.mcpApp] || ['inline'];
+        const next = allowed.includes(requested) && ['inline', 'fullscreen', 'pip'].includes(requested) ? requested : (S.mcpAppModes[frame.dataset.mcpApp] || 'inline');
+        const accepted = next === (S.mcpAppModes[frame.dataset.mcpApp] || 'inline') || setMcpAppDisplayMode(frame.dataset.mcpApp, next);
+        respond({ mode: accepted ? next : (S.mcpAppModes[frame.dataset.mcpApp] || 'inline') }); return;
+      }
+      if (!app.server_id || !botId) { respond(null, 'This app is not linked to an authorized MCP connector.'); return; }
+      const base = '/api/mcp/' + encodeURIComponent(app.server_id) + '/apps/';
+      if (msg.method === 'tools/list' || msg.method === 'resources/list') {
+        const suffix = msg.method === 'tools/list' ? 'tools' : 'resources';
+        respond(await api(base + suffix + '?bot_id=' + encodeURIComponent(botId))); return;
+      }
+      if (msg.method === 'resources/read') {
+        respond(await api(base + 'resource', { method: 'POST', body: { bot_id: botId, uri: String((msg.params && msg.params.uri) || '') } })); return;
+      }
+      if (msg.method === 'ui/update-model-context') {
+        if (!threadId) { respond(null, 'Open a conversation before sharing app context.'); return; }
+        respond(await api(base + 'context', { method: 'POST', body: { bot_id: botId, thread_id: threadId, context: msg.params || {} } })); return;
+      }
+      if (msg.method === 'tools/call') {
+        const name = String((msg.params && msg.params.name) || '');
+        const args = msg.params && msg.params.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
+        if (!confirm((app.server_name || 'MCP connector') + ' wants to run “' + name + '”.\n\n' + JSON.stringify(args).slice(0, 800))) { respond(null, 'User cancelled this action.'); return; }
+        try {
+          const out = await api(base + 'call', { method: 'POST', body: { bot_id: botId, name, arguments: args, confirmed: true } });
+          respond(out); mcpAppSend(frame, { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: out });
+        } catch (e) { respond(null, e.message || 'Connector action failed.'); mcpAppSend(frame, { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [{ type: 'text', text: String(e.message || e).slice(0, 2000) }], isError: true } }); }
+        return;
+      }
+      respond(null, 'Unsupported MCP App request method: ' + msg.method);
+    } catch (e) { respond(null, e.message || 'MCP App request failed.'); }
+  }
+  window.addEventListener('message', handleMcpAppMessage);
   function itemHTML(it) {
     if (it.type === 'user') return msgShell(it, `<div class="msg user">${quoteHTML(it)}${md(it.text)}${(it.images || []).map((i) => `<img src="/api/files/shots/${encodeURIComponent(i)}">`).join('')}</div>`);
     if (it.type === 'assistant') return msgShell(it, `<div class="msg assistant">${S.thread && !S.thread.botId ? `<div class="who">${esc(it.emoji || '')} ${esc(it.name || '')}</div>` : ''}${quoteHTML(it)}${aiBody(it)}</div>`);
@@ -726,8 +880,10 @@
       const ic = { running: '●', ok: '✓', error: '✕', denied: '⛔', blocked: '⛔' }[it.status] || '•';
       const label = esc(it.label || it.tool);
       const shot = (it.images || []).map((i) => `<img src="/api/files/shots/${encodeURIComponent(i)}">`).join('');
+      const mcpApp = it.mcp_app && typeof it.mcp_app === 'object' && it.mcp_app.html ? mcpAppFrameHTML(it.mcp_app, it.call_id) : '';
       if (!shot && it.status === 'ok' && String(it.tool || '') === 'notice') return `<div class="ack">${label}</div>`;
-      return `<div class="tool ${it.status}"><span class="ic">${ic}</span><span>${label}${shot}</span></div>`;
+      const detail = it.summary || it.detail || it.output || '';
+      return `<details class="tool ${it.status}"${it.status === 'running' ? ' open' : ''}><summary><span class="ic">${ic}</span><span class="tool-label">${label}</span><span class="tool-state">${it.status === 'running' ? 'In progress' : (it.status || 'complete')}</span></summary>${detail || shot || mcpApp ? `<div class="tool-detail">${detail ? esc(String(detail).slice(0, 900)) : ''}${shot}${mcpApp}</div>` : ''}</details>`;
     }
     if (it.type === 'notice') return it.level === 'cmd' ? `<div class="notice cmd">${md(it.text)}</div>` : `<div class="notice ${esc(it.level)}">${esc(it.text)}</div>`;
     if (it.type === 'system_note') return `<div class="notice">${esc(it.text.slice(0, 200))}</div>`;
@@ -737,15 +893,34 @@
   function renderMessages(scroll) {
     const el = $('#messages');
     const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const modal = document.getElementById('mcp-app-modal');
+    const detachedFrames = modal ? [...modal.querySelectorAll('iframe[data-mcp-app]')].map((frame) => ({ frame, mode: S.mcpAppModes[frame.dataset.mcpApp] || modal.dataset.mode || 'fullscreen' })) : [];
+    S.mcpApps = Object.create(null);
+    S.mcpAppModes = Object.create(null); S.mcpAppDeclaredModes = Object.create(null);
     let html = S.items.map(itemHTML).join('');
     for (const [sid, st] of Object.entries(S.stream)) if (st.thread === (S.thread && S.thread.id) && st.text) html += `<div class="msg assistant">${md(uiStreamText(st.text))}</div>`;
     el.innerHTML = html;
+    for (const entry of detachedFrames) {
+      const frame = entry.frame;
+      const replacement = [...el.querySelectorAll('iframe[data-mcp-app]')].find((x) => x.dataset.mcpApp === frame.dataset.mcpApp);
+      if (replacement) {
+        frame._mcpSlot = replacement.parentElement;
+        replacement.replaceWith(frame);
+        S.mcpAppModes[frame.dataset.mcpApp] = entry.mode;
+        S.mcpAppDeclaredModes[frame.dataset.mcpApp] = ['inline', 'fullscreen', 'pip'];
+      }
+    }
     wireMessages(el);
     if (scroll || atEnd) el.scrollTop = el.scrollHeight;
   }
 
   function wireMessages(el) {
     wireUI(el);
+    el.querySelectorAll('[data-mcp-expand]').forEach((button) => button.addEventListener('click', (e) => {
+      e.stopPropagation(); const id = button.dataset.mcpExpand;
+      ensureMcpAppModal();
+      setMcpAppDisplayMode(id, 'fullscreen');
+    }));
     el.querySelectorAll('.msg-wrap[data-mid]').forEach((w) => {
       const mid = parseInt(w.dataset.mid, 10); if (!mid) return;
       const bubble = w.querySelector('.msg');

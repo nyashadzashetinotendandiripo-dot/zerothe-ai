@@ -7,7 +7,8 @@ anthropic>=0.40
 openai>=1.40
 keyring>=25.0
 APScheduler>=3.10,<4
-mcp>=1.2
+mcp>=1.30.0
+phonenumbers>=8.13.55
 python-multipart>=0.0.9
 cryptography>=42.0
 # Job Hunt plugin: CV/cover-letter rendering, board scraping, spellcheck
@@ -17,5 +18,12 @@ pyspellchecker>=0.8
 beautifulsoup4>=4.12
 lxml>=5.2
 pypdf>=4.2
+# Attachment routing/preview: spreadsheet, presentation and image metadata support.
+openpyxl>=3.1
+python-pptx>=0.6.23
+pillow>=10.0
+# Optional local OCR (pytesseract also needs the tesseract executable; the app
+# reports OCR-unavailable and falls back to provider vision when it is absent).
+pytesseract>=0.3.13
 # In-app document previews: PDF pages as PNG for the phone app and web UI
 pypdfium2>=4.30

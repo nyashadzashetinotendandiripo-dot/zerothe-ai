@@ -91,13 +91,17 @@ class Usage:
         lim = self.limit()
         return bool(lim) and self.week_total() >= lim
 
-    def cost_summary(self, since: float | None = None) -> dict:
+    def cost_summary(self, since: float | None = None, owner: str | None = None) -> dict:
         """Estimated spend from the prices you entered. Models without a price are listed in `unpriced`, never guessed."""
         start = since if since is not None else self.week_bounds()[0]
         today_start = self.day_start()
 
         def fold(from_ts: float) -> tuple[float, dict, dict, dict]:
-            rows = self.db.query("SELECT bot_id, profile, model, SUM(input_tokens) AS i, SUM(output_tokens) AS o FROM usage WHERE ts>=? GROUP BY bot_id, profile, model", (from_ts,))
+            sql = "SELECT bot_id, profile, model, SUM(input_tokens) AS i, SUM(output_tokens) AS o FROM usage WHERE ts>=?"
+            args: list[object] = [from_ts]
+            if owner:
+                sql += " AND owner=?"; args.append(owner)
+            rows = self.db.query(sql + " GROUP BY bot_id, profile, model", args)
             total, per_bot, per_model, unpriced = 0.0, {}, {}, {}
             for r in rows:
                 k = key_for(r["profile"], r["model"])
@@ -120,25 +124,55 @@ class Usage:
         return {"currency": p.currency(), "total": total, "today": today_total, "per_bot": per_bot, "per_model": sorted(per_model.values(), key=lambda m: -(m["input_tokens"] + m["output_tokens"])),
                 "unpriced": sorted(unpriced), "prices": p.table()}
 
-    def summary(self) -> dict:
+    def summary(self, owner: str | None = None) -> dict:
         start, end = self.week_bounds()
+        owner_sql = " AND u.owner=?" if owner else ""
+        owner_args = (owner,) if owner else ()
         per_bot = self.db.query(
             "SELECT u.bot_id, COALESCE(b.name,'(deleted)') AS name, COALESCE(b.emoji,'') AS emoji, "
             "SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens, COUNT(DISTINCT u.turn_id) AS turns "
-            "FROM usage u LEFT JOIN bots b ON b.id=u.bot_id WHERE u.ts>=? GROUP BY u.bot_id ORDER BY 4+5 DESC", (start,))
+            "FROM usage u LEFT JOIN bots b ON b.id=u.bot_id WHERE u.ts>=?" + owner_sql + " GROUP BY u.bot_id ORDER BY 4+5 DESC", (start, *owner_args))
+        model_owner_sql = " AND owner=?" if owner else ""
         per_model = self.db.query(
             "SELECT profile, model, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens "
-            "FROM usage WHERE ts>=? GROUP BY profile, model", (start,))
+            "FROM usage WHERE ts>=?" + model_owner_sql + " GROUP BY profile, model", (start, *owner_args))
         daily = []
         for i in range(7):
             d0 = start + i * 86400
-            row = self.db.one("SELECT COALESCE(SUM(input_tokens+output_tokens),0) AS t FROM usage WHERE ts>=? AND ts<?",
-                              (d0, d0 + 86400))
+            row = self.db.one("SELECT COALESCE(SUM(input_tokens+output_tokens),0) AS t FROM usage WHERE ts>=? AND ts<?" + model_owner_sql,
+                              (d0, d0 + 86400, *owner_args))
             daily.append({"day": datetime.fromtimestamp(d0).strftime("%a"), "tokens": row["t"] if row else 0})
         total_in = sum(r["input_tokens"] or 0 for r in per_bot)
         total_out = sum(r["output_tokens"] or 0 for r in per_bot)
         today = {r["bot_id"]: int(r["t"]) for r in self.db.query(
-            "SELECT bot_id, SUM(input_tokens+output_tokens) AS t FROM usage WHERE ts>=? GROUP BY bot_id", (self.day_start(),))}
-        return {"week_start": start, "resets_at": end, "today": today, "cost": self.cost_summary(start), "input_tokens": total_in, "output_tokens": total_out,
+            "SELECT bot_id, SUM(input_tokens+output_tokens) AS t FROM usage WHERE ts>=?" + model_owner_sql + " GROUP BY bot_id", (self.day_start(), *owner_args))}
+        return {"week_start": start, "resets_at": end, "today": today, "cost": self.cost_summary(start, owner=owner), "input_tokens": total_in, "output_tokens": total_out,
                 "total": total_in + total_out, "limit": self.limit(), "per_bot": per_bot, "per_model": per_model,
                 "daily": daily}
+
+    def history(self, days: int = 30, owner: str | None = None) -> dict:
+        """Range-aware usage detail for charts; costs remain estimates from configured prices."""
+        days = max(7, min(365, int(days)))
+        end = time.time()
+        start = self.day_start(end) - (days - 1) * 86400
+        owner_sql = " AND u.owner=?" if owner else ""
+        owner_args = (owner,) if owner else ()
+        day_start = self.day_start(end)
+        per_bot = self.db.query(
+            "SELECT u.bot_id,COALESCE(b.name,'(deleted)') AS name,COALESCE(b.emoji,'') AS emoji,"
+            "SUM(u.input_tokens) AS input_tokens,SUM(u.output_tokens) AS output_tokens,COUNT(DISTINCT u.turn_id) AS turns,"
+            "COALESCE(MAX(b.daily_token_limit),0) AS daily_limit,SUM(CASE WHEN u.ts>=? THEN u.input_tokens+u.output_tokens ELSE 0 END) AS today_tokens "
+            "FROM usage u LEFT JOIN bots b ON b.id=u.bot_id WHERE u.ts>=? AND u.ts<?" + owner_sql + " GROUP BY u.bot_id ORDER BY 4+5 DESC", (day_start, start, end, *owner_args))
+        per_provider = self.db.query(
+            "SELECT profile,COUNT(*) AS calls,SUM(input_tokens) AS input_tokens,SUM(output_tokens) AS output_tokens "
+            "FROM usage WHERE ts>=? AND ts<?" + (" AND owner=?" if owner else "") + " GROUP BY profile ORDER BY 3+4 DESC", (start, end, *owner_args))
+        daily = []
+        for i in range(days):
+            d0 = start + i * 86400
+            row = self.db.one("SELECT COALESCE(SUM(input_tokens),0) AS i,COALESCE(SUM(output_tokens),0) AS o FROM usage WHERE ts>=? AND ts<?" + (" AND owner=?" if owner else ""), (d0, d0 + 86400, *owner_args)) or {}
+            daily.append({"day": datetime.fromtimestamp(d0).strftime("%b %d"), "input_tokens": int(row.get("i") or 0), "output_tokens": int(row.get("o") or 0), "tokens": int(row.get("i") or 0) + int(row.get("o") or 0)})
+        total_in = sum(int(r.get("input_tokens") or 0) for r in per_bot)
+        total_out = sum(int(r.get("output_tokens") or 0) for r in per_bot)
+        return {"days": days, "from": start, "to": end, "input_tokens": total_in, "output_tokens": total_out,
+                "total": total_in + total_out, "per_bot": per_bot, "per_provider": per_provider,
+                "cost_estimate": self.cost_summary(start, owner=owner), "daily": daily, "limit": self.limit()}

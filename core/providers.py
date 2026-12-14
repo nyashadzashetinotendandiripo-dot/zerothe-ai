@@ -386,6 +386,10 @@ class OpenAICompatProvider(Provider):
         return self._client_for(self.api_key)
 
     def _client_for(self, key: str | None):
+        # Preserve the injectable client seam used by tests and embedders when
+        # no alternate API key is being selected for failover.
+        if key == self.api_key and ("_client" in self.__dict__ or type(self)._client is not OpenAICompatProvider._client):
+            return self._client()
         import openai
         return openai.OpenAI(api_key=key or "not-needed", base_url=self.profile.get("base_url") or None,
                              max_retries=0, timeout=180.0)

@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-BASE_URL = "https://api.instabox.sh"
+BASE_URL = (os.environ.get("INSTABOX_API_URL") or "https://api.instabox.sh").rstrip("/")
 EXEC_LIMIT = 600
 
 
@@ -28,7 +28,14 @@ class InstaBoxError(RuntimeError):
 
 
 def api_key() -> str | None:
-    return os.environ.get("INSTABOX_API_KEY") or None
+    # Use the same encrypted application vault as the rest of the InstaBox
+    # integration, while retaining environment-variable deployment support.
+    try:
+        from . import secrets
+        value = secrets.get_secret("instabox:api_key")
+    except Exception:  # noqa: BLE001 - missing vault must not break startup
+        value = None
+    return (value or os.environ.get("INSTABOX_API_KEY") or None)
 
 
 class Client:
@@ -39,14 +46,16 @@ class Client:
         self.base = base_url.rstrip("/")
         self.timeout = timeout
 
-    def _headers(self) -> dict:
-        return {"Authorization": "Bearer " + self.key, "Accept": "application/json",
-                "User-Agent": "zerothebot-sandbox", "Content-Type": "application/json",
-                "Idempotency-Key": uuid.uuid4().hex}
+    def _headers(self, extra: dict | None = None) -> dict:
+        headers = {"Authorization": "Bearer " + self.key, "Accept": "application/json",
+                   "User-Agent": "zerothebot-sandbox", "Content-Type": "application/json",
+                   "Idempotency-Key": uuid.uuid4().hex}
+        headers.update(extra or {})
+        return headers
 
-    def call(self, method: str, path: str, body: dict | None = None) -> dict:
+    def call(self, method: str, path: str, body: dict | None = None, headers: dict | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(self.base + path, data=data, method=method, headers=self._headers())
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=self._headers(headers))
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return json.loads(r.read() or b"{}")
@@ -110,6 +119,8 @@ def run(cmd: str, *, timeout: int = 120, key: str | None = None, template: str =
     finally:
         if machine_id:
             try:
-                cli.call("DELETE", "/v1/machines/" + machine_id)
+                # InstaBox requires explicit confirmation for machine deletes.
+                cli.call("DELETE", "/v1/machines/" + machine_id,
+                         headers={"X-Confirm-Delete": machine_id})
             except InstaBoxError:
                 pass

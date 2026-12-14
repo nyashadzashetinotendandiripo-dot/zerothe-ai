@@ -129,7 +129,7 @@ def _certificates(ctx, prof: dict, extra: list[str], include: bool) -> list[str]
     if not include and not extra:
         return []
     paths = list(extra)
-    docs = prof.get("documents") or {}
+    docs = C.as_dict(prof.get("documents"))
     for key in ("certificates", "transcripts", "other"):
         paths.extend(C.as_list(docs.get(key)))
     out, seen = [], set()
@@ -339,7 +339,7 @@ def _form_values(prof: dict, job: dict, answers: dict) -> dict:
         "current_company": first_exp.get("company") or "",
         "current_title": first_exp.get("title") or "",
         "years_experience": str(prof.get("years_experience") or ""),
-        "salary": str((prof.get("preferences") or {}).get("min_salary") or prof.get("salary_expectation") or ""),
+        "salary": str((C.as_dict(prof.get("preferences"))).get("min_salary") or prof.get("salary_expectation") or ""),
         "availability": prof.get("available_from") or prof.get("notice_period") or "",
         "nationality": prof.get("nationality") or "",
         "dob": prof.get("date_of_birth") or "",
@@ -394,16 +394,58 @@ def apply_online(ctx, a):
     dry_run = str(a.get("dry_run", True)).lower() not in ("false", "0", "no")
     do_submit = bool(a.get("submit")) and not dry_run
 
+    runtime_ws = C.runtime_workspace(ctx)
+    application_identity = a.get("idempotency_key") or ((job or {}).get("id") if job else url)
+    application_key = C.runtime_operation_key("jobhunt-application", application_identity)
+    if runtime_ws and C.runtime:
+        C.runtime.set_application_state(runtime_ws, application_key, "discovered", {"url": url, "job_id": (job or {}).get("id", "")})
+    submit_key = C.runtime_operation_key("jobhunt-submit", a.get("idempotency_key") or application_key)
+    if do_submit and runtime_ws and C.runtime:
+        claimed, previous = C.runtime.claim_operation(runtime_ws, "jobhunt-submit", submit_key)
+        if not claimed:
+            status = previous.get("status") or "in_progress"
+            if status == "completed":
+                return ToolResult("This application was already submitted; refusing to submit it twice.",
+                                  data=json.dumps(previous, ensure_ascii=False), is_error=True)
+            return ToolResult("This application already has a submission in progress or needs review. Check the open browser tab before retrying.",
+                              data=json.dumps(previous, ensure_ascii=False), is_error=True)
+
     br = ctx.engine.computer.browser
     scr = br.screen(ctx.bot["id"])
-    br.call(scr.goto, url)
+    if runtime_ws and C.runtime:
+        C.runtime.set_application_state(runtime_ws, application_key, "opening_form", {"url": url})
+    try:
+        br.call(scr.goto, url)
+    except Exception as exc:
+        if runtime_ws and C.runtime and do_submit:
+            C.runtime.finish_operation(runtime_ws, "jobhunt-submit", submit_key, "needs_review", {"error": str(exc)[:240]})
+        raise
     page = br.call(scr.ensure_page)
     try:
         br.call(page.wait_for_timeout, int(a.get("wait_ms", 2500)))
     except Exception:
         pass
 
+    # Stop before filling when the site asks for CAPTCHA, identity proof,
+    # unusual-traffic checks or a login. The user can take over this exact tab
+    # and resume safely; we never try to bypass the checkpoint.
+    try:
+        blocks = br.call(scr.detect_block, timeout=20)
+    except Exception:
+        blocks = []
+    if blocks:
+        if runtime_ws and C.runtime:
+            C.runtime.set_application_state(runtime_ws, application_key, "needs_user", {"blocks": blocks})
+            if do_submit:
+                C.runtime.finish_operation(runtime_ws, "jobhunt-submit", submit_key, "needs_review", {"blocks": blocks})
+        return ToolResult("The application site needs your attention before automation can continue: "
+                          + ", ".join(blocks) + ". Take over the browser, complete the check, then run the application again.",
+                          data=json.dumps({"url": url, "blocks": blocks}, ensure_ascii=False), url=url,
+                          untrusted="the online application checkpoint", is_error=True)
+
     fields = br.call(page.evaluate, SCAN_JS)
+    if runtime_ws and C.runtime:
+        C.runtime.set_application_state(runtime_ws, application_key, "filling_form", {"field_count": len(fields or [])})
     filled, failed, skipped, files_uploaded = [], [], [], []
     file_queue = [x for x in (cv, letter) + tuple(certs) if x]
     for f in fields or []:
@@ -465,6 +507,25 @@ def apply_online(ctx, a):
         _data, shot = br.call(scr.screenshot, False, 70)
     except Exception:
         pass
+
+    if runtime_ws and C.runtime:
+        state = "submitted" if submitted else "awaiting_review"
+        C.runtime.set_application_state(runtime_ws, application_key, state,
+                                        {"url": url, "filled": len(filled), "skipped": len(skipped), "failed": len(failed)})
+        if do_submit:
+            C.runtime.finish_operation(runtime_ws, "jobhunt-submit", submit_key,
+                                       "completed" if submitted else "needs_review",
+                                       {"url": url, "submitted": submitted, "failed": failed})
+    if submitted and job and job.get("id"):
+        try:
+            tracker = C.load_jobs(ctx)
+            tracked = tracker.get("jobs", {}).get(job["id"])
+            if tracked is not None:
+                tracked["status"] = "applied"
+                tracked["applied_at"] = C.today_str()
+                C.save_jobs(ctx, tracker)
+        except Exception:
+            pass
 
     lines = [f"Filled {len(filled)} field(s) on {C.domain(url) or url}"
              + (" and uploaded " + str(len(files_uploaded)) + " file(s)" if files_uploaded else "") + ".",

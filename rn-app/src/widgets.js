@@ -1,10 +1,11 @@
 // Intelligent-UI widgets (React-Native port of the phone ```ui protocol, core/uiblocks.py).
 import React, { useMemo, useState, useEffect } from 'react';
-import { Text, View, TextInput, Pressable, ScrollView, StyleSheet, Image, Linking } from 'react-native';
+import { Text, View, TextInput, Pressable, ScrollView, StyleSheet, Image, Linking, Share, Modal } from 'react-native';
 import Svg, { Rect, Circle, Line } from 'react-native-svg';
 import { C } from './theme';
+import * as SecureStore from 'expo-secure-store';
 
-const TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards'];
+const TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'app'];
 const MAX = 4;
 const FENCE = /```ui[ \t]*\r?\n([\s\S]*?)```/g;
 
@@ -16,12 +17,32 @@ export function uiSplit(text) {
     if (m.index > pos) segs.push(['text', s.slice(pos, m.index)]);
     if (count < MAX) {
       let d = null;
-      try { d = JSON.parse(m[1]); } catch (_e) { d = null; }
+      try { d = validateBlock(JSON.parse(m[1])); } catch (_e) { d = null; }
       segs.push(['ui', d]); count++; pos = m.index + m[0].length;
     } else { pos = m.index; break; }
   }
   if (pos < s.length) segs.push(['text', s.slice(pos)]);
   return segs.filter(([k, v]) => k === 'ui' || (typeof v === 'string' && v.trim()));
+}
+
+// Strict, bounded UI protocol validation. A model can request only registered
+// native components; arbitrary HTML, scripts, styles and component props are ignored.
+function validateBlock(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !TYPES.includes(value.type)) return null;
+  const d = value;
+  const text = (v, max = 300) => String(v == null ? '' : v).slice(0, max);
+  if (d.type === 'buttons') d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 6).filter((x) => x && typeof x === 'object').map((x) => ({ label: text(x.label, 80), reply: text(x.reply, 1000), open: /^https:\/\//i.test(String(x.open || '')) ? text(x.open, 2048) : '' })).filter((x) => x.label);
+  if (d.type === 'form') {
+    d.title = text(d.title); d.fields = (Array.isArray(d.fields) ? d.fields : []).slice(0, 8).filter((x) => x && /^[\w.-]{1,40}$/.test(String(x.key || '')) && x.label).map((x) => ({ key: text(x.key, 40), label: text(x.label, 100), placeholder: text(x.placeholder, 160), kind: ['text','long','choice','select','radio','toggle','checkbox','slider','date'].includes(x.kind) ? x.kind : 'text', options: (Array.isArray(x.options) ? x.options : []).slice(0, 12).map((o) => text(o, 100)), min: Number.isFinite(Number(x.min)) ? Number(x.min) : 0, max: Number.isFinite(Number(x.max)) ? Number(x.max) : 100, step: Number.isFinite(Number(x.step)) && Number(x.step) > 0 ? Number(x.step) : 1 })); d.submit = { label: text((d.submit || {}).label || 'Send', 80), message: text((d.submit || {}).message, 1500) };
+  }
+  if (d.type === 'table') { d.caption = text(d.caption); d.columns = (Array.isArray(d.columns) ? d.columns : []).slice(0, 8).map((x) => text(x, 80)); d.rows = (Array.isArray(d.rows) ? d.rows : []).slice(0, 30).map((r) => (Array.isArray(r) ? r : []).slice(0, 8).map((x) => text(x, 500))); }
+  if (d.type === 'chart') { d.title = text(d.title); d.kind = d.kind === 'line' ? 'line' : 'bar'; d.labels = (Array.isArray(d.labels) ? d.labels : []).slice(0, 12).map((x) => text(x, 50)); d.series = (Array.isArray(d.series) ? d.series : []).slice(0, 3).map((s) => ({ name: text(s && s.name, 80), values: (Array.isArray(s && s.values) ? s.values : []).slice(0, 12).map((v) => Number.isFinite(Number(v)) ? Number(v) : 0) })); }
+  if (d.type === 'steps') { d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 12).filter((x) => x && x.label).map((x) => ({ label: text(x.label, 160), status: ['done','running','error','pending'].includes(x.status) ? x.status : 'pending' })); }
+  if (d.type === 'stats') d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 4).map((x) => ({ label: text(x && x.label, 80), value: text(x && x.value, 80) }));
+  if (d.type === 'calculator') { d.title = text(d.title); d.expression = text(d.expression, 200); }
+  if (d.type === 'cards') { d.title = text(d.title); d.cards = (Array.isArray(d.cards) ? d.cards : []).slice(0, 5).map((x) => ({ title: text(x && x.title, 120), price: text(x && x.price, 80), why: text(x && x.why, 300), specs: text(x && x.specs, 300), image: /^https:\/\//i.test(String(x && x.image || '')) ? text(x.image, 2048) : '', url: /^https:\/\//i.test(String(x && x.url || '')) ? text(x.url, 2048) : '' })); d.actions = (Array.isArray(d.actions) ? d.actions : []).slice(0, 4).map((x) => ({ label: text(x && x.label, 80), reply: text(x && x.reply, 1000), open: /^https:\/\//i.test(String(x && x.open || '')) ? text(x.open, 2048) : '' })); }
+  if (d.type === 'app') { d.title = text(d.title, 120); d.description = text(d.description, 300); d.components = (Array.isArray(d.components) ? d.components : []).slice(0, 12).map(validateBlock).filter((x) => x && x.type !== 'app'); }
+  return d;
 }
 
 export function uiPlain(text) {
@@ -33,8 +54,10 @@ export function uiStreamText(text) {
   const s = String(text == null ? '' : text);
   const open = s.lastIndexOf('```ui');
   if (open < 0) return s;
-  if (s.indexOf('```', open + 5) < 0) return uiPlain(s.slice(0, open));
-  return uiPlain(s);
+  // Keep completed widgets available to the stream renderer. Hide only a
+  // trailing, incomplete widget fence so partial JSON is never shown as prose.
+  if (s.indexOf('```', open + 5) < 0) return s.slice(0, open);
+  return s;
 }
 
 function num(v) {
@@ -77,16 +100,47 @@ function Buttons({ d, reply }) {
     <View style={st.col}>
       {items.map((it, idx) => {
         const url = typeof it.open === 'string' ? it.open : '';
-        if (url) return <Btn key={idx} label={it.label} primary={false} onPress={() => { if (/^https?:/i.test(url)) Linking.openURL(url); }} />;
+        if (url) return <Btn key={idx} label={it.label} primary={false} onPress={() => { if (/^https:\/\//i.test(url)) Linking.openURL(url); }} />;
         return <Btn key={idx} label={it.label} primary={idx === 0} onPress={() => reply(String(it.reply || it.label))} />;
       })}
     </View>
   );
 }
 
-function Form({ d, reply }) {
+function stateSlot(stateKey) {
+  const safe = String(stateKey || 'anonymous').replace(/[^\w.-]/g, '_').slice(0, 160);
+  return 'ui_' + safe;
+}
+
+function useSavedWidgetState(stateKey, initial) {
+  const [value, setValue] = useState(initial);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    SecureStore.getItemAsync(stateSlot(stateKey)).then((raw) => {
+      if (!alive) return;
+      if (raw) { try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === 'object') setValue(parsed); } catch (_e) { /* stale or corrupt local cache */ } }
+      setLoaded(true);
+    }).catch(() => { if (alive) setLoaded(true); });
+    return () => { alive = false; };
+  }, [stateKey]);
+  useEffect(() => {
+    if (!loaded) return undefined;
+    const timer = setTimeout(() => {
+      try {
+        const raw = JSON.stringify(value);
+        // SecureStore has a small per-item limit on some Android versions.
+        if (raw.length <= 1800) SecureStore.setItemAsync(stateSlot(stateKey), raw).catch(() => {});
+      } catch (_e) { /* a local state write must not interrupt chat */ }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [stateKey, value, loaded]);
+  return [value, setValue];
+}
+
+function Form({ d, reply, stateKey }) {
   const fields = (d.fields || []).slice(0, 8).filter((f) => f && f.key && f.label);
-  const [vals, setVals] = useState({});
+  const [vals, setVals] = useSavedWidgetState(stateKey, {});
   const set = (k, v) => setVals((o) => ({ ...o, [k]: v }));
   const tmpl = String((d.submit || {}).message || '') || fields.map((f) => f.key + ': {' + f.key + '}').join('\n');
   const send = () => {
@@ -100,10 +154,13 @@ function Form({ d, reply }) {
         if (f.kind === 'long') return <View key={i} style={st.col}><Text style={st.lbl}>{f.label}</Text>
           <TextInput style={st.in} multiline placeholder={f.placeholder || ''} placeholderTextColor={C.muted}
             value={vals[f.key] || ''} onChangeText={(t) => set(f.key, t)} /></View>;
-        if (f.kind === 'toggle') return (
-          <Pressable key={i} style={st.row} onPress={() => set(f.key, vals[f.key] === 'yes' ? 'no' : 'yes')}>
-            <Text style={st.rowGlyph}>{vals[f.key] === 'yes' ? '☑' : '☐'}</Text><Text style={st.txt}>{f.label}</Text>
+        if (f.kind === 'toggle' || f.kind === 'checkbox') return (
+          <Pressable key={i} style={st.row} onPress={() => set(f.key, f.kind === 'toggle' ? (vals[f.key] === 'yes' ? 'no' : 'yes') : (vals[f.key] === 'yes' ? 'no' : 'yes'))}>
+            <Text style={st.rowGlyph}>{vals[f.key] === 'yes' ? '✓' : ''}</Text><Text style={st.txt}>{f.label}</Text>
           </Pressable>);
+        if (['choice','select','radio'].includes(f.kind)) return <View key={i} style={st.col}><Text style={st.lbl}>{f.label}</Text><View style={st.choiceWrap}>{(f.options || []).slice(0, 10).map((option, oi) => <Pressable key={oi} onPress={() => set(f.key, String(option))} style={[st.choice, vals[f.key] === String(option) && st.choiceOn]}><Text style={[st.choiceT, vals[f.key] === String(option) && st.choiceTOn]}>{f.kind === 'radio' ? (vals[f.key] === String(option) ? '◉ ' : '○ ') : ''}{String(option)}</Text></Pressable>)}</View></View>;
+        if (f.kind === 'slider') { const min = Number(f.min ?? 0), max = Number(f.max ?? 100), step = Math.max(1, Number(f.step || 1)); const raw = Number(vals[f.key] ?? min); const current = Math.max(min, Math.min(max, Number.isFinite(raw) ? raw : min)); return <View key={i} style={st.col}><Text style={st.lbl}>{f.label} · {current}</Text><View style={st.row}><Pressable onPress={() => set(f.key, String(Math.max(min, current-step)))}><Text style={st.rowGlyph}>−</Text></Pressable><TextInput style={[st.in,{flex:1}]} keyboardType="numeric" value={String(current)} onChangeText={(v) => { const n=Number(v); if (Number.isFinite(n)) set(f.key,String(Math.max(min,Math.min(max,n)))); }} /><Pressable onPress={() => set(f.key, String(Math.min(max,current+step)))}><Text style={st.rowGlyph}>＋</Text></Pressable></View><View style={st.choiceWrap}><Pressable onPress={() => set(f.key,String(min))} style={st.choice}><Text style={st.choiceT}>Min {min}</Text></Pressable><Pressable onPress={() => set(f.key,String(max))} style={st.choice}><Text style={st.choiceT}>Max {max}</Text></Pressable></View></View>; }
+        if (f.kind === 'date') return <DateField key={i} label={f.label} value={vals[f.key] || ''} onChange={(v) => set(f.key,v)} />;
         return <View key={i} style={st.col}><Text style={st.lbl}>{f.label}</Text>
           <TextInput style={st.in} placeholder={f.placeholder || ''} placeholderTextColor={C.muted}
             value={vals[f.key] || ''} onChangeText={(t) => set(f.key, t)} /></View>;
@@ -113,20 +170,39 @@ function Form({ d, reply }) {
   );
 }
 
-function Table({ d }) {
+function DateField({ label, value, onChange }) {
+  const initial = /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(value + 'T12:00:00') : new Date();
+  const [visible, setVisible] = useState(false);
+  const [month, setMonth] = useState(new Date(initial.getFullYear(), initial.getMonth(), 1));
+  useEffect(() => { const d = /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(value + 'T12:00:00') : new Date(); setMonth(new Date(d.getFullYear(), d.getMonth(), 1)); }, [value]);
+  const first = new Date(month.getFullYear(), month.getMonth(), 1).getDay();
+  const count = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
+  const cells = [...Array(first).fill(0), ...Array.from({ length: count }, (_, i) => i + 1)];
+  const choose = (day) => { const y=month.getFullYear(), m=String(month.getMonth()+1).padStart(2,'0'), d=String(day).padStart(2,'0'); onChange(`${y}-${m}-${d}`); setVisible(false); };
+  return <View style={st.col}><Text style={st.lbl}>{label}</Text><Pressable onPress={()=>setVisible(true)} style={st.in}><Text style={{color:value?C.text:C.muted,fontSize:13}}>{value || 'Choose a date'}</Text></Pressable><Modal visible={visible} transparent animationType="fade" onRequestClose={()=>setVisible(false)}><View style={{flex:1,justifyContent:'center',padding:22,backgroundColor:'#0007'}}><View style={{backgroundColor:C.card,borderRadius:18,padding:15}}><View style={{flexDirection:'row',alignItems:'center',justifyContent:'space-between',marginBottom:12}}><Pressable onPress={()=>setMonth(new Date(month.getFullYear(),month.getMonth()-1,1))}><Text style={st.rowGlyph}>‹</Text></Pressable><Text style={[st.h2,{color:C.text}]}>{month.toLocaleDateString(undefined,{month:'long',year:'numeric'})}</Text><Pressable onPress={()=>setMonth(new Date(month.getFullYear(),month.getMonth()+1,1))}><Text style={st.rowGlyph}>›</Text></Pressable></View><View style={{flexDirection:'row',flexWrap:'wrap'}}>{['S','M','T','W','T','F','S'].map((x,i)=><Text key={'w'+i} style={{width:'14.285%',textAlign:'center',color:C.muted,fontSize:11,paddingVertical:6}}>{x}</Text>)}{cells.map((day,i)=>day?<Pressable key={i} onPress={()=>choose(day)} style={{width:'14.285%',height:38,alignItems:'center',justifyContent:'center',borderRadius:10,backgroundColor:value===`${month.getFullYear()}-${String(month.getMonth()+1).padStart(2,'0')}-${String(day).padStart(2,'0')}`?C.primarySoft:'transparent'}}><Text style={{color:C.text,fontWeight:'700'}}>{day}</Text></Pressable>:<View key={i} style={{width:'14.285%',height:38}} />)}</View><Pressable onPress={()=>setVisible(false)} style={[st.btn,{marginTop:10}]}><Text style={st.btnT}>Close</Text></Pressable></View></View></Modal></View>;
+}
+
+function Table({ d, stateKey }) {
   const cols = (d.columns || []).slice(0, 8).map(String);
-  const rows = (d.rows || []).slice(0, 30);
+  const [tableState, setTableState] = useSavedWidgetState(stateKey, { rows: d.rows || [], query: '', sort: -1, descending: false, selected: [] });
+  const [editCell, setEditCell] = useState(null);
+  const rows = Array.isArray(tableState.rows) ? tableState.rows : (d.rows || []).slice(0, 30);
+  const visibleRows = rows.map((r, i) => ({ row: r, i })).filter(({ row }) => !tableState.query || row.some((v) => String(v).toLowerCase().includes(String(tableState.query).toLowerCase())));
+  if (tableState.sort >= 0) visibleRows.sort((a,b) => { const x=String(a.row[tableState.sort]||''), y=String(b.row[tableState.sort]||''); return (x.localeCompare(y,undefined,{numeric:true,sensitivity:'base'})) * (tableState.descending ? -1 : 1); });
+  const exportRows = () => { const chosen = tableState.selected.length ? visibleRows.filter((x) => tableState.selected.includes(x.i)) : visibleRows; Share.share({ message: [cols, ...chosen.map((x) => x.row)].map((r) => r.map((v) => '"' + String(v == null ? '' : v).replace(/"/g,'""') + '"').join(',')).join('\n') }).catch(() => {}); };
   return (
     <View style={st.col}>
       {!!d.caption && <Text style={st.cap}>{d.caption}</Text>}
+      <View style={st.row}><TextInput value={tableState.query || ''} onChangeText={(query) => setTableState((s) => ({...s,query}))} placeholder="Filter rows…" placeholderTextColor={C.muted} style={[st.in,{flex:1}]} /><Btn label={'Export ' + (tableState.selected.length ? tableState.selected.length + ' selected' : 'CSV')} onPress={exportRows} /></View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
         <View>
           <View style={[st.tr, { backgroundColor: C.panel2 }]}>
-            {cols.map((c, i) => <Text key={i} style={[st.th, { width: Math.max(64, Math.min(160, String(c).length * 9 + 34)) }]}>{c}</Text>)}
+            {cols.map((c, i) => <Pressable key={i} onPress={() => setTableState((s) => ({...s,sort:i,descending:s.sort===i?!s.descending:false}))}><Text style={[st.th, { width: Math.max(64, Math.min(160, String(c).length * 9 + 34)) }]}>{c}{tableState.sort===i?(tableState.descending?' ↓':' ↑'):''}</Text></Pressable>)}
           </View>
-          {rows.map((r, ri) => (
+          {visibleRows.map(({row:r,i:ri}) => (
             <View key={ri} style={[st.tr, ri % 2 && { backgroundColor: C.panel }]}>
-              {cols.map((c, ci) => <Text key={ci} style={[st.td, { width: Math.max(64, Math.min(160, String(cols[ci]).length * 9 + 34)) }]}>{Array.isArray(r) && ci < r.length ? String(r[ci]) : ''}</Text>)}
+              <Pressable onPress={() => setTableState((s) => ({...s,selected:s.selected.includes(ri)?s.selected.filter((x)=>x!==ri):[...s.selected,ri]}))}><Text style={st.td}>{tableState.selected.includes(ri)?'☑':'□'}</Text></Pressable>
+              {cols.map((c, ci) => <Pressable key={ci} onLongPress={() => setEditCell({row:ri,col:ci})} style={{width:Math.max(64,Math.min(160,String(cols[ci]).length*9+34))}}>{editCell && editCell.row===ri && editCell.col===ci ? <TextInput autoFocus value={String(r[ci] == null ? '' : r[ci])} onChangeText={(v)=>setTableState((s)=>({...s,rows:s.rows.map((rr,ix)=>ix===ri?rr.map((cell,cx)=>cx===ci?v:cell):rr)}))} onBlur={()=>setEditCell(null)} style={st.in} /> : <Text style={[st.td,{backgroundColor:tableState.selected.includes(ri)?C.primarySoft:'transparent'}]}>{Array.isArray(r) && ci < r.length ? String(r[ci]) : ''}</Text>}</Pressable>)}
             </View>
           ))}
         </View>
@@ -208,8 +284,10 @@ function Stats({ d }) {
   );
 }
 
-function Calc({ d, reply }) {
-  const [expr, setExpr] = useState(String(d.expression || ''));
+function Calc({ d, reply, stateKey }) {
+  const [saved, setSaved] = useSavedWidgetState(stateKey, { expression: String(d.expression || '') });
+  const expr = String(saved.expression || d.expression || '');
+  const setExpr = (expression) => setSaved((s) => ({ ...s, expression }));
   const [out, setOut] = useState('—');
   useEffect(() => { try { setOut(num(safeEval(expr))); } catch (e) { setOut('—'); } }, [expr]);
   const send = () => { if (out !== '—' && expr.trim()) reply(expr.trim() + ' = ' + out); };
@@ -271,17 +349,30 @@ function Cards({ d, reply }) {
   );
 }
 
-const RENDER = { buttons: Buttons, form: Form, table: Table, chart: Chart, steps: Steps, stats: Stats, calculator: Calc, cards: Cards };
+function AppPreview({ d, reply, stateKey, onSaveSpace }) {
+  const components = Array.isArray(d.components) ? d.components.slice(0, 12) : [];
+  return <View style={[st.card, st.col]}>
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}><View style={{ width: 28, height: 28, borderRadius: 9, backgroundColor: C.primarySoft, alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: C.primary, fontWeight: '900' }}>▣</Text></View><Text style={[st.h2, { flex: 1 }]}>{d.title || 'Interactive app preview'}</Text></View>
+    {!!d.description && <Text style={st.cap}>{d.description}</Text>}
+    <View style={{ height: 1, backgroundColor: C.line, marginVertical: 3 }} />
+    {components.map((block, i) => <View key={i} style={{ marginTop: 5 }}>{uiBlock(block, reply, `${stateKey || 'preview'}_app_${i}`)}</View>)}
+    {!components.length && <Text style={st.cap}>This preview has no components yet.</Text>}
+    {typeof onSaveSpace === 'function' ? <Pressable accessibilityRole="button" onPress={() => onSaveSpace(d)} style={[st.btn, { marginTop: 5 }]}><Text style={st.btnT}>Save and pin as a Space</Text></Pressable> : null}
+    <Text style={[st.cap, { marginTop: 4 }]}>Safe preview · built from approved ZerotheBot components</Text>
+  </View>;
+}
 
-export function uiBlock(d, reply) {
+const RENDER = { buttons: Buttons, form: Form, table: Table, chart: Chart, steps: Steps, stats: Stats, calculator: Calc, cards: Cards, app: AppPreview };
+
+export function uiBlock(d, reply, stateKey, onSaveSpace) {
   if (d && typeof d === 'object' && TYPES.indexOf(d.type) >= 0) {
-    try { const W = RENDER[d.type]; return <W d={d} reply={reply} />; }
+    try { const W = RENDER[d.type]; return <W d={d} reply={reply} stateKey={stateKey} onSaveSpace={onSaveSpace} />; }
     catch (e) { /* fall through */ }
   }
   return <Text style={st.note}>That block didn't render — ask the Bot to try again.</Text>;
 }
 
-export function aiBody(text, renderText, reply) {
+export function aiBody(text, renderText, reply, stateKey, onSaveSpace) {
   const t = String(text || '');
   const segs = uiSplit(t);
   if (!segs.some(([k]) => k === 'ui')) return renderText(t);
@@ -289,7 +380,7 @@ export function aiBody(text, renderText, reply) {
     ? <View key={i}>{renderText(v)}</View>
     : v == null
       ? <Text key={i} style={st.note}>That interactive block didn't parse — ask the Bot to try again.</Text>
-      : <View key={i}>{uiBlock(v, reply)}</View>));
+      : <View key={i}>{uiBlock(v, reply, stateKey + '_' + i, onSaveSpace)}</View>));
 }
 
 const st = StyleSheet.create({
@@ -310,6 +401,11 @@ const st = StyleSheet.create({
   stat: { flex: 1, backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: 14, padding: 12 },
   statV: { color: C.text, fontSize: 21, fontWeight: '800', letterSpacing: -0.5 },
   rowGlyph: { color: C.text, fontSize: 15, width: 20, textAlign: 'center' },
+  choiceWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  choice: { borderRadius: 999, paddingVertical: 7, paddingHorizontal: 11, backgroundColor: C.panel, borderWidth: 1, borderColor: C.line },
+  choiceOn: { backgroundColor: C.primarySoft, borderColor: C.primary },
+  choiceT: { color: C.text, fontWeight: '700', fontSize: 12 },
+  choiceTOn: { color: C.primary },
   txt: { color: C.text, fontSize: 14, flex: 1, fontWeight: '600' },
   dot: { width: 10, height: 10, borderRadius: 3 },
   cardRow: { flexDirection: 'row', gap: 10, backgroundColor: C.card, borderWidth: 1, borderColor: C.line, borderRadius: 14, padding: 12, alignItems: 'flex-start' },

@@ -41,13 +41,20 @@ CREATE TABLE IF NOT EXISTS reactions(
 CREATE INDEX IF NOT EXISTS idx_reactions_msg ON reactions(message_id);
 CREATE TABLE IF NOT EXISTS turns(
   id TEXT PRIMARY KEY, bot_id TEXT, thread_id TEXT, trigger TEXT, status TEXT,
-  started_at REAL, ended_at REAL, steps INTEGER DEFAULT 0, error TEXT DEFAULT '', tainted INTEGER DEFAULT 0
+  started_at REAL, ended_at REAL, steps INTEGER DEFAULT 0, error TEXT DEFAULT '', tainted INTEGER DEFAULT 0,
+  failure_code TEXT DEFAULT '', recovery_action TEXT DEFAULT '', last_checkin_at REAL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS memories(
   id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, kind TEXT DEFAULT 'fact', text TEXT,
   source TEXT DEFAULT '', verify INTEGER DEFAULT 0, pinned INTEGER DEFAULT 0, created_at REAL, updated_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_memories_bot ON memories(bot_id);
+CREATE TABLE IF NOT EXISTS user_profile(
+  owner TEXT PRIMARY KEY,
+  name TEXT DEFAULT '',
+  timezone TEXT DEFAULT '',
+  updated_at REAL
+);
 CREATE TABLE IF NOT EXISTS projects(
   id TEXT PRIMARY KEY, name TEXT UNIQUE, content TEXT DEFAULT '', updated_by TEXT DEFAULT '', updated_at REAL
 );
@@ -76,6 +83,10 @@ CREATE TABLE IF NOT EXISTS device_jobs(
 CREATE INDEX IF NOT EXISTS idx_device_jobs_status ON device_jobs(status, created_at);
 CREATE TABLE IF NOT EXISTS devices(
   id TEXT PRIMARY KEY, last_seen REAL DEFAULT 0, info TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS device_policies(
+  owner TEXT NOT NULL, device TEXT NOT NULL DEFAULT 'phone', policy TEXT NOT NULL DEFAULT 'ask', updated_at REAL DEFAULT 0,
+  PRIMARY KEY(owner, device)
 );
 CREATE TABLE IF NOT EXISTS actions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, bot_id TEXT, thread_id TEXT, turn_id TEXT, tool TEXT,
@@ -115,6 +126,21 @@ CREATE TABLE IF NOT EXISTS mcp_servers(
 CREATE TABLE IF NOT EXISTS plugins(
   id TEXT PRIMARY KEY, source TEXT, path TEXT, enabled INTEGER DEFAULT 1, installed_at REAL, version TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS connector_accounts(
+  owner TEXT NOT NULL, connector TEXT NOT NULL, account_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'connecting', created_at REAL DEFAULT 0, updated_at REAL DEFAULT 0,
+  PRIMARY KEY(owner, connector, account_id)
+);
+CREATE TABLE IF NOT EXISTS bot_mailboxes(
+  id TEXT PRIMARY KEY, owner TEXT NOT NULL, bot_id TEXT NOT NULL, inbox_id TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL, webhook_id TEXT DEFAULT '', thread_id TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at REAL NOT NULL,
+  UNIQUE(owner,bot_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_mailboxes_owner ON bot_mailboxes(owner, bot_id);
+CREATE TABLE IF NOT EXISTS agentmail_events(
+  event_id TEXT PRIMARY KEY, mailbox_id TEXT NOT NULL, received_at REAL NOT NULL, status TEXT DEFAULT 'accepted'
+);
+CREATE INDEX IF NOT EXISTS idx_agentmail_events_received ON agentmail_events(received_at);
 CREATE TABLE IF NOT EXISTS notifications(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, bot_id TEXT, thread_id TEXT, title TEXT, body TEXT,
   read INTEGER DEFAULT 0, owner TEXT DEFAULT ''
@@ -183,6 +209,12 @@ CREATE TABLE IF NOT EXISTS files(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', name TEXT DEFAULT '', path TEXT DEFAULT '',
   size INTEGER DEFAULT 0, mime TEXT DEFAULT '', created_at REAL
 );
+CREATE TABLE IF NOT EXISTS pages(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', title TEXT NOT NULL,
+  content TEXT DEFAULT '', content_type TEXT DEFAULT 'markdown', pinned INTEGER DEFAULT 0,
+  created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_pages_owner ON pages(owner, updated_at);
 CREATE TABLE IF NOT EXISTS project_tasks(
   id TEXT PRIMARY KEY, project_id TEXT DEFAULT '', owner TEXT DEFAULT '', title TEXT DEFAULT '',
   status TEXT DEFAULT 'todo', assignee TEXT DEFAULT '', created_at REAL
@@ -231,20 +263,34 @@ CREATE TABLE IF NOT EXISTS engineering_bots(
 CREATE TABLE IF NOT EXISTS engineering_tasks(
   id TEXT PRIMARY KEY, owner TEXT NOT NULL, bot_id TEXT NOT NULL, title TEXT NOT NULL,
   workspace TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL,
-  updated_at REAL NOT NULL, last_check TEXT DEFAULT '', last_check_status TEXT DEFAULT ''
+  updated_at REAL NOT NULL, last_check TEXT DEFAULT '', last_check_status TEXT DEFAULT '', last_check_output TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_engineering_tasks_owner ON engineering_tasks(owner, updated_at);
+CREATE TABLE IF NOT EXISTS engineering_releases(
+  id TEXT PRIMARY KEY, owner TEXT NOT NULL, task_id TEXT NOT NULL, machine_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'published', files TEXT DEFAULT '[]', check_id TEXT DEFAULT '',
+  check_status TEXT DEFAULT '', apk_sha256 TEXT DEFAULT '', apk_url TEXT DEFAULT '',
+  backend_restart TEXT DEFAULT 'queued', bundle_path TEXT DEFAULT '', created_at REAL NOT NULL, details TEXT DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_engineering_releases_owner ON engineering_releases(owner, created_at);
 """
 
 
 # columns added after the first release: applied to existing databases when they are opened
 MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
+              ("turns", "failure_code", "TEXT DEFAULT ''"),
+              ("turns", "recovery_action", "TEXT DEFAULT ''"),
+              ("turns", "last_checkin_at", "REAL DEFAULT 0"),
+              ("engineering_releases", "bundle_path", "TEXT DEFAULT ''"),
+              ("engineering_tasks", "last_check_output", "TEXT DEFAULT ''"),
               ("bots", "avatar", "TEXT DEFAULT ''"),
               ("bots", "label", "TEXT DEFAULT ''"),
               ("bots", "pinned", "INTEGER DEFAULT 0"),
               ("bots", "hidden", "INTEGER DEFAULT 0"),
               ("bots", "owner", "TEXT DEFAULT ''"),
               ("threads", "owner", "TEXT DEFAULT ''"),
+              ("threads", "mcp_context", "TEXT DEFAULT ''"),
+              ("device_jobs", "owner", "TEXT DEFAULT ''"),
               ("groups", "owner", "TEXT DEFAULT ''"),
               ("usage", "owner", "TEXT DEFAULT ''"),
               ("mcp_servers", "owner", "TEXT DEFAULT ''"),
@@ -270,7 +316,13 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("files", "updated_at", "REAL DEFAULT 0"),
               ("scheduled_jobs", "thread_id", "TEXT DEFAULT ''"),
               ("scheduled_jobs", "run_at", "REAL DEFAULT 0"),
-              ("scheduled_jobs", "kind", "TEXT DEFAULT 'cron'" )]
+              ("scheduled_jobs", "kind", "TEXT DEFAULT 'cron'" ),
+              ("routines", "paused_reason", "TEXT DEFAULT ''"),
+              ("routines", "timezone", "TEXT DEFAULT ''"),
+              ("routines", "source_connectors", "TEXT DEFAULT '[]'"),
+              ("routines", "approval_boundary", "TEXT DEFAULT 'ask_for_writes'"),
+              ("routines", "no_data_policy", "TEXT DEFAULT 'report'"),
+              ("routines", "stale_after_minutes", "INTEGER DEFAULT 0")]
 
 
 def new_id(n: int = 12) -> str:

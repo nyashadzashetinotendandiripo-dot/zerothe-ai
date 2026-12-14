@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import math
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -20,6 +23,7 @@ from . import paths
 from .events import EventBus
 from .netpolicy import NetworkPolicy
 from .settings import Settings
+from .display_manager import DisplayManager
 
 
 class BrowserError(RuntimeError):
@@ -164,7 +168,7 @@ class Screen:
 
     # -- page management ------------------------------------------------------
     async def ensure_page(self):
-        ctx = await self.host._context(self.owner)
+        ctx = await self.host._context(self.owner, self.bot_id)
         if not self._page_is_usable(self.page, ctx):
             self.pages = [p for p in self.pages if self._page_is_usable(p, ctx)]
             if self.pages:
@@ -303,7 +307,7 @@ class Screen:
             # and retry the idempotent navigation once. Ordinary network
             # failures and timeouts retain their existing handling below.
             try:
-                ctx = await self.host._context(self.owner)
+                ctx = await self.host._context(self.owner, self.bot_id)
                 crashed = not self._page_is_usable(page, ctx)
             except Exception:
                 crashed = False
@@ -756,6 +760,11 @@ class Screen:
             await page.keyboard.press(str(ev["key"]))
         elif t == "text":
             await page.keyboard.type(str(ev["text"]), delay=5)
+            # Mobile takeover sends text through a native keyboard. Honour the
+            # submit flag so search boxes and forms behave exactly like an
+            # Android IME action instead of requiring a second tap on the page.
+            if ev.get("submit"):
+                await page.keyboard.press("Enter")
         elif t == "navigate":
             url = str(ev["url"])
             if not re.match(r"^[a-z][a-z0-9+.-]*://", url, re.I):
@@ -796,6 +805,8 @@ class BrowserHost:
         # Each account gets its own persistent browser profile. Keep contexts
         # lazy so an account only consumes browser resources after using it.
         self._contexts: dict[str, Any] = {}
+        self._cdp_browsers: dict[str, Any] = {}
+        self._chrome_processes: dict[str, subprocess.Popen] = {}
         self._ctx: Any = None
         self._ctx_lock: asyncio.Lock | None = None
         self.screens: dict[str, Screen] = {}
@@ -805,6 +816,11 @@ class BrowserHost:
         self._screens_lock = threading.Lock()
         self.on_event: Callable[[str, dict], None] | None = None
         self.last_error = ""
+        try:
+            from . import host as host_module
+            self.displays = DisplayManager(paths.data_dir(), host_module)
+        except Exception:
+            self.displays = DisplayManager(paths.data_dir())
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self.loop)
@@ -822,14 +838,19 @@ class BrowserHost:
             fut.cancel()
             raise BrowserError("The browser operation timed out.") from e
 
-    async def _context(self, owner: str = ""):
+    async def _context(self, owner: str = "", bot_id: str = ""):
         if self._ctx_lock is None:
             self._ctx_lock = asyncio.Lock()
         async with self._ctx_lock:
             owner = str(owner or "").strip().lower()
             profile_key = self.profile_key_for_owner(owner) if self.profile_key_for_owner else owner
             profile_key = str(profile_key or "").strip().lower()
-            ctx = self._contexts.get(profile_key)
+            bot_id = str(bot_id or "").strip()
+            runtime = self.displays.runtime(bot_id) if bot_id else None
+            comp = self.settings.get("computer", {})
+            visible = bool(comp.get("visible", False)) or runtime is not None
+            context_key = (profile_key + "::bot:" + bot_id.lower()) if visible and bot_id else profile_key
+            ctx = self._contexts.get(context_key)
             if ctx is not None:
                 try:
                     _ = ctx.pages
@@ -838,7 +859,7 @@ class BrowserHost:
                         return ctx
                 except Exception:
                     pass
-                self._contexts.pop(profile_key, None)
+                self._contexts.pop(context_key, None)
                 if self._ctx is ctx:
                     self._ctx = None
                 try:
@@ -857,8 +878,9 @@ class BrowserHost:
                 which = "chromium"
             # Chromium is the stable default; installed Chrome remains an optional
             # local choice. Playwright supplies a user agent matching the engine.
+            visible = bool(comp.get("visible", False)) or runtime is not None
             launch_kw: dict[str, Any] = dict(
-                headless=bool(comp.get("headless", True)),
+                headless=False if visible else bool(comp.get("headless", True)),
                 viewport={"width": int(comp.get("viewport_w", 1280)), "height": int(comp.get("viewport_h", 800))},
                 accept_downloads=True, locale="en-US", channel="chrome" if which == "chrome" else "chromium",
                 args=[
@@ -875,11 +897,72 @@ class BrowserHost:
                     "--disable-features=Translate,OptimizationHints,MediaRouter",
                 ],
             )
+            if visible:
+                # Playwright otherwise launches a second hidden display.  On
+                # the hosted Linux machine this is the same X display exposed
+                # by InstaBox's interactive desktop stream.
+                if runtime is None and bot_id:
+                    try:
+                        from . import host as host_module
+                        runtime = self.displays.ensure(bot_id, host_module.public_url())
+                    except Exception as e:
+                        raise BrowserError(f"Could not create the Bot desktop: {e}") from e
+                env = dict(os.environ)
+                env["DISPLAY"] = (f":{runtime.display}" if runtime is not None else str(comp.get("display") or ":1"))
+                launch_kw["env"] = env
             # Optional egress proxy configured by the account administrator.
             proxy_url = str(comp.get("proxy") or "").strip()
             if proxy_url:
                 launch_kw["proxy"] = {"server": proxy_url}
-            profile_dir = paths.browser_profile_dir(profile_key or None)
+            profile_dir = paths.browser_profile_dir(context_key or None)
+            if visible:
+                # Grok's hosted browser is a real Chrome-family process on the
+                # X11 desktop, controlled by Playwright over CDP. Prefer the
+                # platform's box-chrome wrapper; the VM currently provides
+                # Chromium, so use it as the equivalent executable when the
+                # wrapper/Google Chrome binary is absent.
+                exe = str(comp.get("chrome_executable") or "").strip()
+                if not exe:
+                    wrapper = Path("/data/home/zerothebot/bin/box-chrome")
+                    exe = str(wrapper) if wrapper.exists() else (shutil.which("box-chrome") or shutil.which("google-chrome") or shutil.which("chromium") or "")
+                if not exe:
+                    raise BrowserError("No visible Chrome-family browser is installed on the VM.")
+                # Stable CDP allocation: the same account reconnects to the
+                # same loopback port after a restart, while different account
+                # profiles never collide.
+                port = int(runtime.cdp_port) if runtime is not None else 9222 + (int(hashlib.sha256(context_key.encode()).hexdigest()[:6], 16) % 400)
+                env = dict(os.environ)
+                env["DISPLAY"] = (f":{runtime.display}" if runtime is not None else str(comp.get("display") or ":1"))
+                cdp_args = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={profile_dir}",
+                            f"--window-size={int(comp.get('viewport_w', 1280))},{int(comp.get('viewport_h', 800))}",
+                            "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage",
+                            "--renderer-process-limit=4"]
+                try:
+                    proc = subprocess.Popen(cdp_args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            start_new_session=(os.name != "nt"))
+                    self._chrome_processes[context_key] = proc
+                    browser = None
+                    for _ in range(80):
+                        try:
+                            browser = await self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+                            break
+                        except Exception:
+                            await asyncio.sleep(0.25)
+                    if browser is None:
+                        raise BrowserError("The visible browser did not expose its CDP endpoint.")
+                    contexts = browser.contexts
+                    ctx = contexts[0] if contexts else await browser.new_context(viewport={"width": 1280, "height": 800}, accept_downloads=True)
+                    self._cdp_browsers[context_key] = browser
+                    self._contexts[context_key] = ctx
+                    self._ctx = ctx
+                    return await self._finish_context(ctx, context_key)
+                except Exception as e:
+                    proc = self._chrome_processes.pop(context_key, None)
+                    if proc:
+                        try: proc.terminate()
+                        except Exception: pass
+                    self.last_error = str(e).splitlines()[0]
+                    raise BrowserError(self.last_error) from e
             try:
                 ctx = await self._pw.chromium.launch_persistent_context(str(profile_dir), **launch_kw)
             except Exception as e:  # noqa: BLE001
@@ -892,9 +975,9 @@ class BrowserHost:
                     except Exception as e2:  # noqa: BLE001
                         msg = str(e2)
                     else:
-                        self._contexts[profile_key] = ctx
+                        self._contexts[context_key] = ctx
                         self._ctx = ctx
-                        await self._finish_context(ctx, profile_key)
+                        await self._finish_context(ctx, context_key)
                         self.last_error = "Google Chrome could not be started, using the bundled Chromium instead."
                         return ctx
                 if "Executable doesn't exist" in msg or "playwright install" in msg:
@@ -912,16 +995,16 @@ class BrowserHost:
                             os.environ["LD_LIBRARY_PATH"] = libdir + (":" + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else "")
                             try:
                                 ctx = await self._pw.chromium.launch_persistent_context(str(profile_dir), **launch_kw)
-                                self._contexts[profile_key] = ctx
+                                self._contexts[context_key] = ctx
                                 self._ctx = ctx
-                                return await self._finish_context(ctx, profile_key)
+                                return await self._finish_context(ctx, context_key)
                             except Exception as e2:  # noqa: BLE001
                                 msg = str(e2)
                     self.last_error = "Could not start the browser: " + msg.splitlines()[0]
                 raise BrowserError(self.last_error) from e
-            self._contexts[profile_key] = ctx
+            self._contexts[context_key] = ctx
             self._ctx = ctx
-            return await self._finish_context(ctx, profile_key)
+            return await self._finish_context(ctx, context_key)
 
     async def _finish_context(self, ctx: Any, profile_key: str) -> Any:
         self.last_error = ""
@@ -961,8 +1044,11 @@ class BrowserHost:
         out = {}
         for bid, s in self.screens.items():
             alive = s.page is not None and not s.page.is_closed()
+            runtime = self.displays.runtime(bid)
             out[bid] = {"bot_id": bid, "open": alive, "url": s.page.url if alive else "", "takeover": s.takeover,
-                        "takeover_reason": s.takeover_reason, "recording": s.recording is not None, "busy": s.busy}
+                        "takeover_reason": s.takeover_reason, "recording": s.recording is not None, "busy": s.busy,
+                        "computer": ({"state": "ready", "display": runtime.display, "cdp_port": runtime.cdp_port,
+                                      "viewer_url": runtime.viewer_url} if runtime else {"state": "headless"})}
         return out
 
     def drop_screen(self, bot_id: str) -> None:
@@ -972,6 +1058,10 @@ class BrowserHost:
                 self.call(scr.close, timeout=10)
             except Exception:
                 pass
+        try:
+            self.displays.stop(bot_id)
+        except Exception:
+            pass
 
     def restart(self) -> None:
         """Restart account browser sessions while preserving their profile data."""
@@ -981,6 +1071,14 @@ class BrowserHost:
                     await ctx.close()
                 except Exception:
                     pass
+            for browser in list(self._cdp_browsers.values()):
+                try: await browser.close()
+                except Exception: pass
+            for proc in list(self._chrome_processes.values()):
+                try: proc.terminate()
+                except Exception: pass
+            self._cdp_browsers.clear()
+            self._chrome_processes.clear()
             self._contexts.clear()
             self._ctx = None
             for s in self.screens.values():
@@ -994,6 +1092,18 @@ class BrowserHost:
         except Exception:
             pass
 
+    def set_visible(self, visible: bool, display: str = ":1") -> None:
+        """Switch between low-RAM headless automation and visible takeover mode."""
+        comp = dict(self.settings.get("computer", {}) or {})
+        comp["visible"] = bool(visible)
+        comp["headless"] = not bool(visible)
+        if display:
+            comp["display"] = str(display)
+        if visible and str(comp.get("browser") or "chromium").lower() not in ("chrome", "chromium"):
+            comp["browser"] = "chromium"
+        self.settings.set("computer", comp)
+        self.restart()
+
     def shutdown(self) -> None:
         async def _stop():
             try:
@@ -1002,6 +1112,14 @@ class BrowserHost:
                         await ctx.close()
                     except Exception:
                         pass
+                for browser in list(self._cdp_browsers.values()):
+                    try: await browser.close()
+                    except Exception: pass
+                for proc in list(self._chrome_processes.values()):
+                    try: proc.terminate()
+                    except Exception: pass
+                self._cdp_browsers.clear()
+                self._chrome_processes.clear()
                 self._contexts.clear()
                 self._ctx = None
                 if self._pw is not None:
@@ -1010,6 +1128,10 @@ class BrowserHost:
                 pass
         try:
             self.call(_stop, timeout=15)
+        except Exception:
+            pass
+        try:
+            self.displays.stop_all()
         except Exception:
             pass
         self.loop.call_soon_threadsafe(self.loop.stop)

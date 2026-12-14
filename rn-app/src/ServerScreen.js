@@ -45,6 +45,119 @@ function fmtB(n) {
   if (n >= 1e3) return (n / 1e3).toFixed(0) + ' KB';
   return n + ' B';
 }
+
+function Governance() {
+  const [state, setState] = useState(null);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [policy, setPolicy] = useState({});
+  const [restrictPlugins, setRestrictPlugins] = useState(false);
+  const [restrictMcps, setRestrictMcps] = useState(false);
+  const [restrictProviders, setRestrictProviders] = useState(false);
+  const [plugins, setPlugins] = useState('');
+  const [mcps, setMcps] = useState('');
+  const [providers, setProviders] = useState('');
+  const [allow, setAllow] = useState('');
+  const [deny, setDeny] = useState('');
+  const [maxSteps, setMaxSteps] = useState('');
+  const [weeklyTokens, setWeeklyTokens] = useState('');
+  const load = useCallback(async () => {
+    try {
+      const d = await api('/api/admin/policy');
+      const p = d.configured || {};
+      setState(d);
+      setPolicy(p);
+      setRestrictPlugins(Array.isArray(p.allowed_plugins)); setPlugins((p.allowed_plugins || []).join(', '));
+      setRestrictMcps(Array.isArray(p.allowed_mcp_servers)); setMcps((p.allowed_mcp_servers || []).join(', '));
+      setRestrictProviders(Array.isArray(p.allowed_providers)); setProviders((p.allowed_providers || []).join(', '));
+      setAllow(((p.network_policy || {}).allow || []).join(', ')); setDeny(((p.network_policy || {}).deny || []).join(', '));
+      setMaxSteps(p.max_steps == null ? '' : String(p.max_steps)); setWeeklyTokens(p.weekly_token_limit == null ? '' : String(p.weekly_token_limit));
+      setErr('');
+    } catch (e) { setErr(String(e.message || e)); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const csv = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const save = async () => {
+    setBusy(true); setErr(''); setMsg('');
+    const payload = {
+      ...(restrictPlugins ? { allowed_plugins: csv(plugins) } : {}),
+      ...(restrictMcps ? { allowed_mcp_servers: csv(mcps) } : {}),
+      ...(restrictProviders ? { allowed_providers: csv(providers) } : {}),
+      allow_plugin_install: policy.allow_plugin_install !== false,
+      allow_remote_mode: policy.allow_remote_mode !== false,
+      ...(maxSteps.trim() ? { max_steps: Number(maxSteps) } : {}),
+      ...(weeklyTokens.trim() ? { weekly_token_limit: Number(weeklyTokens) } : {}),
+      approval_defaults: { default_mode: (policy.approval_defaults || {}).default_mode || 'ask',
+        always_ask_categories: (policy.approval_defaults || {}).always_ask_categories || [] },
+      network_policy: { mode: (policy.network_policy || {}).mode || 'open', allow: csv(allow), deny: csv(deny),
+        block_private: !((policy.network_policy || {}).block_private === false) },
+    };
+    try { await api('/api/admin/policy', { method: 'PUT', body: JSON.stringify(payload) }); setMsg('Policy saved and enforced.'); await load(); }
+    catch (e) { setErr(String(e.message || e)); }
+    setBusy(false);
+  };
+  const toggle = (key, label) => <Pressable key={key} onPress={() => setPolicy((p) => ({ ...p, [key]: p[key] === false }))} style={[S.btn, policy[key] !== false && S.btnOk]}>
+    <Text style={[S.btnT, policy[key] !== false && S.btnOkT]}>{label}: {policy[key] === false ? 'Off' : 'On'}</Text>
+  </Pressable>;
+  const restrictToggle = (value, setter, label) => <Pressable onPress={() => setter(!value)} style={[S.btn, value && S.btnOk]}>
+    <Text style={[S.btnT, value && S.btnOkT]}>{label}: {value ? 'Restricted' : 'All allowed'}</Text>
+  </Pressable>;
+  const field = (label, value, onChangeText, placeholder, multiline = false) => <View style={{ gap: 5 }} key={label}>
+    <Text style={S.s}>{label}</Text><TextInput style={[S.inp, multiline && { minHeight: 68, textAlignVertical: 'top' }]} value={value} onChangeText={onChangeText}
+      placeholder={placeholder} placeholderTextColor={C.muted} autoCapitalize="none" multiline={multiline} />
+  </View>;
+  return <View style={{ gap: 10 }}>
+    <View style={S.card}>
+      <Text style={S.h}>Governance controls</Text>
+      <Text style={S.s}>These controls are enforced by the backend. A machine-level admin.json remains the hard ceiling and cannot be weakened here.</Text>
+      {state && <Text style={S.s}>Deployment ceiling: {state.deployment_file_is_hard_ceiling ? 'active' : 'not configured'} · managed by this account: {Object.keys(state.configured || {}).length} settings</Text>}
+      <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap' }}>
+        {toggle('allow_plugin_install', 'Plugin installs')}{toggle('allow_remote_mode', 'Remote computer')}
+      </View>
+      <Text style={S.s}>Connector restrictions apply to app/plugin IDs. MCP restrictions use the configured server names.</Text>
+      <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap' }}>
+        {restrictToggle(restrictPlugins, setRestrictPlugins, 'Plugins')}{restrictToggle(restrictMcps, setRestrictMcps, 'MCP servers')}{restrictToggle(restrictProviders, setRestrictProviders, 'AI providers')}
+      </View>
+      {restrictPlugins && field('Allowed plugin IDs (comma separated)', plugins, setPlugins, 'gmail, github')}
+      {restrictMcps && field('Allowed MCP server names (comma separated)', mcps, setMcps, 'GitHub, Linear')}
+      {restrictProviders && field('Allowed AI provider IDs (comma separated)', providers, setProviders, 'openai, anthropic')}
+      <Text style={S.s}>Leaving a restriction disabled removes its app-level allowlist. An empty restricted list blocks all items in that category.</Text>
+    </View>
+    <View style={S.card}>
+      <Text style={S.h}>Network, approvals and budgets</Text>
+      <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap' }}>
+        {['ask', 'auto_review'].map((mode) => <Pressable key={mode} onPress={() => setPolicy((p) => ({ ...p, approval_defaults: { ...(p.approval_defaults || {}), default_mode: mode } }))}
+          style={[S.btn, ((policy.approval_defaults || {}).default_mode || 'ask') === mode && S.btnOk]}><Text style={[S.btnT, ((policy.approval_defaults || {}).default_mode || 'ask') === mode && S.btnOkT]}>{mode === 'ask' ? 'Ask for approval' : 'Auto Review'}</Text></Pressable>)}
+      </View>
+      <Text style={S.s}>Always require a person for these action types:</Text>
+      <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap' }}>
+        {['send', 'submit', 'purchase', 'delete', 'overwrite', 'command', 'outside_workspace', 'login', 'access', 'schedule', 'write', 'download', 'deploy'].map((category) => {
+          const selected = ((policy.approval_defaults || {}).always_ask_categories || []).includes(category);
+          const labels = { outside_workspace: 'Outside files', overwrite: 'Overwrite', command: 'Commands', access: 'Access grants', deploy: 'Deploy' };
+          return <Pressable key={category} onPress={() => setPolicy((p) => {
+            const ap = p.approval_defaults || {}, current = ap.always_ask_categories || [];
+            return { ...p, approval_defaults: { ...ap, always_ask_categories: current.includes(category) ? current.filter((x) => x !== category) : [...current, category] } };
+          })} style={[S.btn, selected && S.btnOk]}><Text style={[S.btnT, selected && S.btnOkT]}>{labels[category] || (category[0].toUpperCase() + category.slice(1))}{selected ? ' · Always ask' : ''}</Text></Pressable>;
+        })}
+      </View>
+      <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap' }}>
+        {['open', 'allowlist'].map((mode) => <Pressable key={mode} onPress={() => setPolicy((p) => ({ ...p, network_policy: { ...(p.network_policy || {}), mode } }))}
+          style={[S.btn, ((policy.network_policy || {}).mode || 'open') === mode && S.btnOk]}><Text style={[S.btnT, ((policy.network_policy || {}).mode || 'open') === mode && S.btnOkT]}>{mode === 'open' ? 'Open network' : 'Allowlist only'}</Text></Pressable>)}
+        <Pressable onPress={() => setPolicy((p) => ({ ...p, network_policy: { ...(p.network_policy || {}), block_private: !((p.network_policy || {}).block_private !== false) } }))}
+          style={[S.btn, (policy.network_policy || {}).block_private !== false && S.btnOk]}><Text style={[S.btnT, (policy.network_policy || {}).block_private !== false && S.btnOkT]}>Block private addresses: {(policy.network_policy || {}).block_private === false ? 'Off' : 'On'}</Text></Pressable>
+      </View>
+      {field('Network allowlist (domain patterns)', allow, setAllow, '*.example.com, example.org')}
+      {field('Blocked domains', deny, setDeny, 'unsafe.example')}
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View style={{ flex: 1 }}>{field('Max steps per run (1–100)', maxSteps, setMaxSteps, '25')}</View>
+        <View style={{ flex: 1 }}>{field('Weekly token cap', weeklyTokens, setWeeklyTokens, '50000')}</View>
+      </View>
+      {!!msg && <Text style={[S.s, { color: C.ok }]}>{msg}</Text>}{!!err && <Text style={[S.s, { color: C.bad }]}>{err}</Text>}
+      <View style={{ flexDirection: 'row', gap: 8 }}><Btn label={busy ? 'Saving…' : 'Save policy'} tone="ok" onPress={save} disabled={busy} /><Btn label="Reload" onPress={load} disabled={busy} /></View>
+    </View>
+  </View>;
+}
 function when(ts) {
   if (!ts) return '';
   const d = new Date(ts);
@@ -389,6 +502,8 @@ function Secrets() {
     setBusy('');
   };
   const org = (d && d.instabox) || {};
+  const vault = (d && d.vault) || {};
+  const externalVault = vault.external || {};
   const items = org.items || [];
   return (
     <View style={{ gap: 10 }}>
@@ -434,6 +549,12 @@ function Secrets() {
       <View style={S.card}>
         <Text style={S.h}>ZerotheBot vault</Text>
         <Text style={S.s}>{d && d.vault_backend ? 'Encrypted file vault on the server.' : 'The OS credential store is in use.'}</Text>
+        <View style={{ borderRadius: 10, padding: 10, backgroundColor: externalVault.configured ? '#EAF8EF' : '#FFF7E8', gap: 3 }}>
+          <Text style={{ color: C.text, fontSize: 12, fontWeight: '800' }}>{externalVault.configured ? 'External Vault credentials are configured' : 'External Vault is not configured'}</Text>
+          <Text style={S.s}>{externalVault.configured
+            ? `${externalVault.address || 'Vault address set'} · mount ${externalVault.mount || 'kv'} · ${externalVault.auth || 'auth configured'}. Connectivity is checked when a secret is read or written.`
+            : 'Secrets use the encrypted server vault. To use HashiCorp Vault, configure ZEROTHEBOT_VAULT_ADDR and a Vault token or AppRole on the backend.'}</Text>
+        </View>
         {(d && d.local && d.local.length) ? d.local.map((n) => (
           <View key={n} style={S.row}>
             <Text style={S.kv} numberOfLines={1}>{n}</Text>
@@ -620,7 +741,7 @@ export default function ServerScreen({ onMenu }) {
     setLive(false); setLiveUrl('');
     api('/api/host/desktop', { method: 'DELETE' }).catch(() => {});
   };
-  const TABS = [['health', 'Health'], ['backups', 'Backups'], ['ports', 'Ports'], ['secrets', 'Secrets'], ['shell', 'Shell'], ['upgrade', 'Upgrade']];
+  const TABS = [['health', 'Health'], ['governance', 'Governance'], ['backups', 'Backups'], ['ports', 'Ports'], ['secrets', 'Secrets'], ['shell', 'Shell'], ['upgrade', 'Upgrade']];
   return (
     <View style={S.screen}>
       <TopBar title="Server" subtitle="the machine your Bots live on" onMenu={onMenu} />
@@ -633,6 +754,7 @@ export default function ServerScreen({ onMenu }) {
       </ScrollView>
       <ScrollView contentContainerStyle={S.pad} keyboardShouldPersistTaps="handled">
         {tab === 'health' && <Health onLive={openLive} />}
+        {tab === 'governance' && <Governance />}
         {tab === 'backups' && <Backups />}
         {tab === 'ports' && <Ports />}
         {tab === 'secrets' && <Secrets />}

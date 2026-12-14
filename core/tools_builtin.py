@@ -11,7 +11,7 @@ from .browser import BrowserError, Screen
 from .computer import ComputerError
 from .netpolicy import host_of
 from .search import SearchError, search_web
-from . import secrets
+from . import auth as auth_mod, secrets
 from .tooling import Risk, ToolContext, ToolResult, ToolSpec, b, i, obj, s, short
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -83,25 +83,23 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             url = ""
         host = host_of(url)
         reason = a["reason"]
-        is_login = bool(LOGIN_RE.search(reason)) and host and not comp.known_login(host)
+        is_login = bool(LOGIN_RE.search(reason)) and bool(host)
+        new_service = is_login and not comp.known_login(host)
+        if is_login:
+            scr.pending_login_domain = host
         comp.takeover_begin(ctx.bot["id"], reason)
         try:
             d = eng.approvals._ask_user(ctx, "login" if is_login else "takeover", "request_takeover",
                                         f"{ctx.bot['name']} needs you at its browser: {reason}",
-                                        {"url": url, "host": host, "new_service": bool(is_login), "pattern": host}, a)
+                                        {"url": url, "host": host, "new_service": bool(new_service), "pattern": host}, a)
         finally:
             comp.takeover_end(ctx.bot["id"])
-        try:
-            url2 = br.call(comp._current_url, ctx.bot["id"], timeout=20)
-            if d.approved:
-                comp.remember_login(host_of(url2))
-        except Exception:
-            pass
         if not d.approved:
+            scr.pending_login_domain = ""
             return ToolResult("The user could not or would not do that step. Do not retry it; report that this step is blocked and continue with anything else you can.")
         return ToolResult("The user finished the step and handed the browser back. Take a fresh browser_screenshot or browser_snapshot to see where things stand, then continue.")
 
-    add("request_takeover", "Hand a step to the user in the shared browser: logins, passwords, 2FA codes, CAPTCHAs, payment entry, or any site that blocks automation. "
+    add("request_takeover", "Hand a step to the user in this Bot's account-scoped browser: logins, 2FA codes, CAPTCHAs, payment entry, or any site that blocks automation. "
         "Never try to work around these. This pauses until the user finishes and hands the browser back.",
         {"reason": s("What the user needs to do, e.g. 'Log in to Xero and complete 2FA'"), "url": s("Optional page to open first")}, ["reason"], request_takeover,
         label=lambda a: f"Needs you: {short(a.get('reason', ''), 60)}")
@@ -111,27 +109,50 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             url = br.call(comp._current_url, ctx.bot["id"], timeout=20)
         except Exception:
             url = ""
-        domain = (a.get("domain") or host_of(url) or "").strip().lower()
+        # Browser adapters may return a state object rather than a bare URL
+        # (notably after reconnect/recovery). Never pass that object into the
+        # URL parser or expose it to the model as a credential target.
+        if isinstance(url, dict):
+            url = url.get("url") or url.get("page_url") or ""
+        if not isinstance(url, str):
+            url = str(url or "")
+        current_host = host_of(url)
+        raw_domain = str(a.get("domain") or current_host or "").strip()
+        domain = host_of(raw_domain if "://" in raw_domain else "https://" + raw_domain)
         if not domain:
             return ToolResult("No page to log in to. Navigate with browser_goto first.", is_error=True)
+        if not current_host or domain != current_host:
+            return ToolResult(f"The requested credential domain ({domain or 'invalid'}) does not exactly match the open site ({current_host or 'none'}). Open the intended sign-in page and try again.", is_error=True)
         purpose = short(a.get("purpose") or "", 160)
         u_sel, p_sel = a.get("username_selector") or "", a.get("password_selector") or ""
+        scr = br.screen(ctx.bot["id"])
+        try:
+            page_blocks = br.call(scr.detect_block, timeout=20)
+        except Exception:
+            page_blocks = []
+        mode = str(a.get("mode") or "").strip().lower().replace("-", "_")
+        signup = mode in ("signup", "sign_up", "register", "create") or "an account-creation form" in page_blocks
         src = "the saved credential store"
         creds: dict = {}
-        raw = secrets.get_secret(f"login:{domain}")
+        owner = str(ctx.bot.get("owner") or auth_mod.email() or "").strip().lower()
+        credential_key = f"login:{owner}:{domain}"
+        raw = None if signup else secrets.get_secret(credential_key)
+        if not raw and not signup and owner == auth_mod.email().strip().lower():
+            raw = secrets.get_secret(f"login:{domain}")
         if raw:
             try:
                 creds = json.loads(raw)
             except Exception:
                 creds = {}
+        remember_creds = False
         if not creds.get("password"):
-            src = "the approval card"
+            src = "the secure approval card"
             details = {"domain": domain, "page": purpose or url, "username_hint": a.get("username_hint") or "",
-                       "fields": [{"key": "username", "label": "Username or email"},
-                                  {"key": "password", "label": "Password", "secret": True}],
+                       "fields": [{"key": "username", "label": "Email or username"},
+                                  {"key": "password", "label": "Create password" if signup else "Password", "secret": True}],
                        "pattern": domain}
             d = eng.approvals._ask_user(ctx, "login", "login_fill",
-                                        f"Log in to {domain}" + (f" — {purpose}" if purpose else ""),
+                                        (f"Create an account at {domain}" if signup else f"Log in to {domain}") + (f" — {purpose}" if purpose else ""),
                                         details, {})
             if not d.approved:
                 return ToolResult("The user declined to enter credentials for this site. Do not retry; "
@@ -144,33 +165,33 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             if not str(ans.get("password") or ""):
                 return ToolResult("No password was provided in the approval card. Ask once more with a clear purpose.", is_error=True)
             creds = {"username": str(ans.get("username") or ""), "password": str(ans["password"])}
-            if ans.get("remember"):
-                try:
-                    secrets.set_secret(f"login:{domain}", json.dumps(creds))
-                except Exception:
-                    pass
-        scr = br.screen(ctx.bot["id"])
+            remember_creds = bool(ans.get("remember"))
         try:
             res = br.call(scr.fill_credentials, str(creds.get("username") or ""), str(creds["password"]),
-                          u_sel or None, p_sel or None, timeout=45)
+                          u_sel or None, p_sel or None, signup=signup, timeout=45)
         except Exception as e:
             return ToolResult(f"The form could not be filled ({short(str(e), 120)}). Take a fresh browser_snapshot; "
                               "if the form is in an iframe or popup, fall back to request_takeover.", is_error=True)
-        try:
-            comp.remember_login(domain)
-        except Exception:
-            pass
+        if (res or {}).get("password_required") and (res or {}).get("username_filled"):
+            return ToolResult(f"Filled the username for {domain}. This site uses a multi-step sign-in; continue to the next page, then call login_fill again when the password field appears. The password was not entered or exposed.")
         if not (res or {}).get("filled"):
-            return ToolResult(f"Could not find the password field on the page for {domain}. Take a fresh browser_snapshot "
-                              "and check the form; fall back to request_takeover if it stays stubborn.", is_error=True)
-        return ToolResult(f"Filled the login form for {domain} ({src}). Username: {creds.get('username') or '(empty)'} — "
+            return ToolResult(f"Could not find a visible, editable password field on {domain}. Take a fresh browser_snapshot and inspect the form; use request_takeover if the sign-in is handled in a popup, iframe, or site-controlled checkpoint.", is_error=True)
+        scr.pending_login_domain = domain
+        if remember_creds:
+            scr.pending_auth_credentials = {"key": credential_key, "value": json.dumps(creds)}
+            scr.pending_auth_credentials_at = time.time()
+        action = "account creation" if signup else "sign-in"
+        return ToolResult(f"Filled the {action} form for {domain} ({src}); username {'was' if creds.get('username') else 'was not'} provided — "
                           "the password went straight from the user's card/credential store into the page and is not shown to you. "
-                          "Take a browser_snapshot and click the sign-in button; submitting may need approval.")
+                          "Take a fresh browser_snapshot, submit the form if appropriate, and verify the resulting account page before claiming success.")
 
-    add("login_fill", "Fill a login form on the current page with the user's credentials. The user types their username and password into an approval card "
-        "in chat (paste from any password manager), or previously saved credentials from the Windows Credential Manager are used automatically. You never "
+    add("login_fill", "Fill a sign-in or account-creation form on the current page. Account creation uses a fresh password from the user's secure approval card; sign-in may use that account's saved credential. "
+        "Use mode=sign_up for registration, otherwise the current form is detected. It fills visible password confirmation fields with the same user-approved password. "
+        "The user types the username and password into an approval card "
+        "in chat (paste from any password manager), or previously saved account-scoped credentials are used automatically. You never "
         "see the password. Prefer this over request_takeover for plain username/password forms; keep request_takeover for 2FA codes, CAPTCHAs and passkeys.",
         {"domain": s("Site domain, e.g. example.com (defaults to the current page)"),
+         "mode": s("sign_in or sign_up; sign_up always requests a fresh password"),
          "purpose": s("What you are logging in for"),
          "username_selector": s("Optional CSS selector of the username field from your snapshot"),
          "password_selector": s("Optional CSS selector of the password field from your snapshot"),
@@ -184,13 +205,26 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             url = br.call(comp._current_url, ctx.bot["id"], timeout=20)
         except Exception:
             url = ""
-        host = host_of(url)
         if a.get("url"):
             scr0 = br.screen(ctx.bot["id"])
             try:
                 br.call(scr0.goto, a["url"], timeout=60)
             except Exception:
                 pass
+        try:
+            url = br.call(comp._current_url, ctx.bot["id"], timeout=20)
+        except Exception:
+            url = ""
+        host = host_of(url)
+        scr = br.screen(ctx.bot["id"])
+        try:
+            blocks = br.call(scr.detect_block, timeout=20)
+            has_code_field = br.call(scr.otp_prompt_present, timeout=20)
+        except Exception as e:
+            return ToolResult(f"Could not inspect the current verification step ({short(str(e), 120)}). Take a browser_snapshot before asking for a code.", is_error=True)
+        code_prompt = has_code_field or any(any(word in block.lower() for word in ("code", "2fa", "two-factor", "2-step")) for block in blocks)
+        if not code_prompt:
+            return ToolResult("The current page does not show a one-time-code prompt or code field. Take a browser_snapshot; use request_takeover for a site checkpoint that cannot be handled with a visible code field.", is_error=True)
         summary = short(a.get("question") or "The website is asking for a one-time verification code", 300)
         d = eng.approvals._ask_user(ctx, "login", "ask_code", summary,
                                     {"host": host, "kind": "one_time_code"}, {})
@@ -202,7 +236,6 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             return ToolResult("No code was provided. Never guess or invent codes; report that this step is blocked and continue.", is_error=True)
         if not code:
             return ToolResult("The card was approved without a code. Ask once more with a clearer question, or use request_takeover.", is_error=True)
-        scr = br.screen(ctx.bot["id"])
         try:
             res = br.call(scr.otp_fill, code, bool(a.get("press_enter", True)), timeout=45) or {}
         except Exception as e:
@@ -224,43 +257,82 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         ["question"], ask_code, screen=True, label=lambda a: f"Ask for code: {short(a.get('question', ''), 55)}")
 
     def request_access(ctx: ToolContext, a: dict) -> ToolResult:
-        res = a["resource"].strip()
-        key = res if res.startswith(("plugin:", "mcp:")) else (f"mcp:{res[4:]}" if res.startswith("mcp_") else f"plugin:{res}")
-        kind, _, name = key.partition(":")
-        if key in ctx.bot["grants"]:
-            return ToolResult(f"You already have access to {name}.")
-        if kind == "plugin":
-            if name not in eng.plugins.defs:
-                return ToolResult(f"No connector named '{name}'. Available: {', '.join(eng.plugins.defs)}.", is_error=True)
-            from .settings import plugin_allowed
-            if not plugin_allowed(eng.admin, name):
-                return ToolResult(f"'{name}' is blocked by your organization's policy.", is_error=True)
-            title, configured = eng.plugins.defs[name].name, eng.plugins.configured(name)
-        else:
-            conn = next((c for c in eng.mcp.conns.values() if c.cfg["name"] == name), None)
-            if not conn:
-                return ToolResult(f"No MCP server named '{name}'. Available: {', '.join(c.cfg['name'] for c in eng.mcp.conns.values()) or 'none'}.", is_error=True)
-            title, configured = f"MCP server {name}", conn.status == "connected"
-        d = eng.approvals.request(ctx, Risk("access", f"Give {ctx.bot['name']} access to {title}. Reason: {a.get('reason', '')}",
-                                            {"resource": key, "configured": configured, "pattern": key}, never_auto=True), "request_access", a)
-        if not d.approved:
-            return ToolResult(f"Access to {title} was not granted. {d.reason}")
-        eng.bots.grant(ctx.bot["id"], key)
-        ctx.bot["grants"] = eng.bots.get(ctx.bot["id"])["grants"]  # type: ignore[index]
-        if not configured:
-            return ToolResult(f"Access to {title} is granted, but it has no credentials yet. Tell the user to open Plugins and connect it; its tools appear once it is connected.")
-        return ToolResult(f"Access to {title} granted. Its tools are available from your next step.")
+        raw_resources = a.get("resources") if isinstance(a.get("resources"), list) else []
+        if a.get("resource"):
+            raw_resources.insert(0, a["resource"])
+        if not raw_resources:
+            return ToolResult("Name at least one connector or MCP server to request.", is_error=True)
+        if len(raw_resources) > 12:
+            return ToolResult("Request at most 12 connectors at once.", is_error=True)
 
-    add("request_access", "Ask the user to grant you a connector/plugin (e.g. gmail, slack, github, notion, linear, jira, google_calendar) or an MCP server (mcp:<name>). "
-        "Check the 'Connectors you can request' list in your instructions.", {"resource": s("Connector id, e.g. 'gmail' or 'mcp:filesystem'"), "reason": s("Why you need it")},
-        ["resource", "reason"], request_access, label=lambda a: f"Request access: {a.get('resource')}")
+        requested = []
+        for raw in raw_resources:
+            res = str(raw or "").strip()
+            if not res:
+                continue
+            key = res if res.startswith(("plugin:", "mcp:")) else (f"mcp:{res[4:]}" if res.startswith("mcp_") else f"plugin:{res}")
+            if any(item["resource"] == key for item in requested) or key in ctx.bot["grants"]:
+                continue
+            kind, _, name = key.partition(":")
+            if kind == "plugin":
+                if name not in eng.plugins.defs:
+                    return ToolResult(f"No connector named '{name}'. Available: {', '.join(eng.plugins.defs)}.", is_error=True)
+                from .settings import plugin_allowed
+                if not plugin_allowed(eng.admin, name):
+                    return ToolResult(f"'{name}' is blocked by your organization's policy.", is_error=True)
+                title, configured = eng.plugins.defs[name].name, eng.plugins.configured(name)
+            else:
+                conn = next((c for c in eng.mcp.conns.values() if c.cfg["name"] == name), None)
+                if not conn:
+                    return ToolResult(f"No MCP server named '{name}'. Available: {', '.join(c.cfg['name'] for c in eng.mcp.conns.values()) or 'none'}.", is_error=True)
+                title, configured = f"MCP server {name}", conn.status == "connected"
+            requested.append({"resource": key, "title": title, "configured": bool(configured)})
+        if not requested:
+            return ToolResult("You already have access to all requested connectors.")
+        titles = ", ".join(item["title"] for item in requested)
+        details = {"resource": requested[0]["resource"], "resources": requested,
+                   "pattern": requested[0]["resource"]}
+        d = eng.approvals.request(ctx, Risk("access", f"Give {ctx.bot['name']} access to {titles}. Reason: {a.get('reason', '')}",
+                                            details, never_auto=True), "request_access", a)
+        if not d.approved:
+            return ToolResult(f"Connector access was not granted. {d.reason}")
+        try:
+            chosen = json.loads(d.answer) if d.answer else [item["resource"] for item in requested]
+        except (ValueError, TypeError):
+            chosen = []
+        chosen = set(chosen) if isinstance(chosen, list) else set()
+        granted = [item for item in requested if item["resource"] in chosen]
+        for item in granted:
+            eng.bots.grant(ctx.bot["id"], item["resource"])
+        current_bot = eng.bots.get(ctx.bot["id"])
+        if current_bot:
+            ctx.bot["grants"] = current_bot["grants"]
+        skipped = [item["title"] for item in requested if item["resource"] not in chosen]
+        unconfigured = [item["title"] for item in granted if not item["configured"]]
+        ready = [item["title"] for item in granted if item["configured"]]
+        parts = []
+        if ready:
+            parts.append("Access granted: " + ", ".join(ready) + ". Their tools are available from the next step.")
+        if unconfigured:
+            parts.append("Granted, but not connected yet: " + ", ".join(unconfigured) + ". Connect them in Apps, Plugins & MCP.")
+        if skipped:
+            parts.append("Skipped: " + ", ".join(skipped) + ".")
+        return ToolResult(" ".join(parts) or "No connector access was granted.")
+
+    add("request_access", "Ask the user to grant one or more connectors/plugins or MCP servers in one chat approval. "
+        "Use resources for multiple entries (for example ['gmail','slack','mcp:filesystem']); use resource for one. "
+        "The user can select which requested resources to grant. Check the 'Connectors you can request' list in your instructions.",
+        {"resource": s("One connector id, e.g. 'gmail' or 'mcp:filesystem'"),
+         "resources": {"type": "array", "items": s("Connector id, e.g. 'gmail' or 'mcp:filesystem'"), "maxItems": 12},
+         "reason": s("Why these connectors are needed")},
+        ["reason"], request_access, label=lambda a: "Request connector access")
 
     # ------------------------------------------------------------------ memory
     def memory_save(ctx: ToolContext, a: dict) -> ToolResult:
         mid = eng.memory.add(ctx.bot["id"], a.get("kind", "fact"), a["text"], source=ctx.thread_id, verify=bool(a.get("verify_before_use")))
         return ToolResult(f"Saved to your memory (id {mid}).")
 
-    add("memory_save", "Save something worth remembering across sessions: the user's stable preferences, role context, their writing voice, edge cases, or facts. "
+    add("memory_save", "Save something worth remembering across sessions: the user's stable preferences, role context, their writing voice, edge cases, or facts (for THIS bot). "
         "One short, specific sentence each. Do not save secrets or one-off details.",
         {"kind": s("preference | role | voice | edge_case | fact | work_summary"), "text": s("What to remember"),
          "verify_before_use": b("True for facts that change (prices, statuses, who owns what) so you re-check the source before relying on them")}, ["kind", "text"],
@@ -276,6 +348,21 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         return ToolResult("Forgotten." if eng.memory.forget(ctx.bot["id"], int(a["id"])) else "No such memory.")
 
     add("memory_forget", "Delete a memory that is wrong or outdated.", {"id": i("Memory id")}, ["id"], memory_forget, label=lambda a: "Forget a memory")
+
+    def set_user_profile(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        if not owner:
+            return ToolResult("No account owner context; cannot set shared user profile.", is_error=True)
+        name = a.get("name")
+        tz = a.get("timezone")
+        if name is None and tz is None:
+            return ToolResult("Provide at least one of name or timezone.", is_error=True)
+        prof = eng.memory.user_profile_set(owner, name=name, timezone=tz)
+        return ToolResult(f"Saved shared user profile (name={prof.get('name') or '(empty)'}, timezone={prof.get('timezone') or '(empty)'}).")
+
+    add("set_user_profile", "Set shared limited user facts (name and timezone) that are visible to all your bots. Only these two fields are shared; other facts stay per-bot.",
+        {"name": s("User display name (optional)"), "timezone": s("IANA timezone like America/New_York (optional)")}, [],
+        set_user_profile, label=lambda a: "Set shared user profile (name/timezone)")
 
     def recall(ctx: ToolContext, a: dict) -> ToolResult:
         rows = eng.threads.search(ctx.bot["id"], a["query"])
@@ -586,14 +673,56 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         scr.busy = True
         return scr
 
+    def confirm_auth_if_ready(scr: Screen, host: str, blocks: list[str]) -> bool:
+        if scr.pending_auth_credentials and time.time() - scr.pending_auth_credentials_at > 600:
+            scr.pending_auth_credentials = None
+            scr.pending_auth_credentials_at = 0.0
+        login_block = "a login form (needs the user to sign in)"
+        signup_block = "an account-creation form"
+        if not scr.pending_login_domain or host != scr.pending_login_domain or login_block in blocks or signup_block in blocks:
+            return False
+        try:
+            comp.remember_login(host)
+        except Exception:
+            pass
+        saved = True
+        pending_creds = scr.pending_auth_credentials
+        if pending_creds:
+            if time.time() - scr.pending_auth_credentials_at <= 600:
+                try:
+                    secrets.set_secret(pending_creds["key"], pending_creds["value"])
+                except Exception:
+                    saved = False
+            else:
+                saved = False
+            scr.pending_auth_credentials = None
+            scr.pending_auth_credentials_at = 0.0
+        scr.pending_login_domain = ""
+        return saved
+
     def observe(ctx: ToolContext, scr: Screen, state: dict, headline: str) -> ToolResult:
         host = host_of(state.get("url", ""))
         blocks = br.call(scr.detect_block, timeout=20)
         lines = [headline, f"URL: {state.get('url')}"]
         if state.get("notice"):
             lines.append(f"Notice: {state['notice']}")
-        if blocks:
-            lines.append("HUMAN STEP NEEDED: this page shows " + "; ".join(blocks) + ". Do NOT try to bypass it or type credentials. Call request_takeover so the user can handle it.")
+        login_block = "a login form (needs the user to sign in)"
+        signup_block = "an account-creation form"
+        if signup_block in blocks:
+            lines.append("An account-creation form is present. Use login_fill with mode=sign_up for a new password; it asks the user through a secure chat card and never loads saved sign-in credentials for registration.")
+        if login_block in blocks:
+            lines.append("A login form is present. This is a supported step: use login_fill for an authorized sign-in; it will request credentials through the secure chat card if none are saved. Do not type secrets with browser_type.")
+        human_blocks = [b for b in blocks if b not in (login_block, signup_block)]
+        if human_blocks:
+            lines.append("HUMAN STEP NEEDED: a site verification or access checkpoint is present (" + "; ".join(human_blocks) + "). Do not bypass it. Use ask_code for a code the user provides, or request_takeover for CAPTCHA, passkey, or a step the user must complete on the site.")
+        pending = scr.pending_login_domain
+        if pending and host == pending and not human_blocks:
+            saved = confirm_auth_if_ready(scr, host, blocks)
+            message = "The authentication form has cleared on the same site. Verify the account page and requested task result before reporting success."
+            if not saved:
+                message = "The authentication form cleared, but saved credentials could not be retained. Verify the account page and requested task result before reporting success."
+            if not login_block in blocks and not signup_block in blocks:
+                lines.append(message)
         images, data = [], f"Title: {state.get('title')}\n"
         if ctx.run.vision:
             _, path = br.call(scr.screenshot, timeout=30)
@@ -608,14 +737,31 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         st = br.call(scr.goto, a["url"], timeout=70)
         return observe(ctx, scr, st, f"Opened {a['url']}.")
 
-    add("browser_goto", "Open a URL in your browser tab (shared logins). Returns a screenshot (or an element list if your model cannot see images).", {"url": s("URL")}, ["url"],
+    add("browser_goto", "Open a URL in this Bot's account-scoped browser tab. Returns a screenshot (or an element list if your model cannot see images).", {"url": s("URL")}, ["url"],
         b_goto, screen=True, label=lambda a: f"Open {short(a.get('url', ''), 70)}")
 
     def b_snapshot(ctx: ToolContext, a: dict) -> ToolResult:
         scr = scr_of(ctx)
         snap = br.call(scr.snapshot, int(a.get("text_chars", 5000)), timeout=30)
         host = host_of(snap["url"])
-        head = f"URL: {snap['url']}\n" + (("HUMAN STEP NEEDED: page shows " + "; ".join(snap["blocks"]) + ". Call request_takeover; do not bypass.\n") if snap["blocks"] else "")
+        lines = [f"URL: {snap['url']}"]
+        login_block = "a login form (needs the user to sign in)"
+        signup_block = "an account-creation form"
+        if signup_block in snap["blocks"]:
+            lines.append("An account-creation form is present. Use login_fill with mode=sign_up for a new password; it asks the user through a secure chat card and never loads saved sign-in credentials for registration.")
+        if login_block in snap["blocks"]:
+            lines.append("A login form is present. Use login_fill for authorized sign-in; it collects credentials in a secure chat card. Never type a password with browser_type.")
+        other_blocks = [block for block in snap["blocks"] if block not in (login_block, signup_block)]
+        if other_blocks:
+            lines.append("HUMAN STEP NEEDED: a verification or access checkpoint is present (" + "; ".join(other_blocks) + "). Do not bypass it; use ask_code for a one-time code or request_takeover when the user must complete the step.")
+        if scr.pending_login_domain and host == scr.pending_login_domain and not other_blocks:
+            saved = confirm_auth_if_ready(scr, host, snap["blocks"])
+            if login_block not in snap["blocks"] and signup_block not in snap["blocks"]:
+                message = "The authentication form has cleared on the same site. Verify the account page and requested task result before reporting success."
+                if not saved:
+                    message = "The authentication form cleared, but saved credentials could not be retained. Verify the account page and requested task result before reporting success."
+                lines.append(message)
+        head = "\n".join(lines) + "\n"
         body = f"Title: {snap['title']}\nInteractive elements in view (use the number with browser_click / browser_type):\n{_fmt_elements(snap['elements'])}\n---\nPage text:\n{snap['text']}"
         return ToolResult(head, data=body, untrusted=f"web page {host}", url=snap["url"])
 
@@ -730,7 +876,8 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
     def b_wait(ctx: ToolContext, a: dict) -> ToolResult:
         scr = scr_of(ctx)
         st = br.call(scr.wait_for, a.get("text"), float(a.get("seconds", 2)), timeout=45)
-        return observe(ctx, scr, st, "Waited.")
+        headline = "The requested text appeared." if st.get("wait_matched") else ("Timed out waiting for: " + short(a.get("text", ""), 120))
+        return observe(ctx, scr, st, headline)
 
     add("browser_wait", "Wait for some seconds or until text appears on the page.", {"seconds": i("Seconds (max 30)"), "text": s("Text to wait for")}, [], b_wait, screen=True,
         label=lambda a: "Wait")

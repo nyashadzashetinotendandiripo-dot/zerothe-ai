@@ -4,17 +4,19 @@ import { Modal, View, Text, TextInput, Pressable, FlatList, StyleSheet, Linking,
 import { StatusBar as ExpoStatus } from 'expo-status-bar';
 import { api, connectEvents, loadKey, saveConf, tryConf, clearConf, conf, cfgGet, K_SERVER, K_TOKEN, K_EMAIL, K_PASS, loginEmail, signupEmail, loginGoogle, authStatus, me, adminUsers, adminAccount, adminSettings, adminSetPlan, adminSetAdmin, approvalsCenter, approvalDecide, webSearch, imageUnderstand, imageGenerate, codeExecute, agentCollaborate, emailConfigure, emailPoll, emailCreateApprovals, documentUpload, browserNavigate, browserClick, browserType, browserScreenshot, agentMessage, agentMessages } from './src/session';
 import { C } from './src/theme';
-import { checkUpdate, installUpdate, applyOta, otaStatus, APP_VERSION, APP_CODE } from './src/updates';
+import { checkUpdate, installUpdate, openInstallPermissionSettings, applyOta, otaStatus, APP_VERSION, APP_CODE } from './src/updates';
 import { lastError, send as reportNow, resend as resendLast, hydrate, note, noteOnce, breadcrumb } from './src/diag';
 import { registerPush } from './src/pushReg';
 import { BUILD_STAMP, OTA_CREATED, OTA_ID } from './src/build';
-import Connect, { AuthModal } from './src/Connect';
+import { AuthModal } from './src/Connect';
 import Chat from './src/Chat';
 import ServerScreen from './src/ServerScreen';
 import { TopBar, DashboardScreen, MarketplaceScreen, ApprovalsScreen, RoutinesScreen, FilesScreen, WalletScreen, PluginItemsScreen } from './src/Screens';
-import { WebTopBar, TabSheet, BotsList, HomeView, InboxView, ComputerView, TimelineView, ScreenView, SkillsView, UsageView, ActionLogView, SearchPalette, PlanScreen, AdminStatsScreen, AdminUsersScreen, AdminUserDetailScreen, AdminSettingsScreen, ApprovalCenterView, MuseProfileView, ConnectorsView, IdeasView, GoalsView, FinanceView, EmailConfigScreen, SearchScreen, ImageUnderstandScreen, ImageGenerateScreen, CodeExecuteScreen, AgentCollaborateScreen, AndroidBoxScreen, TABS, SwarmView, WorkflowView, AnalyticsView, WebhookView, MemoryView, AuditLogView, ApiKeysView, SmartControlView } from './src/WebUI';
+import { WebTopBar, setAppBackHandler, TabSheet, BotsList, HomeView, InboxView, ComputerView, TimelineView, ScreenView, SkillsView, LibraryView, UsageView, ActionLogView, SearchPalette, PlanScreen, AdminStatsScreen, AdminEngineeringScreen, AdminUsersScreen, AdminUserDetailScreen, AdminSettingsScreen, ApprovalCenterView, MuseProfileView, ConnectorsView, IdeasView, GoalsView, SpacesView, FinanceView, EmailConfigScreen, SearchScreen, ImageUnderstandScreen, ImageGenerateScreen, CodeExecuteScreen, AgentCollaborateScreen, AndroidBoxScreen, TABS, WorkHub, SwarmView, WorkflowView, AnalyticsView, WebhookView, MemoryView, AuditLogView, ApiKeysView, SmartControlView, NotificationsView, ProvidersView, ControlCentreView, AccountSecurityView } from './src/WebUI';
 import androidControl, { markReady } from './src/androidControl';
 import { NavDrawer, BottomBar } from './src/uikit';
+import * as FileSystem from 'expo-file-system/legacy';
+import * as Sharing from 'expo-sharing';
 
 export default function App() {
   return (
@@ -58,39 +60,52 @@ class ErrorBoundary extends React.Component {
 function ZbRoot() {
   // Signal to androidControl that the JS side is ready to receive calls
   markReady();
+  const safeAreaInsets = useSafeAreaInsets();
 
   const [ready, setReady] = useState(false);
   const [signed, setSigned] = useState(false);
   const [screen, setScreen] = useState('home');            // home chat inbox marketplace computer files skills routines plugins usage actionlog set
+  const [fileStartPath, setFileStartPath] = useState('.');
   const [screenHistory, setScreenHistory] = useState([]);  // back-stack for hardware back button
+  const screenRef = useRef(screen);
+  const historyRef = useRef(screenHistory);
+  screenRef.current = screen;
+  historyRef.current = screenHistory;
   const [menuOpen, setMenuOpen] = useState(false);         // bottom tab sheet (web #tabs)
+  const [compactNav, setCompactNav] = useState(false);
   const modalOpenRef = useRef(false);                      // any screen can set this when a sheet/modal is open
 
-  // Hardware back button: close any open modal/sheet first, otherwise walk back
-  // through visited screens instead of quitting the app.
+  // Keep one reliable route stack for hardware, chat and page-header back actions.
+  const pushScreen = useCallback((k) => {
+    const current = screenRef.current;
+    if (!k || k === current) return;
+    const nextHistory = [...(historyRef.current || []), current];
+    historyRef.current = nextHistory;
+    setScreenHistory(nextHistory);
+    screenRef.current = k;
+    setScreen(k);
+  }, []);
+  const backScreen = useCallback(() => {
+    const h = historyRef.current || [];
+    const current = screenRef.current;
+    const prev = h.length ? h[h.length - 1] : 'home';
+    const nextHistory = h.length ? h.slice(0, -1) : [];
+    historyRef.current = nextHistory;
+    setScreenHistory(nextHistory);
+    screenRef.current = prev;
+    if (prev !== current) setScreen(prev);
+  }, []);
+  useEffect(() => { setAppBackHandler(backScreen); return () => setAppBackHandler(null); }, [backScreen]);
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (typeof modalOpenRef.current === 'function') { modalOpenRef.current(); modalOpenRef.current = false; return true; }
       if (modalOpenRef.current) { modalOpenRef.current = false; return true; }
       if (menuOpen) { setMenuOpen(false); return true; }
-      if (screenHistory.length > 0) {
-        const prev = screenHistory[screenHistory.length - 1];
-        setScreenHistory(screenHistory.slice(0, -1));
-        setScreen(prev);
-        return true;
-      }
-      if (screen !== 'home') { setScreenHistory([]); setScreen('home'); return true; }
-      return false;  // exit the app
+      if (historyRef.current.length || screenRef.current !== 'home') { backScreen(); return true; }
+      return false;
     });
     return () => sub.remove();
-  }, [screenHistory, screen, menuOpen]);
-
-  // Push a screen onto the back-stack when navigating (not the first home).
-  const pushScreen = useCallback((k) => {
-    setScreen(k);
-    if (k !== 'home' && screenHistory[screenHistory.length - 1] !== k) {
-      setScreenHistory((h) => (h.includes(k) ? h.filter((s) => s !== k) : [...h, k]));
-    }
-  }, [screenHistory]);
+  }, [menuOpen, backScreen]);
   const [bots, setBots] = useState([]);
   const [templates, setTemplates] = useState([]);
   const [busy, setBusy] = useState({});                    // bot_id -> {status, thread_id}
@@ -110,6 +125,7 @@ function ZbRoot() {
   const chatHandler = useRef(null);
   const [upd, setUpd] = useState(null);                    // available update
   const [updState, setUpdState] = useState('idle');        // idle | checking | installing | failed
+  const [updProgress, setUpdProgress] = useState(null);
 
   const runCheck = useCallback(async (quiet = true) => {
     if (!quiet) setUpdState('checking');
@@ -134,39 +150,110 @@ function ZbRoot() {
   }, []);
 
   const doUpdate = useCallback(async () => {
-    const u = upd || await runCheck(true);
-    if (!u) return;
-    setUpdState('installing');
-    const how = await installUpdate(u);
-    setUpdState(how === 'installing' ? 'idle' : how === 'download' ? 'idle' : 'failed');
+    let u = upd;
+    if (!u) {
+      setUpdState('checking');
+      u = await runCheck(true);
+    }
+    if (!u) {
+      setUpdState('idle');
+      Alert.alert('ZerotheBot updates', 'There is no newer APK available right now. Check your connection and try again.');
+      return;
+    }
+    setUpdState('downloading');
+    setUpdProgress(null);
+    try {
+      const how = await installUpdate(u, (progress) => {
+        setUpdProgress(progress);
+        setUpdState(progress.phase === 'downloaded' ? 'installing' : 'downloading');
+      });
+      if (how === 'permission_required') {
+        setUpdState('permission');
+        Alert.alert(
+          'Allow ZerotheBot to install updates',
+          'Android requires a one-time permission for apps installed outside the Play Store. Your APK is downloaded and saved. Open settings, allow installs from ZerotheBot, return here, and tap the update again.',
+          [
+            { text: 'Later', style: 'cancel' },
+            { text: 'Open settings', onPress: async () => {
+              try { await openInstallPermissionSettings(); }
+              catch (e) { setUpdState('failed'); Alert.alert('Could not open Android settings', String(e.message || e)); }
+            } },
+          ],
+        );
+      } else if (how === 'installer_opened') {
+        setUpdState('idle');
+        setUpdProgress(null);
+      } else {
+        setUpdState('idle');
+        setUpdProgress(null);
+        Alert.alert('APK downloaded', 'Open the downloaded APK and follow Android’s install prompt to update ZerotheBot.');
+      }
+    } catch (e) {
+      setUpdState('failed');
+      Alert.alert('Could not update ZerotheBot', String((e && e.message) || 'The APK could not be downloaded or opened. Tap the update banner to retry.'));
+    }
   }, [upd, runCheck]);
 
-  useEffect(() => { (async () => {
-    breadcrumb('boot', APP_VERSION + ' ' + (OTA_ID || 'embedded'));
-    try { const prev = await hydrate(); if (prev) breadcrumb('previous error', prev.message); } catch (e) { /* ignore */ }
-    await loadKey();
-    cfgGet(K_EMAIL).then(setEmail).catch(() => {});
-    const saved = await cfgGet(K_SERVER), tok = await cfgGet(K_TOKEN);
-    const mail = await cfgGet(K_EMAIL), pass = await cfgGet(K_PASS);
-    if (saved && tok) {
-      await saveConf(saved, tok);
-      try { await api('/api/bootstrap'); setSigned(true); await refresh(); registerPush(); }
-      catch (e) {
-        // A dead/expired session must not leave the app signed-in with no data.
-        if (String(e.message || e) === 'Not authorized') await clearConf();
-      }
-    }
-    else if (saved && mail && pass) {
-      // migrate old installs that stored the password: log in once, then keep only
-      // the signed session token (never the password).
+  useEffect(() => {
+    let mounted = true;
+    let finished = false;
+    // SecureStore or a saved-server request can stall on a cold Android boot.
+    // Never keep the native splash up indefinitely: show sign-in while restore
+    // continues, then switch to the session if it succeeds.
+    const fallback = setTimeout(() => {
+      if (!mounted || finished) return;
+      breadcrumb('boot fallback', 'showing sign-in while session restore continues');
+      setReady(true);
+    }, 2200);
+    const timeoutValue = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
+    (async () => {
+      breadcrumb('boot', APP_VERSION + ' ' + (OTA_ID || 'embedded'));
       try {
-        const d = await loginEmail(saved, mail, pass);
-        await saveConf(saved, d.session || '', mail, d.session ? '' : pass);
-        setSigned(true); await refresh(); registerPush();
-      } catch (e) { /* stale password: stay on the login screen, keep values */ }
-    }
-    setReady(true);
-  })(); }, []);
+        try {
+          const prev = await Promise.race([hydrate(), timeoutValue(500, null)]);
+          if (prev) breadcrumb('previous error', prev.message);
+        } catch (e) { /* diagnostic history is optional */ }
+        await Promise.race([loadKey(), timeoutValue(1500, null)]);
+        const values = await Promise.race([
+          Promise.all([cfgGet(K_SERVER), cfgGet(K_TOKEN), cfgGet(K_EMAIL), cfgGet(K_PASS)]),
+          timeoutValue(1500, [null, null, null, null]),
+        ]);
+        const [saved, tok, mail, pass] = values || [null, null, null, null];
+        if (mounted && mail) setEmail(mail);
+        if (saved && tok) {
+          await saveConf(saved, tok, mail || undefined);
+          try {
+            await api('/api/bootstrap', { timeout: 8000 });
+            if (mounted) setSigned(true);
+            refresh();
+            registerPush();
+          } catch (e) {
+            // A dead/expired session must not leave the app signed-in with no data.
+            if (String(e.message || e) === 'Not authorized') await clearConf();
+          }
+        } else if (saved && mail && pass) {
+          // Migrate older installs, but keep the login page available if storage
+          // or the server is slow.
+          try {
+            const d = await Promise.race([loginEmail(saved, mail, pass), timeoutValue(8000, null)]);
+            if (d) {
+              await saveConf(saved, d.session || '', mail, d.session ? '' : pass);
+              if (mounted) setSigned(true);
+              refresh();
+              registerPush();
+            }
+          } catch (e) { /* stale password: stay on the sign-in screen */ }
+        }
+      } catch (e) {
+        noteOnce('boot-restore', 'startup', e, 'session restore');
+      } finally {
+        finished = true;
+        clearTimeout(fallback);
+        if (mounted) setReady(true);
+      }
+    })();
+    return () => { mounted = false; clearTimeout(fallback); };
+  }, []);
 
   // Load current account (plan, is_admin, usage) after sign-in.
   useEffect(() => { (async () => {
@@ -229,6 +316,7 @@ function ZbRoot() {
     evtRef.current = connectEvents({ since: lastRef.current, onEvent, onConn: setConn, onSince: () => {} });
     return evtRef.current;
   }, [signed, onEvent]);
+  useEffect(() => { cfgGet('zt_compact_nav').then((v) => setCompactNav(v === '1')).catch(() => {}); }, []);
 
   const openBot = async (bot) => {
     // Open the chat immediately: the bot list already carries the main thread
@@ -258,6 +346,12 @@ function ZbRoot() {
   // (a thread may belong to a Bot or a group chat without a single Bot).
   const openThreadBy = (tid, title, botId) => {
     if (!tid) return;
+    if (botId && !((bots || []).find((b) => b.id === botId))) {
+      // Stale card/notification: the Bot behind it is gone or belongs to
+      // another account. Opening it used to land on "No such thread."
+      Alert.alert('That task is no longer available', 'The Bot or chat behind it was removed. Pull to refresh Home or open Inbox.');
+      return;
+    }
     const bot = botId ? (((bots || []).find((b) => b.id === botId)) || { id: botId, name: title || 'Bot' }) : { name: title || 'Group chat' };
     setChat({ bot, threadId: tid, threads: [] });
     pushScreen('chat');
@@ -285,11 +379,7 @@ function ZbRoot() {
   }, [chat]);
 
   // Undo overlay back: return to whatever screen was under it.
-  const popScreen = () => {
-    const prev = screenHistory[screenHistory.length - 1] || 'bots';
-    setScreenHistory(screenHistory.slice(0, -1));
-    setScreen(prev);
-  };
+  const popScreen = backScreen;
   const unhideBot = async (b) => {
     try { await api('/api/bots/' + b.id, { method: 'PUT', body: JSON.stringify({ hidden: false }) }); await refresh(); }
     catch (e) { /* ignore */ }
@@ -349,6 +439,7 @@ function ZbRoot() {
     tab: screen,
     onGo: go,
     onClose: () => setMenuOpen(false),
+    isAdmin: !!(meInfo && meInfo.is_admin),
   };
   const drawerProps = {
     ...menuProps,
@@ -359,16 +450,19 @@ function ZbRoot() {
 
   if (!ready) return null;
   if (!signed) return (
-    <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-      <Login onDone={() => { setSigned(true); setScreenHistory([]); setScreen('bots'); refresh(); registerPush(); }} />
+    <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+      <Login onDone={() => { historyRef.current = []; screenRef.current = 'bots'; setSigned(true); setScreenHistory([]); setScreen('bots'); refresh(); registerPush(); }} />
     </Shell>
   );
 
   if (screen === 'chat' && chat) return (
-    <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+    <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
       <Chat
+        key={chat.threadId}
         thread={{ id: chat.threadId }}
         threads={chat.threads}
+        botId={chat.bot.id}
+        approvalMode={chat.bot.approval_mode || 'ask'}
         botName={chat.bot.name}
         onSwitch={(tid) => setChat(c => ({ ...c, threadId: tid }))}
         onNewChat={() => newChatFor(chat.bot)}
@@ -383,9 +477,11 @@ function ZbRoot() {
   );
 
   if (screen === 'plugins') return (
-    <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-      <Connect onBack={() => { setScreenHistory([]); setScreen('home'); }} onMenu={() => setMenuOpen(true)} />
+    <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+      <ConnectorsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
       <NavDrawer {...drawerProps} />
+      <BottomBar screen={screen} onGo={go} badge={navBadge} onMore={() => setMenuOpen(true)}
+        bottomInset={Math.max(safeAreaInsets.bottom || 0, 48)} compact={compactNav} />
     </Shell>
   );
 
@@ -393,165 +489,202 @@ function ZbRoot() {
   const menuBlock = (
     <React.Fragment>
       <NavDrawer {...drawerProps} />
-      <BottomBar screen={screen} onGo={go} badge={navBadge} onMore={() => setMenuOpen(true)} />
+      <BottomBar screen={screen} onGo={go} badge={navBadge} onMore={() => setMenuOpen(true)}
+        bottomInset={Math.max(safeAreaInsets.bottom || 0, 48)} compact={compactNav} />
     </React.Fragment>
   );
 
   switch (screen) {
     case 'dash': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <DashboardScreen onMenu={() => setMenuOpen(true)} bots={bots} approvals={apps} working={Object.keys(busy).length} />
         {menuBlock}
       </Shell>
     );
     case 'market': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <MarketplaceScreen onMenu={() => setMenuOpen(true)} onRefresh={refresh} onHired={openBot} />
         {menuBlock}
       </Shell>
     );
     case 'gmail': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <PluginItemsScreen onMenu={() => setMenuOpen(true)} pluginId="gmail" title="Gmail" />
         {menuBlock}
       </Shell>
     );
     case 'routines': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <RoutinesScreen onMenu={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'files': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <FilesScreen onMenu={() => setMenuOpen(true)} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <FilesScreen onMenu={() => setMenuOpen(true)} initialPath={fileStartPath} />
+        {menuBlock}
+      </Shell>
+    );
+    case 'library': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <LibraryView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenFile={(p) => { const path = String(p || ''); const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'; setFileStartPath(parent || '.'); pushScreen('files'); }} />
         {menuBlock}
       </Shell>
     );
     case 'server': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <ServerScreen onMenu={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'wallet': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <WalletScreen onMenu={() => setMenuOpen(true)} bots={bots} />
         {menuBlock}
       </Shell>
     );
     case 'set': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <Settings onOut={async () => { await clearConf(); setSigned(false); }} onCheck={runCheck} onPlug={() => pushScreen('plugins')} onMenu={() => setMenuOpen(true)} onServer={() => pushScreen('server')} modalOpenRef={modalOpenRef} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <Settings compactNav={compactNav} onCompactNav={async (v) => { setCompactNav(v); await cfgSet('zt_compact_nav', v ? '1' : '0'); }} onOut={async () => { await clearConf(); setSigned(false); }} onCheck={runCheck} onPlug={() => pushScreen('plugins')} onMenu={() => setMenuOpen(true)} onServer={() => pushScreen('server')} modalOpenRef={modalOpenRef} />
         {menuBlock}
       </Shell>
     );
     case 'inbox': case 'approvals': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <InboxView bots={bots} apps={apps} decide={(a, ap) => decideApp(a, ap, false)} onScreen={(bid) => takeScreen(bid)} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <InboxView bots={bots} apps={apps} decide={(a, ap) => decideApp(a, ap, false)} onScreen={(bid) => takeScreen(bid)} onGoView={pushScreen} onOpenThread={openThreadBy} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'home': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <HomeView bots={bots} busy={busy} apps={apps} onOpen={openBot} onOpenThread={openThreadBy} conn={conn}
           account={email} onAvatar={() => setMenuOpen(true)} onSearch={() => setPaletteOpen(true)}
-          onBack={() => { popScreen(); }} />
+          onBack={() => { popScreen(); }} onGoView={pushScreen} />
+        {menuBlock}
+      </Shell>
+    );
+    case 'work': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <WorkHub onMenu={() => setMenuOpen(true)} onGo={pushScreen} />
         {menuBlock}
       </Shell>
     );
     case 'computer': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <ComputerView bots={bots} busy={busy} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onScreen={takeScreen} />
         {menuBlock}
       </Shell>
     );
     case 'control': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <SmartControlView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
+    case 'controlCenter': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <ControlCentreView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} bots={bots} busy={busy} />
+        {menuBlock}
+      </Shell>
+    );
     case 'timeline': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <TimelineView bots={bots} busy={busy} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onScreen={takeScreen} />
         {menuBlock}
       </Shell>
     );
     case 'swarm': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <SwarmView bots={bots} busy={busy} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onScreen={takeScreen} />
         {menuBlock}
       </Shell>
     );
     case 'workflow': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <WorkflowView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'analytics': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <AnalyticsView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'webhooks': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <WebhookView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'memory': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <MemoryView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <MemoryView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenThread={openThreadBy} />
         {menuBlock}
       </Shell>
     );
     case 'audit': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <AuditLogView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <AuditLogView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} bots={bots} />
+        {menuBlock}
+      </Shell>
+    );
+    case 'notifications': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <NotificationsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenThread={openThreadBy} />
+        {menuBlock}
+      </Shell>
+    );
+    case 'providers': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <ProvidersView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+        {menuBlock}
+      </Shell>
+    );
+    case 'account': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <AccountSecurityView conn={conn} account={email} bots={bots} onAvatar={() => setMenuOpen(true)} onGoView={pushScreen} onSignOut={async () => { await clearConf(); setSigned(false); }} />
         {menuBlock}
       </Shell>
     );
     case 'apiKeys': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <ApiKeysView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'screen': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <ScreenView bot={screenBot || { id: '', name: 'Bot' }} onClose={popScreen} onHandback={popScreen} />
         {menuBlock}
       </Shell>
     );
     case 'skills': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <SkillsView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenThread={openThreadBy} />
         {menuBlock}
       </Shell>
     );
     case 'usage': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <UsageView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'actionlog': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <ActionLogView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'marketplace': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <MarketplaceScreen onMenu={() => setMenuOpen(true)} onRefresh={refresh} onHired={openBot} />
         {menuBlock}
       </Shell>
     );
     case 'plan': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <PlanScreen me={meInfo} onUpgrade={async (p) => {
           if (!meInfo) return;
           await adminSetPlan(meInfo.email, p);
@@ -562,52 +695,58 @@ function ZbRoot() {
       </Shell>
     );
     case 'connectors': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <ConnectorsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'ideas': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <IdeasView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'goals': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <GoalsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <GoalsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenThread={openThreadBy} />
+        {menuBlock}
+      </Shell>
+    );
+    case 'spaces': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <SpacesView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenThread={openThreadBy} />
         {menuBlock}
       </Shell>
     );
     case 'finance': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <FinanceView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'email': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <EmailConfigScreen conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'search': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <SearchScreen conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <SearchScreen conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenBot={(id) => { const b = (bots || []).find((x) => x.id === id); if (b) openBot(b); }} onOpenThread={openThreadBy} onGoView={pushScreen} onOpenFile={(p) => { const path = String(p || ''); const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'; setFileStartPath(parent || '.'); pushScreen('files'); }} />
         {menuBlock}
       </Shell>
     );
     case 'image': return meInfo && meInfo.plan === 'pro' || meInfo && meInfo.plan === 'team' || meInfo && meInfo.plan === 'business' ? (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <ImageGenerateScreen conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     ) : (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <View style={{ paddingHorizontal: 16, paddingTop: 20 }}>
           <Text style={{ color: C.text, fontSize: 20, fontWeight: '800' }}>Pro Plan Required</Text>
           <Text style={W.museSub} marginTop={8}>Image generation is available on Pro ($5/mo), Team ($10/mo), and Business ($20/mo) plans.</Text>
-          <Pressable onPress={() => setScreen('plan')} style={[W.wideBlack, { marginTop: 16 }]}>
+          <Pressable onPress={() => pushScreen('plan')} style={[W.wideBlack, { marginTop: 16 }]}>
             <Text style={{ color: '#fff', fontWeight: '800' }}>Upgrade to Pro</Text>
           </Pressable>
         </View>
@@ -615,22 +754,22 @@ function ZbRoot() {
       </Shell>
     );
     case 'code': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <CodeExecuteScreen conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'collab': return meInfo && meInfo.bots_count >= 2 ? (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <AgentCollaborateScreen conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenThread={openThreadBy} />
         {menuBlock}
       </Shell>
     ) : (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <View style={{ paddingHorizontal: 16, paddingTop: 20 }}>
           <Text style={{ color: C.text, fontSize: 20, fontWeight: '800' }}>Multi-Agent Collaboration</Text>
           <Text style={W.museSub} marginTop={8}>Create at least 2 bots first, then agents can collaborate on tasks together.</Text>
-          <Pressable onPress={() => setScreen('bots')} style={[W.wideBlack, { marginTop: 16 }]}>
+          <Pressable onPress={() => pushScreen('bots')} style={[W.wideBlack, { marginTop: 16 }]}>
             <Text style={{ color: '#fff', fontWeight: '800' }}>Create Bots</Text>
           </Pressable>
         </View>
@@ -638,37 +777,43 @@ function ZbRoot() {
       </Shell>
     );
     case 'android': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <AndroidBoxScreen conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );
     case 'approvals': return (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <ApprovalCenterView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <ApprovalCenterView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} onOpenThread={openThreadBy} />
         {menuBlock}
       </Shell>
     );
     case 'admin': return meInfo && meInfo.is_admin ? (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
-        <AdminStatsScreen onRefresh={() => { setMeInfo(null); /* force reload on next render */ }} />
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <AdminStatsScreen onRefresh={() => { setMeInfo(null); /* force reload on next render */ }} onOpenEngineering={() => pushScreen('admin-engineering')} />
+        {menuBlock}
+      </Shell>
+    ) : null;
+    case 'admin-engineering': return meInfo && meInfo.is_admin ? (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <AdminEngineeringScreen onOpenBot={async (bot) => { await refresh(); await openBot(bot); }} />
         {menuBlock}
       </Shell>
     ) : null;
     case 'admin-users': return meInfo && meInfo.is_admin ? (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <AdminUsersScreen onSetPlan={async (email, plan) => {
           await adminSetPlan(email, plan);
           setMeInfo(null); // reload
         }} onSetAdmin={async (email, isAdmin) => {
           await adminSetAdmin(email, isAdmin);
           setMeInfo(null);
-        }} onOpenUser={(u) => { setSelectedAdminUser(u); setScreenHistory((h) => [...h, screen]); setScreen('admin-user'); }} />
+        }} onOpenUser={(u) => { setSelectedAdminUser(u); pushScreen('admin-user'); }} />
         {menuBlock}
       </Shell>
     ) : null;
     case 'admin-user': return meInfo && meInfo.is_admin ? (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <AdminUserDetailScreen user={selectedAdminUser} onSetPlan={async (email, plan) => {
           await adminSetPlan(email, plan);
           setMeInfo(null);
@@ -680,7 +825,7 @@ function ZbRoot() {
       </Shell>
     ) : null;
     case 'admin-settings': return meInfo && meInfo.is_admin ? (
-      <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <AdminSettingsScreen onRefresh={() => { setMeInfo(null); }} />
         {menuBlock}
       </Shell>
@@ -689,7 +834,7 @@ function ZbRoot() {
   }
 
   return (
-    <Shell upd={upd} onUpd={doUpdate} updState={updState}>
+    <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
       <BotsList
         bots={bots} groups={groups} templates={templates} busy={busy}
         onOpen={openBot}
@@ -709,7 +854,7 @@ function ZbRoot() {
           onHire={(tid, nm) => { setNewBotOpen(false); hireBot(tid, nm); }}
         />
       )}
-      {!!botModal && <BotModal bot={botModal} onClose={() => setBotModal(null)} onCloseSaved={() => { setBotModal(null); refresh(); }} onBotDeleted={(bid) => { setBotModal(null); setScreen('bots'); refresh(); }} />}
+      {!!botModal && <BotModal bot={botModal} onClose={() => setBotModal(null)} onOpenMailbox={(tid) => { setBotModal(null); openThreadBy(tid, botModal.name + ' email', botModal.id); }} onOpenConnectors={() => { setBotModal(null); pushScreen('plugins'); }} onCloseSaved={() => { setBotModal(null); refresh(); }} onBotDeleted={(bid) => { setBotModal(null); setScreen('bots'); refresh(); }} />}
       {paletteOpen && (
         <SearchPalette
           onClose={() => setPaletteOpen(false)}
@@ -723,15 +868,22 @@ function ZbRoot() {
   );
 }
 
-function Shell({ children, upd, onUpd, updState }) {
+function Shell({ children, upd, onUpd, updState, updProgress }) {
   const insets = useSafeAreaInsets();
+  const busy = updState === 'checking' || updState === 'downloading' || updState === 'installing';
+  const progress = updProgress && Number.isFinite(updProgress.percent) ? ` ${updProgress.percent}%` : '';
+  const version = upd && upd.version ? upd.version : '';
+  const label = updState === 'checking' ? 'Checking for updates…'
+    : updState === 'downloading' ? `Downloading ZerotheBot ${version}…${progress}`
+    : updState === 'installing' ? `Opening Android installer for ${version}…`
+    : updState === 'permission' ? `Update ${version} downloaded — tap to continue`
+    : updState === 'failed' ? `Update ${version} failed — tap to retry`
+    : `Update available: ZerotheBot ${version} — tap to download and install`;
   return (
     <View style={{ flex: 1, backgroundColor: C.bg }}>{children}
       {!!upd && (
-        <Pressable onPress={onUpd} style={[sh.banner, { paddingBottom: 12 + (insets.bottom || 0) }]} disabled={updState === 'installing'}>
-          <Text style={sh.bannerT}>
-            {updState === 'installing' ? `Downloading ZerotheBot ${upd.version}…` : `Update available: ZerotheBot ${upd.version} — tap to install`}
-          </Text>
+        <Pressable onPress={onUpd} style={[sh.banner, { paddingBottom: 12 + (insets.bottom || 0), opacity: busy ? 0.75 : 1 }]} disabled={busy} accessibilityRole="button" accessibilityLabel={label}>
+          <Text style={sh.bannerT}>{label}</Text>
         </Pressable>
       )}
       <ExpoStatus style="light" />
@@ -830,11 +982,11 @@ function Login({ onDone }) {
       <ScrollView contentContainerStyle={lg.wrap} showsVerticalScrollIndicator={false}>
         <View style={lg.card}>
           <View style={lg.blobField} pointerEvents="none">
-            <View style={lg.bfGreen} />
-            <View style={lg.bfOrange} />
-            <View style={lg.bfRed} />
-            <View style={lg.bfBlue} />
-            <View style={lg.bfPink} />
+            <View style={[lg.bf, lg.bfGreen]} />
+            <View style={[lg.bf, lg.bfOrange]} />
+            <View style={[lg.bf, lg.bfRed]} />
+            <View style={[lg.bf, lg.bfBlue]} />
+            <View style={[lg.bf, lg.bfPink]} />
           </View>
           <View style={lg.inner}>
             <Text style={lg.h1}>ZerotheBot</Text>
@@ -862,7 +1014,7 @@ function Login({ onDone }) {
               <Text style={lg.gIcon}>G</Text>
               <Text style={lg.googleT}>Continue with Google</Text>
             </Pressable>
-            <Pressable onPress={() => setSignup(!signup)} hitSlop={8}>
+            <Pressable onPress={() => { setSignup(!signup); setErr(''); }} hitSlop={8}>
               <Text style={[lg.cap, { textDecorationLine: 'underline', marginHorizontal: 0, marginBottom: 0 }]}>{signup ? 'Already have an account? Sign in' : 'New here? Create an account'}</Text>
             </Pressable>
             <Text style={[lg.cap, { fontSize: 11.5, marginHorizontal: 0, marginBottom: 0 }]}>One time per install — from then on the app keeps you signed in across updates.</Text>
@@ -944,7 +1096,7 @@ function NewBotModal({ onDone, onHire, templates }) {
 }
 
 // ----------------------------------------------------------------- bot settings
-function BotModal({ bot, onClose, onCloseSaved, onBotDeleted }) {
+function BotModal({ bot, onClose, onOpenMailbox, onOpenConnectors, onCloseSaved, onBotDeleted }) {
   const [em, setEm] = useState(bot.emoji || '🤖');
   const [nm, setNm] = useState(bot.name || '');
   const [job, setJob] = useState(bot.job || '');
@@ -956,6 +1108,13 @@ function BotModal({ bot, onClose, onCloseSaved, onBotDeleted }) {
   const [mems, setMems] = useState(null);
   const [memAdd, setMemAdd] = useState('');
   const [saving, setSaving] = useState(false);
+  const [packageBusy, setPackageBusy] = useState(false);
+  const [mailboxState, setMailboxState] = useState(null);
+  const [mailboxBusy, setMailboxBusy] = useState(false);
+  const [mailboxDrafts, setMailboxDrafts] = useState([]);
+  const [draftsBusy, setDraftsBusy] = useState(false);
+  const [activeDraft, setActiveDraft] = useState(null);
+  const [draftSaving, setDraftSaving] = useState(false);
   const [stepLimit, setStepLimit] = useState(bot.step_limit == null ? '0' : String(bot.step_limit));
   const [approvalMode, setApprovalMode] = useState(bot.approval_mode || 'ask');
   const [grants, setGrants] = useState(null);          // ["plugin:gmail", "mcp:fs", …]
@@ -999,6 +1158,86 @@ function BotModal({ bot, onClose, onCloseSaved, onBotDeleted }) {
     } catch (e) { setTools([]); setGrants([]); }
   }, [bot.id]);
   useEffect(() => { loadMem(); loadTools(); }, [loadMem, loadTools]);
+  const loadMailbox = useCallback(async () => {
+    try { setMailboxState(await api('/api/bots/' + bot.id + '/mailbox')); }
+    catch (e) { setMailboxState({ error: String(e.message || e) }); }
+  }, [bot.id]);
+  useEffect(() => { loadMailbox(); }, [loadMailbox]);
+  const loadMailboxDrafts = useCallback(async () => {
+    if (!mailboxState?.mailbox?.email) { setMailboxDrafts([]); return; }
+    setDraftsBusy(true);
+    try {
+      const d = await api('/api/bots/' + bot.id + '/mailbox/drafts?limit=20');
+      setMailboxDrafts(Array.isArray(d.drafts) ? d.drafts : []);
+    } catch (e) { setMailboxDrafts([]); }
+    setDraftsBusy(false);
+  }, [bot.id, mailboxState?.mailbox?.id]);
+  useEffect(() => { loadMailboxDrafts(); }, [loadMailboxDrafts]);
+  const createMailbox = async () => {
+    setMailboxBusy(true);
+    try {
+      const d = await api('/api/bots/' + bot.id + '/mailbox', { method: 'POST', body: '{}' });
+      setMailboxState((p) => ({ ...(p || {}), mailbox: d.mailbox }));
+      Alert.alert('Bot inbox ready', 'This address receives emails for this Bot. Replies are drafted in chat; sending always requires approval.');
+    } catch (e) { Alert.alert('Could not create Bot inbox', String(e.message || e)); }
+    setMailboxBusy(false);
+  };
+  const openMailbox = async () => {
+    try {
+      const d = await api('/api/bots/' + bot.id + '/mailbox');
+      setMailboxState(d);
+      if (d.mailbox?.thread_id && onOpenMailbox) onOpenMailbox(d.mailbox.thread_id);
+      else Alert.alert('Inbox ready', 'The inbox conversation appears after the first email arrives.');
+    } catch (e) { Alert.alert('Could not open inbox', String(e.message || e)); }
+  };
+  const reviewMailboxDraft = async (draft) => {
+    const id = String(draft.draft_id || draft.id || '');
+    if (!id) { Alert.alert('Draft unavailable', 'The provider did not return a draft id.'); return; }
+    try {
+      const d = await api('/api/bots/' + bot.id + '/mailbox/drafts/' + encodeURIComponent(id));
+      const full = d.draft || draft;
+      setActiveDraft({ ...full, draft_id: id, to: Array.isArray(full.to) ? full.to.join(', ') : String(full.to || ''), text: String(full.text || full.preview || '') });
+    } catch (e) { Alert.alert('Could not load draft', String(e.message || e)); }
+  };
+  const saveMailboxDraft = async () => {
+    if (!activeDraft) return;
+    const id = encodeURIComponent(activeDraft.draft_id);
+    const to = String(activeDraft.to || '').split(',').map((v) => v.trim()).filter(Boolean);
+    if (!to.length || to.some((v) => !v.includes('@')) || !String(activeDraft.subject || '').trim() || !String(activeDraft.text || '').trim()) {
+      Alert.alert('Complete the draft', 'Add at least one valid recipient, a subject, and a message before saving.'); return;
+    }
+    setDraftSaving(true);
+    try {
+      const d = await api('/api/bots/' + bot.id + '/mailbox/drafts/' + id, { method: 'PATCH', body: JSON.stringify({ to, subject: activeDraft.subject, text: activeDraft.text }) });
+      setActiveDraft({ ...(d.draft || activeDraft), draft_id: activeDraft.draft_id, to: Array.isArray(d.draft?.to) ? d.draft.to.join(', ') : to.join(', ') });
+      await loadMailboxDrafts();
+      Alert.alert('Draft saved', 'Your changes are saved. The email has not been sent.');
+    } catch (e) { Alert.alert('Could not save draft', String(e.message || e)); }
+    setDraftSaving(false);
+  };
+  const sendMailboxDraft = () => {
+    if (!activeDraft) return;
+    Alert.alert('Send this email?', 'Review the recipient and message above. This sends it from ' + (mailboxState?.mailbox?.email || 'this Bot inbox') + '.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Send', style: 'destructive', onPress: async () => {
+        try {
+          const id = encodeURIComponent(activeDraft.draft_id);
+          await api('/api/bots/' + bot.id + '/mailbox/drafts/' + id + '/send', { method: 'POST', body: JSON.stringify({ confirmed: true }) });
+          setActiveDraft(null); await loadMailboxDrafts(); Alert.alert('Email sent', 'AgentMail accepted the reviewed draft.');
+        } catch (e) { Alert.alert('Could not send email', String(e.message || e)); }
+      } },
+    ]);
+  };
+  const discardMailboxDraft = () => {
+    if (!activeDraft) return;
+    Alert.alert('Discard this draft?', 'This permanently removes the unsent email from AgentMail.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: async () => {
+        try { await api('/api/bots/' + bot.id + '/mailbox/drafts/' + encodeURIComponent(activeDraft.draft_id), { method: 'DELETE' }); setActiveDraft(null); await loadMailboxDrafts(); }
+        catch (e) { Alert.alert('Could not discard draft', String(e.message || e)); }
+      } },
+    ]);
+  };
   const toggleGrant = async (key, ready) => {
     if (!ready) return;
     const cur = grants || [];
@@ -1036,9 +1275,27 @@ function BotModal({ bot, onClose, onCloseSaved, onBotDeleted }) {
     catch (e) { /* ignore */ }
   };
   const refreshMems = () => { setMems(null); loadMem(); };
+  const exportPackage = async () => {
+    if (packageBusy) return;
+    setPackageBusy(true);
+    try {
+      const { base, token } = conf();
+      if (!base || !token) throw new Error('Connect to your server first.');
+      const dir = FileSystem.cacheDirectory || FileSystem.documentDirectory;
+      if (!dir) throw new Error('This device has no temporary storage available.');
+      const fileName = String(nm || bot.name || 'bot').replace(/[^A-Za-z0-9_-]+/g, '_') + '.gbbot';
+      const url = base + '/api/bots/' + encodeURIComponent(bot.id) + '/export?_token=' + encodeURIComponent(token);
+      const downloaded = await FileSystem.downloadAsync(url, dir + fileName, { headers: { Authorization: 'Bearer ' + token } });
+      if (downloaded.status < 200 || downloaded.status >= 300) throw new Error('The server could not export this Bot (' + downloaded.status + ').');
+      if (!(await FileSystem.getInfoAsync(downloaded.uri)).size) throw new Error('The exported Bot package is empty.');
+      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(downloaded.uri, { mimeType: 'application/zip', dialogTitle: 'Share Bot package' });
+      else Alert.alert('Bot package ready', downloaded.uri);
+    } catch (e) { Alert.alert('Could not export Bot', String(e.message || e)); }
+    setPackageBusy(false);
+  };
   return (
     <View style={m.scrim}>
-      <ScrollView style={m.modal} contentContainerStyle={{ gap: 8 }} showsVerticalScrollIndicator={false}>
+      <ScrollView style={m.modal} contentContainerStyle={{ gap: 8 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="always">
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
           <View style={[n.av, { width: 40, height: 40, borderRadius: 20 }]}><Text style={{ fontSize: 19 }}>{em}</Text></View>
           <Text style={l.h2} numberOfLines={1}>{nm.trim() || bot.name}</Text>
@@ -1065,14 +1322,14 @@ function BotModal({ bot, onClose, onCloseSaved, onBotDeleted }) {
             ? tools.map((t) => {
               const on = (grants || []).includes(t.key);
               return (
-                <Pressable key={t.key} onPress={() => toggleGrant(t.key, t.ready)}
+                <Pressable key={t.key} accessibilityRole={t.ready ? 'switch' : 'button'} accessibilityState={t.ready ? { checked: on, disabled: !!grantBusy } : undefined} disabled={!!grantBusy} onPress={() => t.ready ? toggleGrant(t.key, true) : Alert.alert('Connect ' + t.label, 'Connect this service before granting it to the bot.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Open Connectors', onPress: onOpenConnectors }])}
                   style={[m.toolRow, on && m.toolOn, !t.ready && { opacity: .55 }]}>
                   <View style={{ flex: 1 }}>
                     <Text style={[l.cap, { marginBottom: 0, color: C.text }]} numberOfLines={1}>{t.label}</Text>
                     <Text style={[l.cap, { marginBottom: 0, fontSize: 11 }]} numberOfLines={1}>{t.sub}</Text>
                   </View>
                   <Text style={{ color: on ? C.ok : C.muted, fontWeight: '800', fontSize: 12.5 }}>
-                    {grantBusy === t.key ? '…' : on ? 'ON' : 'OFF'}
+                    {grantBusy === t.key ? '…' : t.ready ? (on ? 'ON' : 'OFF') : 'CONNECT'}
                   </Text>
                 </Pressable>
               );
@@ -1170,6 +1427,48 @@ function BotModal({ bot, onClose, onCloseSaved, onBotDeleted }) {
             Alert.alert('Published', 'This Bot is now a template in the Marketplace — anyone can hire it.');
           } catch (e) { Alert.alert('Could not publish', String(e.message || e)); }
         }} style={[l.btn, { backgroundColor: C.panel2, borderColor: C.line }]}><Text style={[l.btnT, { color: C.text }]}>Publish as template</Text></Pressable>
+        <Pressable onPress={exportPackage} disabled={packageBusy} style={[l.btn, { backgroundColor: C.panel2, borderColor: C.line, opacity: packageBusy ? .6 : 1 }]}><Text style={[l.btnT, { color: C.text }]}>{packageBusy ? 'Preparing package…' : 'Export Bot package'}</Text></Pressable>
+        <Text style={[l.lbl, { marginTop: 6 }]}>Bot-owned email inbox</Text>
+        <Text style={l.cap}>Give this Bot a dedicated address. New mail starts a chat task. Outgoing mail is saved as a draft until you review and send it.</Text>
+        {!!mailboxState?.mailbox?.email ? (
+          <View style={[m.toolRow, m.toolOn]}>
+            <View style={{ flex: 1 }}><Text style={[l.cap, { color: C.text, marginBottom: 0 }]}>{mailboxState.mailbox.email}</Text><Text style={[l.cap, { fontSize: 11, marginBottom: 0 }]}>Inbox {mailboxState.mailbox.status || 'active'}</Text></View>
+            <Pressable onPress={openMailbox}><Text style={{ color: C.solid, fontWeight: '800' }}>{mailboxState.mailbox.thread_id ? 'OPEN CHAT' : 'CHECK'}</Text></Pressable>
+          </View>
+        ) : (
+          <Pressable onPress={createMailbox} disabled={mailboxBusy || !mailboxState?.configured} style={[l.btn, { backgroundColor: C.panel2, borderColor: C.line, opacity: mailboxBusy || !mailboxState?.configured ? .55 : 1 }]}>
+            <Text style={[l.btnT, { color: C.text }]}>{mailboxBusy ? 'Creating inbox…' : mailboxState?.configured ? 'Create Bot inbox' : 'Admin must configure AgentMail first'}</Text>
+          </Pressable>
+        )}
+        {!mailboxState?.configured && <Text style={l.cap}>Add the AgentMail service API key to Host Vault as <Text style={{ fontWeight: '800' }}>agentmail:api_key</Text>, and set the public HTTPS service URL.</Text>}
+        {!!mailboxState?.mailbox?.email && <>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 12 }}>
+            <Text style={[l.lbl, { marginTop: 0, marginBottom: 0 }]}>Email drafts{mailboxDrafts.length ? ' · ' + mailboxDrafts.length : ''}</Text>
+            <Pressable onPress={loadMailboxDrafts} disabled={draftsBusy}><Text style={{ color: C.solid, fontWeight: '800' }}>{draftsBusy ? 'LOADING…' : 'REFRESH'}</Text></Pressable>
+          </View>
+          {mailboxDrafts.length ? mailboxDrafts.slice(0, 10).map((draft, index) => {
+            const draftId = String(draft.draft_id || draft.id || index);
+            const recipients = Array.isArray(draft.to) ? draft.to.join(', ') : String(draft.to || 'Recipient not set');
+            return <Pressable key={draftId} onPress={() => reviewMailboxDraft(draft)} style={[m.toolRow, { marginTop: 7 }]}>
+              <View style={{ flex: 1 }}><Text style={[l.cap, { color: C.text, marginBottom: 2, fontWeight: '800' }]} numberOfLines={1}>{draft.subject || '(No subject)'}</Text><Text style={[l.cap, { fontSize: 11, marginBottom: 0 }]} numberOfLines={1}>To {recipients}{draft.preview ? ' · ' + draft.preview : ''}</Text></View>
+              <Text style={{ color: C.solid, fontWeight: '800', fontSize: 11 }}>REVIEW</Text>
+            </Pressable>;
+          }) : <Text style={l.cap}>{draftsBusy ? 'Loading drafts…' : 'No email drafts waiting for review.'}</Text>}
+          {!!activeDraft && <View style={[m.toolRow, { marginTop: 8, flexDirection: 'column', alignItems: 'stretch' }]}>
+            <Text style={[l.cap, { color: C.text, fontWeight: '900' }]}>Review before sending</Text>
+            <Text style={[l.cap, { marginBottom: 2 }]}>To</Text>
+            <TextInput style={l.inl} value={activeDraft.to} onChangeText={(to) => setActiveDraft((d) => ({ ...d, to }))} autoCapitalize="none" keyboardType="email-address" placeholder="recipient@example.com" placeholderTextColor={C.muted} />
+            <Text style={[l.cap, { marginBottom: 2, marginTop: 6 }]}>Subject</Text>
+            <TextInput style={l.inl} value={activeDraft.subject || ''} onChangeText={(subject) => setActiveDraft((d) => ({ ...d, subject }))} placeholder="Email subject" placeholderTextColor={C.muted} maxLength={300} />
+            <Text style={[l.cap, { marginBottom: 2, marginTop: 6 }]}>Message</Text>
+            <TextInput style={[l.inl, { minHeight: 120, textAlignVertical: 'top' }]} value={activeDraft.text || ''} onChangeText={(text) => setActiveDraft((d) => ({ ...d, text }))} multiline placeholder="Email body" placeholderTextColor={C.muted} maxLength={10000} />
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+              <Pressable onPress={saveMailboxDraft} disabled={draftSaving} style={[l.btn, { flex: 1, opacity: draftSaving ? .5 : 1 }]}><Text style={l.btnT}>{draftSaving ? 'Saving…' : 'Save edits'}</Text></Pressable>
+              <Pressable onPress={sendMailboxDraft} style={[l.btn, { flex: 1, backgroundColor: C.ok, borderColor: C.ok }]}><Text style={l.btnT}>Send</Text></Pressable>
+              <Pressable onPress={discardMailboxDraft} style={[l.btn, { flex: 1, backgroundColor: C.panel2, borderColor: C.line }]}><Text style={[l.btnT, { color: C.text }]}>Discard</Text></Pressable>
+            </View>
+          </View>}
+        </>}
         <Pressable onPress={() => { setSaving(false); onClose(); Alert.alert('Delete bot?', 'This permanently deletes the bot and all its chats.', [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Delete', style: 'destructive', onPress: async () => {
@@ -1354,14 +1653,14 @@ function DiagModal({ onClose }) {
   );
 }
 
-function Settings({ onOut, onCheck, onPlug, onMenu, onServer, modalOpenRef }) {
+function Settings({ onOut, onCheck, onPlug, onMenu, onServer, modalOpenRef, compactNav = false, onCompactNav }) {
   const ins = useSafeAreaInsets();
   const [mail2, setMail2] = useState('');
   const [updMsg, setUpdMsg] = useState('');
   const [checking, setChecking] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
   useEffect(() => { cfgGet(K_EMAIL).then((m) => setMail2(String(m || ''))).catch(() => {}); }, []);
-  useEffect(() => { if (modalOpenRef) modalOpenRef.current = diagOpen; }, [diagOpen, modalOpenRef]);
+  useEffect(() => { if (modalOpenRef) modalOpenRef.current = diagOpen ? () => setDiagOpen(false) : false; }, [diagOpen, modalOpenRef]);
   const check = async () => {
     setChecking(true); setUpdMsg('');
     try {
@@ -1370,7 +1669,7 @@ function Settings({ onOut, onCheck, onPlug, onMenu, onServer, modalOpenRef }) {
       const ota = await applyOta(setUpdMsg);
       if (ota === 'updated') { setChecking(false); return; }
       const u = await onCheck(true);
-      setUpdMsg(u ? ('New app version ' + u.version + ' is available — tap the banner to install it.') : (ota === 'none' ? 'You are up to date.' : 'You are up to date (OTA check unavailable).'));
+      setUpdMsg(u ? ('New app version ' + u.version + ' is available — tap the banner to download and install it.') : (ota === 'none' ? 'You are up to date.' : 'You are up to date (OTA check unavailable).'));
     } catch (e) { setUpdMsg('Could not check: ' + (e.message || 'network')); }
     setChecking(false);
   };
@@ -1400,6 +1699,11 @@ function Settings({ onOut, onCheck, onPlug, onMenu, onServer, modalOpenRef }) {
               <View style={n.pill}><Text style={{ color: C.ok, fontSize: 11, fontWeight: '800' }}>● online</Text></View>
             </View>
             <Row icon="🧩" label="Connectors & MCP" sub="Gmail, Slack, GitHub, Notion, MCP servers…" onPress={onPlug} />
+            <Pressable onPress={() => onCompactNav && onCompactNav(!compactNav)} style={({ pressed }) => [n.row, pressed && { opacity: .9 }]} accessibilityRole="switch" accessibilityState={{ checked: compactNav }}>
+              <View style={n.rowIc}><Text style={{ fontSize: 15 }}>▦</Text></View>
+              <View style={{ flex: 1 }}><Text style={n.rowL}>Compact navigation</Text><Text style={n.rowS}>Hide bottom-bar labels to keep more room for content</Text></View>
+              <View style={{ width: 42, height: 24, borderRadius: 12, padding: 3, backgroundColor: compactNav ? C.solid : C.panel2, justifyContent: 'center' }}><View style={{ width: 18, height: 18, borderRadius: 9, backgroundColor: compactNav ? '#fff' : C.muted, alignSelf: compactNav ? 'flex-end' : 'flex-start' }} /></View>
+            </Pressable>
             <Row icon="⬇️" label="Check for updates" sub={checking ? 'Checking…' : (updMsg || (OTA_CREATED ? 'Bundle of ' + OTA_CREATED + ' · tap to check' : 'Tap to check for a new bundle'))} onPress={check} />
             <HostCard onManage={onServer} />
             <Row icon="🩺" label="Diagnostics" sub="Which build is running, and the last error it caught" onPress={() => setDiagOpen(true)} />
@@ -1469,13 +1773,13 @@ const lg = StyleSheet.create({
     borderTopLeftRadius: 34, borderTopRightRadius: 24, borderBottomRightRadius: 32, borderBottomLeftRadius: 26,
   },
   bfRed: {
-    width: 58, height: 58, backgroundColor: '#FF3B30', bottom: 34, left: 14,
-    borderTopLeftRadius: 20, borderTopRightRadius: 34, borderBottomRightRadius: 30, borderBottomLeftRadius: 28,
+    width: 24, height: 24, backgroundColor: '#FF3B30', bottom: 4, left: 16,
+    borderTopLeftRadius: 10, borderTopRightRadius: 14, borderBottomRightRadius: 13, borderBottomLeftRadius: 12,
     transform: [{ rotate: '-14deg' }],
   },
   bfBlue: {
-    width: 70, height: 66, backgroundColor: '#2E7CF6', bottom: 20, right: 12,
-    borderTopLeftRadius: 38, borderTopRightRadius: 32, borderBottomRightRadius: 29, borderBottomLeftRadius: 40,
+    width: 28, height: 28, backgroundColor: '#2E7CF6', bottom: 4, right: 14,
+    borderTopLeftRadius: 15, borderTopRightRadius: 13, borderBottomRightRadius: 12, borderBottomLeftRadius: 16,
   },
   bfPink: {
     width: 60, height: 56, backgroundColor: '#FF2D78', bottom: -18, left: '46%',

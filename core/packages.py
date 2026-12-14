@@ -37,7 +37,7 @@ def export_bot(engine: "Engine", bot_id: str, include_memory: bool = False) -> b
     manifest = {
         "format": FORMAT, "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "bot": {k: clean(bot[k]) if isinstance(bot[k], str) else bot[k] for k in
-                ("name", "emoji", "job", "instructions", "approval_mode", "step_limit", "net_mode", "net_allow", "net_deny", "proactive", "template")},
+                ("name", "emoji", "job", "instructions", "approval_mode", "step_limit", "net_mode", "net_allow", "net_deny", "proactive", "template", "profile", "model")},
         "connectors_needed": sorted(g for g in bot["grants"]),
         "routines": [{"name": r["name"], "skill": r["skill"], "prompt": clean(r["prompt"]), "cron": r["cron"], "dry_run": bool(r["dry_run"]),
                       "notify": r["notify"], "catch_up": bool(r["catch_up"])} for r in routines],
@@ -55,7 +55,9 @@ def export_bot(engine: "Engine", bot_id: str, include_memory: bool = False) -> b
     return buf.getvalue()
 
 
-def import_bot(engine: "Engine", data: bytes, rename: str | None = None) -> dict:
+def import_bot(engine: "Engine", data: bytes, rename: str | None = None, owner: str | None = None) -> dict:
+    if not owner:
+        raise ValueError("Sign in before importing a Bot package.")
     if len(data) > MAX_PACKAGE:
         raise ValueError("Package is too large.")
     try:
@@ -67,33 +69,55 @@ def import_bot(engine: "Engine", data: bytes, rename: str | None = None) -> dict
         raise ValueError("Package contents are not safe to import.")
     if "bot.json" not in names:
         raise ValueError("Package has no bot.json.")
-    m = json.loads(z.read("bot.json").decode("utf-8"))
+    try:
+        m = json.loads(z.read("bot.json").decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError("The Bot package manifest is invalid.") from e
+    if not isinstance(m, dict):
+        raise ValueError("The Bot package manifest must be a JSON object.")
     if m.get("format") != FORMAT:
         raise ValueError(f"Unsupported package format {m.get('format')}.")
-    b = m["bot"]
-    name = (rename or b["name"]).strip()
+    b = m.get("bot")
+    if not isinstance(b, dict) or not str(rename or b.get("name") or "").strip():
+        raise ValueError("The Bot package is missing its Bot name or configuration.")
+    name = str(rename or b["name"]).strip()[:40]
     base, n = name, 1
-    while engine.bots.get_by_name(name):
+    while engine.bots.get_by_name(name, owner):
         n += 1
         name = f"{base} ({'copy' if n == 2 else 'copy ' + str(n - 1)})"
-    bot = engine.bots.create(name, job=b.get("job", ""), instructions=b.get("instructions", ""), emoji=b.get("emoji", "🤖"),
+    bot = engine.bots.create(name, job=b.get("job", ""), instructions=b.get("instructions", ""), emoji=b.get("emoji", "🤖"), owner=owner,
                              approval_mode=b.get("approval_mode", "ask"), step_limit=b.get("step_limit"), net_mode=b.get("net_mode", "inherit"),
-                             net_allow=b.get("net_allow", []), net_deny=b.get("net_deny", []), proactive=b.get("proactive", "off"), template=b.get("template", ""))
+                             net_allow=b.get("net_allow", []), net_deny=b.get("net_deny", []), proactive=b.get("proactive", "off"), template=b.get("template", ""),
+                             profile=b.get("profile", ""), model=b.get("model", ""))
+    engine.threads.main_thread(bot["id"], owner=owner)
     skills_in = []
     for n_ in names:
         if n_.startswith("skills/") and n_.endswith(".md"):
             raw = secrets.redact(z.read(n_).decode("utf-8", "replace"))
             sk = engine.skills.save(slug(n_[7:-3]), raw, status="draft")   # imported skills are drafts until you review them
             skills_in.append(sk["name"])
-    routines_in = []
-    for r in m.get("routines", []):
+    routines_in, routines_skipped = [], 0
+    routines = m.get("routines", [])
+    if not isinstance(routines, list):
+        routines = []
+        routines_skipped += 1
+    for r in routines[:100]:
+        if not isinstance(r, dict) or not r.get("name") or not r.get("cron"):
+            routines_skipped += 1
+            continue
         try:
             routines_in.append(engine.routines.create(bot["id"], r["name"], r["cron"], skill=r.get("skill", "") if r.get("skill") in skills_in else "",
                                                       prompt=r.get("prompt", ""), enabled=False, dry_run=bool(r.get("dry_run")),
                                                       notify=r.get("notify", "always"), catch_up=bool(r.get("catch_up")))["name"])
         except Exception:
-            continue
+            routines_skipped += 1
     if "memory.json" in names:
-        for mem in jload(z.read("memory.json").decode("utf-8"), []):
-            engine.memory.add(bot["id"], mem.get("kind", "fact"), mem.get("text", ""), source="import")
-    return {"bot": bot, "skills": skills_in, "routines": routines_in, "connectors_needed": m.get("connectors_needed", [])}
+        imported_memory = jload(z.read("memory.json").decode("utf-8"), [])
+        if isinstance(imported_memory, list):
+            for mem in imported_memory[:500]:
+                if isinstance(mem, dict) and str(mem.get("text") or "").strip():
+                    engine.memory.add(bot["id"], mem.get("kind", "fact"), str(mem.get("text") or "")[:12000], source="import")
+    connectors = m.get("connectors_needed", [])
+    connectors = [str(x)[:200] for x in connectors[:100]] if isinstance(connectors, list) else []
+    return {"bot": bot, "skills": skills_in, "routines": routines_in, "routines_skipped": routines_skipped,
+            "connectors_needed": connectors}

@@ -23,13 +23,15 @@ from typing import Any
 
 import httpx
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from core import APP_NAME, VERSION, attachments as attachments_mod, backup as backup_mod, commands, packages, paths, push, secrets, skills as skills_mod
 from core import auth as auth_mod
 from core import connectors as connectors_mod
+from core import skillpacks as skillpacks_mod
 from core import email_connector as email_mod
 from core import document_parser as doc_parser_mod
 from core import host as host_mod
@@ -97,6 +99,11 @@ def lan_addresses() -> list[str]:
 
 def create_app(engine: Engine, token: str) -> FastAPI:
     app = FastAPI(title=f"{APP_NAME} service", version=VERSION, docs_url=None, redoc_url=None, openapi_url=None)
+
+    # Connector lists are large JSON documents (the live status index is ~200 KB).
+    # The phone reaches this server through a bandwidth-limited tunnel, so an
+    # uncompressed payload held the Connect screen on a spinner for 20–40 s.
+    app.add_middleware(GZipMiddleware, minimum_size=512)
 
     # CORS — restrict to your own app origins. The phone app and PWA call from
     # instabox URLs; add any additional public origins here.
@@ -369,6 +376,22 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             "bots_count": len(eng.bots.list(owner=user)),
         }
 
+    @app.get("/api/me/profile", dependencies=[api])
+    def me_profile_get(request: Request) -> dict:
+        user = current_user(request)
+        if not user:
+            raise HTTPException(401, "Sign in required.")
+        return eng.memory.user_profile_get(user)
+
+    @app.put("/api/me/profile", dependencies=[api])
+    def me_profile_put(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not user:
+            raise HTTPException(401, "Sign in required.")
+        name = body.get("name")
+        timezone = body.get("timezone")
+        return eng.memory.user_profile_set(user, name=name, timezone=timezone)
+
     @app.post("/api/signup")
     def signup(request: Request, response: Response, body: dict = Body(...)) -> dict:
         ip = request.client.host if request.client else "?"
@@ -465,7 +488,26 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         _note_app(request)
         user = current_user(request)
         bots = eng.bots.list(owner=user)
-        return {"bots": bots, "groups": eng.messaging.list_groups(), "status": eng.status(), "approvals": eng.approvals.list("pending"),
+        # Approvals are per-Bot: without this filter another account's pending
+        # action showed up on this user's Home and "Review" opened a thread that
+        # the account cannot read ("No such thread.").
+        owned = {str(b["id"]) for b in bots}
+        approvals = [a for a in eng.approvals.list("pending") if str(a.get("bot_id", "")) in owned]
+        try:
+            timeout = float(eng.settings.get("approval.timeout_seconds", 0) or 0)
+        except Exception:
+            timeout = 0.0
+        if timeout > 0:
+            now_ts = time.time()
+            for a in approvals:
+                if str(a.get("status") or "") == "pending":
+                    ca = float(a.get("created_at") or 0)
+                    if ca and now_ts > ca + timeout:
+                        a["expired_hint"] = True
+                    a["expires_at"] = (ca + timeout) if ca else None
+        status = eng.status()
+        status["pending_approvals"] = len(approvals)
+        return {"bots": bots, "groups": eng.messaging.list_groups(), "status": status, "approvals": approvals,
                 "profiles": _profiles(), "templates": TEMPLATES, "settings": _public_settings(), "last_event": eng.events.last_id(),
                 "presets": PRESETS, "handoffs": eng.messaging.list_handoffs(status="open", limit=50)}
 
@@ -489,6 +531,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def _public_settings() -> dict:
         s = eng.settings.all()
         s.pop("providers", None)
+        s.pop("admin", None)
         s["secrets_backend"] = secrets.backend_available()
         s["google_client_id"] = eng.settings.get("auth.google_client_id", "") or ""
         return s
@@ -557,12 +600,22 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     @app.delete("/api/bots/{bot_id}", dependencies=[api])
     def bots_delete(request: Request, bot_id: str) -> dict:
-        if not eng.bots.get(bot_id, owner=current_user(request)):
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
             raise HTTPException(404, "No such Bot.")
         eng.turns.stop_bot(bot_id)
         eng.computer.browser.drop_screen(bot_id)
+        mailbox_cleanup = []
+        for mailbox in eng.db.query("SELECT * FROM bot_mailboxes WHERE bot_id=? AND owner=? AND status NOT IN ('deleted','deleting')", (bot_id, user)):
+            try:
+                eng.agentmail.remove(mailbox)
+            except Exception as exc:
+                eng.db.execute("UPDATE bot_mailboxes SET status='disabled' WHERE id=?", (mailbox["id"],))
+                secrets.delete_secret("agentmail:webhook:" + mailbox["id"])
+                eng.log.warning("Could not delete provider inbox for removed Bot: %s", type(exc).__name__)
+                mailbox_cleanup.append("The Bot inbox was disabled locally, but AgentMail provider-side deletion needs attention.")
         eng.bots.delete(bot_id)
-        return {"ok": True}
+        return {"ok": True, "warnings": mailbox_cleanup}
 
     @app.post("/api/bots/{bot_id}/stop", dependencies=[api])
     def bots_stop(request: Request, bot_id: str) -> dict:
@@ -582,7 +635,138 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     @app.post("/api/bots/import", dependencies=[api])
     async def bots_import(request: Request) -> dict:
         data = await request.body()
-        return await asyncio.to_thread(packages.import_bot, eng, data, request.query_params.get("name"))
+        if not data:
+            raise HTTPException(400, "Choose a Bot package file to import.")
+        try:
+            return await asyncio.to_thread(packages.import_bot, eng, data, request.query_params.get("name"), current_user(request))
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            raise HTTPException(400, str(exc) or "The Bot package could not be imported.") from exc
+
+    # Bot-owned email: service key is held in Host Vault; each mailbox and its
+    # signed webhook are scoped to one user and one Bot.
+    @app.get("/api/bots/{bot_id}/mailbox", dependencies=[api])
+    def bot_mailbox_get(request: Request, bot_id: str) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        return {"mailbox": eng.agentmail.mailbox(user, bot_id), "configured": bool(secrets.get_secret("agentmail:api_key"))}
+
+    @app.post("/api/bots/{bot_id}/mailbox", dependencies=[api])
+    def bot_mailbox_create(request: Request, bot_id: str) -> dict:
+        user = current_user(request)
+        bot = eng.bots.get(bot_id, owner=user)
+        if not bot:
+            raise HTTPException(404, "No such Bot.")
+        origin = _pub_origin(request)
+        if not origin.startswith("https://"):
+            raise HTTPException(503, "Bot email needs a public HTTPS service URL so AgentMail can deliver signed inbound events. Configure auth.public_base_url first.")
+        try:
+            mailbox = eng.agentmail.create(user, bot, origin + "/api/agentmail/webhook")
+            return {"mailbox": mailbox}
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(502, str(exc) or "Could not provision the Bot inbox.") from exc
+
+    @app.get("/api/bots/{bot_id}/mailbox/drafts", dependencies=[api])
+    def bot_mailbox_drafts(request: Request, bot_id: str, limit: int = 20) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        mailbox = eng.agentmail.mailbox(user, bot_id)
+        if not mailbox or mailbox.get("status") != "active":
+            raise HTTPException(404, "This Bot has no active inbox.")
+        try:
+            return {"drafts": eng.agentmail.list_drafts(mailbox, limit)}
+        except Exception as exc:
+            raise HTTPException(502, str(exc) or "Could not load email drafts.") from exc
+
+    @app.get("/api/bots/{bot_id}/mailbox/drafts/{draft_id}", dependencies=[api])
+    def bot_mailbox_draft_get(request: Request, bot_id: str, draft_id: str) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        mailbox = eng.agentmail.mailbox(user, bot_id)
+        if not mailbox or mailbox.get("status") != "active":
+            raise HTTPException(404, "This Bot has no active inbox.")
+        try:
+            return {"draft": eng.agentmail.get_draft(mailbox, draft_id)}
+        except Exception as exc:
+            raise HTTPException(502, str(exc) or "Could not load this email draft.") from exc
+
+    @app.patch("/api/bots/{bot_id}/mailbox/drafts/{draft_id}", dependencies=[api])
+    def bot_mailbox_draft_update(request: Request, bot_id: str, draft_id: str, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        mailbox = eng.agentmail.mailbox(user, bot_id)
+        if not mailbox or mailbox.get("status") != "active":
+            raise HTTPException(404, "This Bot has no active inbox.")
+        if "text" in body and (not isinstance(body["text"], str) or len(body["text"]) > 10000):
+            raise HTTPException(400, "Email body must be text no longer than 10,000 characters.")
+        if "subject" in body and (not isinstance(body["subject"], str) or len(body["subject"]) > 300):
+            raise HTTPException(400, "Email subject must be text no longer than 300 characters.")
+        if "to" in body:
+            to = body["to"]
+            if not isinstance(to, list) or len(to) > 20 or any(not isinstance(x, str) or len(x) > 320 or "@" not in x for x in to):
+                raise HTTPException(400, "Recipients must be a list of valid email addresses.")
+        try:
+            return {"draft": eng.agentmail.update_draft(mailbox, draft_id, body)}
+        except Exception as exc:
+            raise HTTPException(502, str(exc) or "Could not update this email draft.") from exc
+
+    @app.post("/api/bots/{bot_id}/mailbox/drafts/{draft_id}/send", dependencies=[api])
+    def bot_mailbox_draft_send(request: Request, bot_id: str, draft_id: str, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        if body.get("confirmed") is not True:
+            raise HTTPException(409, "Review the draft and explicitly confirm before sending.")
+        mailbox = eng.agentmail.mailbox(user, bot_id)
+        if not mailbox or mailbox.get("status") != "active":
+            raise HTTPException(404, "This Bot has no active inbox.")
+        try:
+            result = eng.agentmail.send_draft(mailbox, draft_id)
+        except Exception as exc:
+            raise HTTPException(502, str(exc) or "Could not send the reviewed draft.") from exc
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "bot_email_draft_sent",
+            "target": str(draft_id)[:240], "details": json.dumps({"bot_id": bot_id, "inbox_id": mailbox.get("inbox_id")}, ensure_ascii=False),
+            "ip": request.client.host if request.client else "", "created_at": now()})
+        return {"ok": True, "message": result}
+
+    @app.delete("/api/bots/{bot_id}/mailbox/drafts/{draft_id}", dependencies=[api])
+    def bot_mailbox_draft_delete(request: Request, bot_id: str, draft_id: str) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        mailbox = eng.agentmail.mailbox(user, bot_id)
+        if not mailbox or mailbox.get("status") != "active":
+            raise HTTPException(404, "This Bot has no active inbox.")
+        try:
+            eng.agentmail.delete_draft(mailbox, draft_id)
+        except Exception as exc:
+            raise HTTPException(502, str(exc) or "Could not discard this email draft.") from exc
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "bot_email_draft_discarded",
+            "target": str(draft_id)[:240], "details": json.dumps({"bot_id": bot_id, "inbox_id": mailbox.get("inbox_id")}, ensure_ascii=False),
+            "ip": request.client.host if request.client else "", "created_at": now()})
+        return {"ok": True}
+
+    @app.post("/api/agentmail/webhook/{mailbox_id}")
+    async def agentmail_webhook(request: Request, mailbox_id: str, background: BackgroundTasks) -> dict:
+        raw = await request.body()
+        if len(raw) > 1_000_000:
+            raise HTTPException(413, "Webhook payload is too large.")
+        headers = {str(k).lower(): str(v) for k, v in request.headers.items()}
+        if not eng.agentmail.verify_webhook(mailbox_id, raw, headers):
+            raise HTTPException(401, "Invalid webhook signature.")
+        try:
+            payload = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(400, "Webhook payload must be valid JSON.") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Webhook payload must be a JSON object.")
+        background.add_task(eng.agentmail.process_webhook, mailbox_id, payload)
+        return {"accepted": True}
 
     @app.get("/api/rules", dependencies=[api])
     def rules_list(request: Request, bot_id: str = "") -> list[dict]:
@@ -634,6 +818,152 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         running = [r for r in eng.turns.active() if r["thread_id"] == tid]
         return {"thread": th, "group": g, "items": eng.threads.display(tid, limit), "running": running,
                 "approvals": [a for a in eng.approvals.list("pending") if a["thread_id"] == tid]}
+
+    @app.get("/api/tasks", dependencies=[api])
+    def task_tray(request: Request, limit: int = 80, include_history: bool = True) -> dict:
+        """Unified background task tray backed by real agent turns.
+
+        The old Inbox task view only combined goals and routines.  That made a
+        running chat execution disappear as soon as the user left the thread.
+        This endpoint joins persisted turns with the live TurnManager state so
+        the mobile client can show work while the phone is closed and recover
+        failed/interrupted runs without exposing another user's Bot.
+        """
+        user = current_user(request)
+        lim = max(1, min(200, int(limit or 80)))
+        owned = {str(b["id"]): b for b in eng.bots.list(owner=user)}
+        live = {str(r.get("turn_id")): r for r in eng.turns.active()}
+        rows = eng.db.query(
+            "SELECT id,bot_id,thread_id,trigger,status,started_at,ended_at,steps,error,tainted,failure_code,recovery_action "
+            "FROM turns ORDER BY COALESCE(started_at,0) DESC LIMIT ?", (lim,)
+        )
+        out = []
+        for row in rows:
+            bot_id = str(row.get("bot_id") or "")
+            bot = owned.get(bot_id)
+            if not bot:
+                continue
+            tid = str(row.get("thread_id") or "")
+            thread = eng.threads.get(tid, owner=user)
+            if not thread:
+                continue
+            turn_id = str(row.get("id") or "")
+            current = live.get(turn_id) or {}
+            status = str(current.get("status") or row.get("status") or "unknown")
+            if not include_history and status not in ("queued", "running", "retrying", "waiting_approval", "waiting_screen"):
+                continue
+            error = str(row.get("error") or "")
+            # Turn opaque backend errors into an actionable state for the
+            # mobile task tray. The original error remains available for
+            # diagnostics; this classification is deliberately conservative.
+            failure_code = str(row.get("failure_code") or "")
+            recovery_action = str(row.get("recovery_action") or "")
+            err_l = error.lower()
+            if status == "waiting_approval":
+                failure_code, recovery_action = "approval_required", "approve"
+            elif failure_code and recovery_action:
+                # New turns store provider/tool failure categories at their
+                # source. Keep the string fallback below for older rows.
+                pass
+            elif "approval" in err_l and ("expired" in err_l or "timed out" in err_l):
+                failure_code, recovery_action = "approval_expired", "review_task"
+            elif any(x in err_l for x in ("captcha", "two-factor", "two factor", "verification code", "human verification")):
+                failure_code, recovery_action = "human_verification_required", "review_task"
+            elif "disabled by" in err_l or "disabled by admin" in err_l:
+                failure_code, recovery_action = "app_disabled", "contact_admin"
+            elif "routine" in err_l and "paused" in err_l:
+                failure_code, recovery_action = "routine_paused", "open_routines"
+            elif "oauth" in err_l or "token" in err_l or "credential" in err_l or "auth" in err_l:
+                failure_code, recovery_action = "auth_expired", "reconnect"
+            elif "connector" in err_l or "mcp" in err_l or ("plugin" in err_l and "not" in err_l):
+                failure_code, recovery_action = "connector_missing", "configure_connector"
+            elif any(x in err_l for x in ("no data", "no results", "empty source", "returned nothing")):
+                failure_code, recovery_action = "source_no_data", "inspect_source"
+            elif any(x in err_l for x in ("site changed", "page changed", "element not found", "selector not found")):
+                failure_code, recovery_action = "site_changed", "refresh_page"
+            elif any(x in err_l for x in ("rate limit", "too many requests", "http 429", "status 429")):
+                failure_code, recovery_action = "provider_rate_limited", "retry"
+            elif any(x in err_l for x in ("permission denied", "forbidden", "http 403", "status 403", "insufficient scope")):
+                failure_code, recovery_action = "permission_denied", "reconnect"
+            elif any(x in err_l for x in ("could not parse", "unsupported file", "file processing", "document extraction")):
+                failure_code, recovery_action = "file_processing_failed", "review_task"
+            elif any(x in err_l for x in ("budget exceeded", "budget limit", "token budget")):
+                failure_code, recovery_action = "run_budget_exhausted", "review_task"
+            elif any(x in err_l for x in ("provider unavailable", "upstream unavailable", "model service unavailable")):
+                failure_code, recovery_action = "provider_unavailable", "retry"
+            elif "partial" in err_l and status in ("error", "interrupted", "stopped"):
+                failure_code, recovery_action = "task_partial", "review_task"
+            elif "update available" in err_l or "computer update" in err_l:
+                failure_code, recovery_action = "computer_update_available", "update_computer"
+            elif "recovery required" in err_l or "computer needs recovery" in err_l:
+                failure_code, recovery_action = "computer_recovery_required", "recover_computer"
+            elif "computer" in err_l or "browser" in err_l or "cdp" in err_l or status == "waiting_screen":
+                failure_code, recovery_action = "computer_unreachable", "open_computer"
+            elif "timeout" in err_l or "timed out" in err_l:
+                failure_code, recovery_action = "browser_timeout", "retry"
+            elif "network" in err_l or "connection" in err_l or "offline" in err_l:
+                failure_code, recovery_action = "network_blocked", "retry"
+            elif status in ("error", "interrupted", "stopped", "limit"):
+                failure_code, recovery_action = "execution_failed", "retry"
+            else:
+                failure_code, recovery_action = "", ""
+            if status in ("error", "interrupted"):
+                next_action = "retry"
+            elif status in ("running", "queued", "retrying", "waiting_screen"):
+                next_action = "stop"
+            elif status == "waiting_approval":
+                next_action = "approve"
+            elif status in ("stopped", "skipped", "limit"):
+                next_action = "retry"
+            else:
+                next_action = "open"
+            out.append({
+                "id": turn_id, "turn_id": turn_id, "bot_id": bot_id, "bot_name": bot.get("name") or "Bot",
+                "thread_id": tid, "thread_title": thread.get("title") or "Conversation",
+                "trigger": row.get("trigger") or current.get("trigger") or "user", "status": status,
+                "steps": int(current.get("steps") or row.get("steps") or 0),
+                "started_at": row.get("started_at") or current.get("started") or 0,
+                "ended_at": row.get("ended_at") or 0, "error": error[:1000],
+                "tainted": bool(row.get("tainted")), "next_action": next_action,
+                "failure_code": failure_code, "recovery_action": recovery_action,
+                "live": turn_id in live,
+            })
+        return {"tasks": out, "active": sum(1 for x in out if x["live"]), "updated_at": time.time()}
+
+    @app.post("/api/tasks/{turn_id}/action", dependencies=[api])
+    def task_action(request: Request, turn_id: str, body: dict = Body(default={})) -> dict:
+        """Perform a real task-tray action: stop, retry, or reopen its chat."""
+        user = current_user(request)
+        row = eng.db.one("SELECT * FROM turns WHERE id=?", (str(turn_id),))
+        if not row or not eng.bots.get(str(row.get("bot_id") or ""), owner=user):
+            raise HTTPException(404, "No such task.")
+        action = str(body.get("action") or "").strip().lower()
+        tid = str(row.get("thread_id") or "")
+        if not eng.threads.get(tid, owner=user):
+            raise HTTPException(404, "The task conversation is no longer available.")
+        if action == "stop":
+            stopped = eng.turns.stop_thread(tid)
+            return {"ok": True, "action": "stop", "stopped": stopped, "thread_id": tid}
+        if action in ("retry", "recover"):
+            # Retry the last user message through the normal turn manager.  Do
+            # not duplicate a still-running task or bypass approval/tool rules.
+            msg = eng.db.one("SELECT content FROM messages WHERE thread_id=? AND author='user' AND role='user' ORDER BY id DESC LIMIT 1", (tid,))
+            if not msg:
+                raise HTTPException(409, "There is no user request to retry.")
+            blocks = jload(msg.get("content"), [])
+            text = " ".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+            if not text:
+                raise HTTPException(409, "The last request has no retryable text.")
+            # Add a fresh user turn so the normal agent loop has a clear new
+            # request to consume; the original message remains in history.
+            eng.threads.add(tid, "user", "user", text, kind="llm")
+            run = eng.turns.start(str(row.get("bot_id") or ""), tid, trigger="retry", task=None)
+            if not run:
+                raise HTTPException(409, "The Bot is paused, archived, or over its usage limit.")
+            return {"ok": True, "action": action, "turn_id": run.id, "thread_id": tid}
+        if action == "open":
+            return {"ok": True, "action": "open", "thread_id": tid, "bot_id": row.get("bot_id")}
+        raise HTTPException(400, "Supported task actions are stop, retry, recover, and open.")
 
     @app.put("/api/threads/{tid}", dependencies=[api])
     def thread_rename(request: Request, tid: str, body: dict = Body(...)) -> dict:
@@ -740,15 +1070,41 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         text = body.get("text", "")
         if notes:
             text = (text + "\n\n" if text.strip() else "") + "\n\n".join(notes)
-        out = eng.send_user_message(tid, text, paths_, parent_id=int(body.get("parent_id") or 0))
-        out["attachments"] = attachment_rows
+        # Reserve the client request ID before starting the turn. Previously the
+        # row was inserted only after send_user_message returned, so a timeout
+        # or double tap could pass the lookup twice and start two executions.
+        request_reserved = False
         if request_id:
             try:
                 eng.db.insert("message_requests", {"request_id": request_id, "owner": owner, "thread_id": tid,
-                                                    "response": json.dumps(out, ensure_ascii=False), "created_at": time.time()})
+                                                    "response": json.dumps({"status": "in_progress", "request_id": request_id}),
+                                                    "created_at": time.time()})
+                request_reserved = True
             except Exception:
-                # Another retry may have won the race.  The original turn is
-                # already running, so returning its result is still safe.
+                previous = eng.db.one("SELECT response FROM message_requests WHERE request_id=? AND owner=? AND thread_id=?",
+                                      (request_id, owner, tid))
+                if previous:
+                    try:
+                        cached = json.loads(previous.get("response") or "{}")
+                    except (TypeError, ValueError):
+                        cached = {}
+                    if cached.get("status") == "in_progress":
+                        return {"ok": True, "deduplicated": True, "in_progress": True, "request_id": request_id}
+                    return cached
+        try:
+            out = eng.send_user_message(tid, text, paths_, parent_id=int(body.get("parent_id") or 0))
+        except Exception:
+            if request_reserved:
+                eng.db.execute("DELETE FROM message_requests WHERE request_id=? AND owner=? AND thread_id=?",
+                               (request_id, owner, tid))
+            raise
+        out["attachments"] = attachment_rows
+        if request_id and request_reserved:
+            try:
+                eng.db.update("message_requests", request_id, {"response": json.dumps(out, ensure_ascii=False)}, key="request_id")
+            except Exception:
+                # The turn is already running/complete; a later retry will still
+                # be protected by the request reservation if the update races.
                 pass
         return out
 
@@ -1052,9 +1408,22 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if bot_id and not eng.bots.get(bot_id, owner=user):
             raise HTTPException(404, "No such Bot.")
         owned = {b["id"] for b in eng.bots.list(owner=user)}
-        return [a for a in eng.approvals.list(None if status == "all" else status, bot_id,
+        rows = [a for a in eng.approvals.list(None if status == "all" else status, bot_id,
                                                max(1, min(limit, 200)))
                 if str(a.get("bot_id", "")) in owned]
+        try:
+            timeout = float(eng.settings.get("approval.timeout_seconds", 0) or 0)
+        except Exception:
+            timeout = 0.0
+        if timeout > 0:
+            now_ts = time.time()
+            for a in rows:
+                if str(a.get("status") or "") == "pending":
+                    ca = float(a.get("created_at") or 0)
+                    if ca and now_ts > ca + timeout:
+                        a["expired_hint"] = True
+                    a["expires_at"] = (ca + timeout) if ca else None
+        return rows
 
     @app.post("/api/approvals/{aid}/decide", dependencies=[api])
     def approvals_decide(request: Request, aid: str, body: dict = Body(...)) -> dict:
@@ -1101,10 +1470,13 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     # The ZerotheBot Android app runs an AccessibilityService poller that calls
     # /api/device/pull, executes the job on the phone and posts the result back.
     @app.get("/api/device/pull", dependencies=[api])
-    def device_pull(device: str = "phone") -> dict:
+    def device_pull(request: Request, device: str = "phone") -> dict:
+        owner = current_user(request)
+        device = re.sub(r"[^A-Za-z0-9_.-]", "_", str(device or "phone"))[:80] or "phone"
+        device_key = owner + "::" + device
         for _ in range(5):
-            row = eng.db.one("SELECT * FROM device_jobs WHERE device=? AND status='pending' "
-                             "ORDER BY created_at LIMIT 1", (device,))
+            row = eng.db.one("SELECT * FROM device_jobs WHERE owner=? AND device=? AND status='pending' "
+                             "ORDER BY created_at LIMIT 1", (owner, device_key))
             if not row:
                 return {"job": None}
             eng.db.execute("UPDATE device_jobs SET status='claimed', claimed_at=? WHERE id=? AND status='pending'",
@@ -1119,19 +1491,26 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return {"job": None}
 
     @app.post("/api/device/done", dependencies=[api])
-    def device_done(body: dict = Body(...)) -> dict:
+    def device_done(request: Request, body: dict = Body(...)) -> dict:
+        owner = current_user(request)
         jid = (body.get("id") or "").strip()
         if not jid:
             raise HTTPException(400, "id is required.")
         failed = bool(body.get("error")) or body.get("ok") is False
         result = str(body.get("result") or body.get("error") or "")[:8000]
-        eng.db.execute("UPDATE device_jobs SET status=?, result=?, done_at=? WHERE id=?",
-                       ("error" if failed else "done", result, time.time(), jid))
+        job = eng.db.one("SELECT id FROM device_jobs WHERE id=? AND owner=? AND status='claimed'", (jid, owner))
+        if not job:
+            raise HTTPException(404, "No active device job belongs to this account.")
+        eng.db.execute("UPDATE device_jobs SET status=?, result=?, done_at=? WHERE id=? AND owner=? AND status='claimed'",
+                       ("error" if failed else "done", result, time.time(), jid, owner))
         return {"ok": True}
 
     @app.post("/api/device/ping", dependencies=[api])
-    def device_ping(body: dict = Body(default={})) -> dict:
+    def device_ping(request: Request, body: dict = Body(default={})) -> dict:
+        owner = current_user(request)
         dev = (body.get("device") or "phone").strip() or "phone"
+        dev = re.sub(r"[^A-Za-z0-9_.-]", "_", dev)[:80] or "phone"
+        device_key = owner + "::" + dev
         info = body.get("info") or {}
         try:
             payload = json.dumps(info)[:4000]
@@ -1139,33 +1518,55 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             payload = "{}"
         eng.db.execute("INSERT INTO devices(id, last_seen, info) VALUES(?,?,?) "
                        "ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen, info=excluded.info",
-                       (dev, time.time(), payload))
+                       (device_key, time.time(), payload))
         return {"ok": True}
 
     @app.get("/api/device/status", dependencies=[api])
-    def device_status() -> dict:
-        row = eng.db.one("SELECT id, last_seen, info FROM devices WHERE id='phone'")
-        pending = eng.db.scalar("SELECT COUNT(*) FROM device_jobs WHERE status='pending'", (), 0) or 0
+    def device_status(request: Request) -> dict:
+        owner = current_user(request)
+        device_key = owner + "::phone"
+        row = eng.db.one("SELECT id, last_seen, info FROM devices WHERE id=?", (device_key,))
+        pending = eng.db.scalar("SELECT COUNT(*) FROM device_jobs WHERE owner=? AND device=? AND status='pending'", (owner, device_key), 0) or 0
         last = (row or {}).get("last_seen") or 0
+        policy_row = eng.db.one("SELECT policy FROM device_policies WHERE owner=? AND device='phone'", (owner,)) or {}
         return {"connected": bool(last and (time.time() - last) < 120), "last_seen": last,
-                "pending": int(pending), "info": (row or {}).get("info") or "{}"}
+                "pending": int(pending), "info": (row or {}).get("info") or "{}",
+                "policy": str(policy_row.get("policy") or "ask")}
+
+    @app.put("/api/device/policy", dependencies=[api])
+    def device_policy_set(request: Request, body: dict = Body(...)) -> dict:
+        owner = current_user(request)
+        policy = str(body.get("policy") or "ask").lower()
+        if policy not in ("ask", "always", "never"):
+            raise HTTPException(400, "Device policy must be ask, always, or never.")
+        eng.db.execute("INSERT INTO device_policies(owner,device,policy,updated_at) VALUES(?,?,?,?) "
+                       "ON CONFLICT(owner,device) DO UPDATE SET policy=excluded.policy,updated_at=excluded.updated_at",
+                       (owner, "phone", policy, time.time()))
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "phone_device_policy_changed",
+                                      "target": "phone", "details": json.dumps({"policy": policy}),
+                                      "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                      "created_at": time.time()})
+        return {"ok": True, "policy": policy}
 
     @app.post("/api/device/jobs", dependencies=[api])
-    def device_enqueue(body: dict = Body(...)) -> dict:
+    def device_enqueue(request: Request, body: dict = Body(...)) -> dict:
         """Queue a phone action from the app itself (Device Bridge test card)."""
+        owner = current_user(request)
         cmd = (body.get("cmd") or "").strip()
         if cmd not in ("open_app", "tap", "tap_text", "ui", "text", "key"):
             raise HTTPException(400, "Unknown command. Use open_app, tap, tap_text, ui, text or key.")
         jid = str(int(time.time() * 1000)) + os.urandom(3).hex()
-        eng.db.insert("device_jobs", {"id": jid, "device": (body.get("device") or "phone").strip() or "phone",
+        dev = re.sub(r"[^A-Za-z0-9_.-]", "_", str(body.get("device") or "phone"))[:80] or "phone"
+        eng.db.insert("device_jobs", {"id": jid, "owner": owner, "device": owner + "::" + dev,
                                       "bot_id": "", "thread_id": "", "turn_id": "", "cmd": cmd,
                                       "args": json.dumps(body.get("args") or {}), "created_at": time.time()})
         return {"id": jid}
 
     @app.delete("/api/device/jobs", dependencies=[api])
-    def device_clear() -> dict:
+    def device_clear(request: Request) -> dict:
+        owner = current_user(request)
         eng.db.execute("UPDATE device_jobs SET status='error', result='cancelled', done_at=? "
-                       "WHERE status IN ('pending','claimed')", (time.time(),))
+                       "WHERE owner=? AND status IN ('pending','claimed')", (time.time(), owner))
         return {"ok": True}
 
     # --------------------------------------------------------------- memory
@@ -1216,15 +1617,29 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     # -------------------------------------------------- handoffs / followups
     @app.get("/api/handoffs", dependencies=[api])
-    def handoffs_list(status: str = "open", bot_id: str | None = None) -> list[dict]:
-        return eng.messaging.list_handoffs(bot_id, None if status == "all" else status)
+    def handoffs_list(request: Request, status: str = "open", bot_id: str | None = None) -> list[dict]:
+        user = current_user(request)
+        owned = {str(b["id"]) for b in eng.bots.list(owner=user)}
+        if bot_id and bot_id not in owned:
+            raise HTTPException(404, "No such Bot.")
+        rows = eng.messaging.list_handoffs(bot_id, None if status == "all" else status)
+        return [h for h in rows if str(h.get("from_bot") or "") in owned or str(h.get("to_bot") or "") in owned]
 
     @app.post("/api/handoffs", dependencies=[api])
-    def handoffs_create(body: dict = Body(...)) -> dict:
-        return eng.messaging.create_handoff("user", body["to_bot"], body["title"], body.get("brief", ""))
+    def handoffs_create(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        to_bot = eng.bots.get(str(body.get("to_bot") or ""), owner=user)
+        if not to_bot:
+            raise HTTPException(404, "No such Bot.")
+        return eng.messaging.create_handoff("user", to_bot["id"], body["title"], body.get("brief", ""))
 
     @app.put("/api/handoffs/{hid}", dependencies=[api])
-    def handoffs_update(hid: str, body: dict = Body(...)) -> dict:
+    def handoffs_update(request: Request, hid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        h = eng.messaging.get_handoff(hid)
+        owned = {str(b["id"]) for b in eng.bots.list(owner=user)}
+        if not h or not ({str(h.get("from_bot") or ""), str(h.get("to_bot") or "")} & owned):
+            raise HTTPException(404, "No such handoff.")
         return eng.messaging.update_handoff(hid, "user", body["status"], body.get("note", ""))
 
     @app.get("/api/followups", dependencies=[api])
@@ -1321,6 +1736,129 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             raise ValueError("action must be start or handback")
         return {"active": comp.takeover_active(bot_id)}
 
+    @app.post("/api/bots/{bot_id}/computer", dependencies=[api])
+    def bot_computer(request: Request, bot_id: str, body: dict = Body(default={})) -> dict:
+        """Open this Bot's persistent browser on the VM desktop.
+
+        Unlike /screen.jpg this returns the actual InstaBox desktop stream. The
+        browser profile and cookies stay on the VM; takeover only changes who
+        is allowed to drive the same visible session.
+        """
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        action = str(body.get("action") or "open").lower()
+        if action not in ("open", "reconnect", "close"):
+            raise HTTPException(400, "Action must be open, reconnect, or close.")
+        if action == "close":
+            if eng.computer.takeover_active(bot_id):
+                eng.computer.takeover_end(bot_id)
+            # Per-Bot desktops are independent X11/noVNC stacks. Dropping the
+            # screen releases its Chromium, CDP, VNC and published web port.
+            try:
+                eng.computer.browser.drop_screen(bot_id)
+            except Exception:
+                pass
+            return {"ok": True, "closed": True}
+        previous_url = ""
+        try:
+            previous_url = str((eng.computer.browser.status().get(bot_id) or {}).get("url") or "")
+        except Exception:
+            pass
+        try:
+            runtime = eng.computer.browser.displays.ensure(bot_id, host_mod.public_url())
+            scr = eng.computer.browser.screen(bot_id, owner=user)
+            eng.computer.browser.call(scr.ensure_page, timeout=45)
+            if previous_url and previous_url not in ("about:blank", ""):
+                try: eng.computer.browser.call(scr.goto, previous_url, timeout=45)
+                except Exception: pass
+            if body.get("takeover", True) and not eng.computer.takeover_active(bot_id):
+                eng.computer.takeover_begin(bot_id, "You are in control of the Bot's computer")
+            return {"ok": True, "url": runtime.viewer_url, "bot_id": bot_id, "visible": True,
+                    "display": runtime.display, "cdp_port": runtime.cdp_port}
+        except Exception as e:
+            raise HTTPException(400, f"Could not open the Bot computer: {e}") from e
+
+    @app.get("/api/bots/{bot_id}/computer/status", dependencies=[api])
+    def bot_computer_status(request: Request, bot_id: str) -> dict:
+        user = current_user(request)
+        bot = eng.bots.get(bot_id, owner=user)
+        if not bot:
+            raise HTTPException(404, "No such Bot.")
+        runtime = eng.computer.browser.displays.runtime(bot_id)
+        run_state = "stopped"
+        if runtime:
+            alive = all(p.poll() is None for p in runtime.processes)
+            if not alive:
+                run_state = "unreachable"
+            else:
+                # Verify actual services, not just their process handles. A
+                # hung VNC/websockify process must not be presented as ready.
+                listeners = {}
+                for name, port in (("desktop", runtime.web_port), ("vnc", runtime.vnc_port)):
+                    sock = socket.socket(); sock.settimeout(0.4)
+                    try:
+                        sock.connect(("127.0.0.1", int(port))); listeners[name] = True
+                    except OSError:
+                        listeners[name] = False
+                    finally:
+                        sock.close()
+                run_state = "ready" if all(listeners.values()) else "reconnecting"
+        browser_state = (eng.computer.browser.status().get(bot_id) or {})
+        if run_state == "ready" and browser_state and browser_state.get("open") is False and browser_state.get("computer", {}).get("state") == "ready":
+            run_state = "reconnecting"
+        return {"bot_id": bot_id, "state": run_state, "display": runtime.display if runtime else None,
+                "url": runtime.viewer_url if runtime else "", "page_url": str(browser_state.get("url") or ""),
+                "services": {"desktop": bool(runtime and run_state in ("ready", "reconnecting")),
+                             "browser": bool(browser_state.get("open")), "takeover": bool(browser_state.get("takeover"))},
+                "recovery_actions": (["retry", "reopen"] if run_state in ("unreachable", "reconnecting") else
+                                     ["reopen", "close"] if run_state == "ready" else ["retry", "reopen"])}
+
+    @app.post("/api/bots/{bot_id}/computer/recover", dependencies=[api])
+    def bot_computer_recover(request: Request, bot_id: str, body: dict = Body(default={})) -> dict:
+        """Recover only this Bot's hosted desktop while preserving its browser profile."""
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        action = str(body.get("action") or "retry").lower()
+        if action not in ("retry", "reopen"):
+            raise HTTPException(400, "Recovery action must be retry or reopen.")
+        previous_url = ""
+        try:
+            previous_url = str((eng.computer.browser.status().get(bot_id) or {}).get("url") or "")
+        except Exception:
+            pass
+        try:
+            if action == "reopen":
+                # Restart only this Bot's browser and desktop. Its profile is
+                # persistent, so cookies/files remain and other Bot desktops
+                # are untouched.
+                if eng.computer.takeover_active(bot_id):
+                    eng.computer.takeover_end(bot_id)
+                eng.computer.browser.drop_screen(bot_id)
+            runtime = eng.computer.browser.displays.ensure(bot_id, host_mod.public_url())
+            screen = eng.computer.browser.screen(bot_id, owner=user)
+            eng.computer.browser.call(screen.ensure_page, timeout=45)
+            if previous_url and previous_url not in ("about:blank", ""):
+                eng.computer.browser.call(screen.goto, previous_url, timeout=45)
+            return {"ok": True, "state": "recovered", "action": action, "bot_id": bot_id, "url": runtime.viewer_url,
+                    "display": runtime.display, "preserved_page": bool(previous_url), "profile_preserved": True}
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(503, f"This Bot's computer still needs recovery: {type(exc).__name__}.") from exc
+
+    @app.post("/api/bots/{bot_id}/computer/refresh", dependencies=[api])
+    def bot_computer_refresh(request: Request, bot_id: str) -> dict:
+        """Refresh only this Bot's current page, keeping its independent desktop alive."""
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        try:
+            screen = eng.computer.browser.screen(bot_id, owner=user)
+            result = eng.computer.browser.call(screen.reload, timeout=40)
+            return {"ok": True, "url": str(result.get("url") or "") if isinstance(result, dict) else ""}
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(503, "This Bot's page could not be refreshed. Recover its computer and retry.") from exc
+
     @app.post("/api/bots/{bot_id}/record", dependencies=[api])
     def record(bot_id: str, body: dict = Body(...)) -> dict:
         comp = eng.computer
@@ -1342,19 +1880,28 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         raise ValueError("action must be start, note, pause or stop")
 
     @app.get("/api/recordings", dependencies=[api])
-    def recordings(bot_id: str | None = None) -> list[dict]:
-        return eng.computer.recordings(bot_id)
+    def recordings(request: Request, bot_id: str | None = None) -> list[dict]:
+        user = current_user(request)
+        owned = {str(b["id"]) for b in eng.bots.list(owner=user)}
+        if bot_id and str(bot_id) not in owned:
+            raise HTTPException(404, "No such Bot.")
+        return [r for r in eng.computer.recordings(bot_id) if str(r.get("bot_id") or "") in owned]
 
     @app.post("/api/recordings/{rid}/draft_skill", dependencies=[api])
-    def draft_skill(rid: str, body: dict = Body(default={})) -> dict:
+    def draft_skill(request: Request, rid: str, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
         rec = eng.computer.recording(rid)
-        bot = eng.bots.get(rec["bot_id"]) if rec else None
+        bot = eng.bots.get(rec["bot_id"], owner=user) if rec else None
         if not rec or not bot:
             raise ValueError("Unknown recording.")
         return skills_mod.draft_from_recording(eng, bot, rec, body.get("name"))
 
     @app.delete("/api/recordings/{rid}", dependencies=[api])
-    def recording_delete(rid: str) -> dict:
+    def recording_delete(request: Request, rid: str) -> dict:
+        user = current_user(request)
+        rec = eng.computer.recording(rid)
+        if not rec or not eng.bots.get(str(rec.get("bot_id") or ""), owner=user):
+            raise HTTPException(404, "No such recording.")
         eng.db.execute("DELETE FROM recordings WHERE id=?", (rid,))
         return {"ok": True}
 
@@ -1518,12 +2065,20 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         user = current_user(request)
         if not eng.bots.get(str(body.get("bot_id", "")), owner=user):
             raise HTTPException(404, "No such Bot.")
-        return eng.routines.create(body["bot_id"], body.get("name", "Routine"), body["cron"], body.get("skill", ""), body.get("prompt", ""),
+        cron = str(body.get("cron") or body.get("schedule") or "").strip()
+        if not cron:
+            raise HTTPException(400, "cron is required.")
+        return eng.routines.create(body["bot_id"], body.get("name", "Routine"), cron, body.get("skill", ""), body.get("prompt", ""),
                                    bool(body.get("enabled", True)), bool(body.get("dry_run", False)), body.get("notify", "always"),
                                    bool(body.get("catch_up", False)),
                                    ceiling_items=int(body.get("ceiling_items") or 0),
                                    anomaly_pct=int(body.get("anomaly_pct") or 0),
-                                   kill_condition=str(body.get("kill_condition") or ""))
+                                   kill_condition=str(body.get("kill_condition") or ""),
+                                   timezone=str(body.get("timezone") or ""),
+                                   source_connectors=body.get("source_connectors") or body.get("sources") or [],
+                                   approval_boundary=str(body.get("approval_boundary") or "ask_for_writes"),
+                                   no_data_policy=str(body.get("no_data_policy") or "report"),
+                                   stale_after_minutes=int(body.get("stale_after_minutes") or 0))
 
     @app.put("/api/routines/{rid}", dependencies=[api])
     def routines_update(request: Request, rid: str, body: dict = Body(...)) -> dict:
@@ -1551,6 +2106,40 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         eng.routines.run_now(rid)
         return {"ok": True}
 
+    @app.post("/api/routines/{rid}/test", dependencies=[api])
+    def routines_test(request: Request, rid: str) -> dict:
+        """Run a safe dry-run without changing the routine's saved schedule."""
+        row = eng.routines.get(rid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such routine.")
+        eng.routines.run_now(rid, test=True)
+        return {"ok": True, "test": True, "routine_id": rid}
+
+    @app.get("/api/routines/{rid}/preflight", dependencies=[api])
+    def routines_preflight(request: Request, rid: str) -> dict:
+        row = eng.routines.get(rid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such routine.")
+        try:
+            return eng.routines.preflight(rid)
+        except Exception as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.post("/api/routines/{rid}/pause", dependencies=[api])
+    def routines_pause(request: Request, rid: str, body: dict = Body(default={})) -> dict:
+        row = eng.routines.get(rid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such routine.")
+        reason = str(body.get("reason") or "Paused by user")
+        return eng.routines.pause(rid, reason=reason)
+
+    @app.post("/api/routines/{rid}/resume", dependencies=[api])
+    def routines_resume(request: Request, rid: str) -> dict:
+        row = eng.routines.get(rid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such routine.")
+        return eng.routines.resume(rid)
+
     @app.get("/api/routine_runs", dependencies=[api])
     def routine_runs(request: Request, routine_id: str | None = None, bot_id: str | None = None, limit: int = 50) -> list[dict]:
         user = current_user(request)
@@ -1565,24 +2154,44 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     # ------------------------------------------------------ event triggers
     @app.get("/api/triggers", dependencies=[api])
-    def triggers_list(bot_id: str | None = None) -> list[dict]:
-        return eng.triggers.list(bot_id)
+    def triggers_list(request: Request, bot_id: str | None = None) -> list[dict]:
+        user = current_user(request)
+        owned = {b["id"] for b in eng.bots.list(owner=user)}
+        if bot_id and bot_id not in owned:
+            raise HTTPException(404, "No such Bot.")
+        return [t for t in eng.triggers.list(bot_id) if t.get("bot_id") in owned]
 
     @app.post("/api/triggers", dependencies=[api])
-    def triggers_create(body: dict = Body(...)) -> dict:
-        return eng.triggers.create(body["bot_id"], body.get("name", "Trigger"), body.get("prompt", ""),
+    def triggers_create(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        bot_id = str(body.get("bot_id") or "")
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        return eng.triggers.create(bot_id, body.get("name", "Trigger"), body.get("prompt", ""),
                                    bool(body.get("enabled", True)))
 
     @app.put("/api/triggers/{tid}", dependencies=[api])
-    def triggers_update(tid: str, body: dict = Body(...)) -> dict:
+    def triggers_update(request: Request, tid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        row = eng.triggers.get(tid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=user):
+            raise HTTPException(404, "No such trigger.")
+        if "bot_id" in body and not eng.bots.get(str(body["bot_id"]), owner=user):
+            raise HTTPException(404, "No such Bot.")
         return eng.triggers.update(tid, **body)
 
     @app.post("/api/triggers/{tid}/rotate", dependencies=[api])
-    def triggers_rotate(tid: str) -> dict:
+    def triggers_rotate(request: Request, tid: str) -> dict:
+        row = eng.triggers.get(tid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such trigger.")
         return eng.triggers.rotate(tid)
 
     @app.delete("/api/triggers/{tid}", dependencies=[api])
-    def triggers_delete(tid: str) -> dict:
+    def triggers_delete(request: Request, tid: str) -> dict:
+        row = eng.triggers.get(tid)
+        if not row or not eng.bots.get(row.get("bot_id", ""), owner=current_user(request)):
+            raise HTTPException(404, "No such trigger.")
         eng.triggers.delete(tid)
         return {"ok": True}
 
@@ -1601,6 +2210,24 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         except Exception:  # noqa: BLE001
             payload = {}
         return eng.triggers.fire(token, payload)
+
+    @app.get("/api/connectors/health", dependencies=[api])
+    def connectors_health(request: Request) -> dict:
+        """Return connector/session health without exposing tokens or cookies."""
+        ws = eng.computer.workspace
+        runtime_db = Path(ws) / ".zerothebot" / "connectors" / "runtime.sqlite3"
+        out = {"sessions": {}, "providers": {}, "browser": eng.computer.status().get("browser", {})}
+        if runtime_db.exists():
+            import sqlite3
+            try:
+                c = sqlite3.connect(str(runtime_db)); c.row_factory = sqlite3.Row
+                out["sessions"] = {r["connector"]: {"state": r["state"], "last_seen": r["last_seen"], "last_error": r["last_error"]}
+                                    for r in c.execute("SELECT connector,state,last_seen,last_error FROM connector_sessions")}
+                out["providers"] = {r["connector"]: dict(r) for r in c.execute("SELECT connector,state,latency_ms,successes,failures,result_count,last_success,last_error FROM connector_health")}
+                c.close()
+            except Exception:
+                pass
+        return out
 
     # ------------------------------------------------------ plugins and MCP
     @app.get("/api/plugins", dependencies=[api])
@@ -1638,6 +2265,44 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         # /auth/google-app/cb. One callback, one console entry, no extra setup.
         path = "/auth/google-app/cb" if provider == "google" else "/oauth/callback"
         return {"url": eng.plugins.begin_oauth(pid, _pub_origin(request) + path, mobile=bool(mobile), owner=current_user(request))}
+
+    @app.post("/api/plugins/{pid}/accounts/start", dependencies=[api])
+    def plugins_account_start(pid: str, request: Request, body: dict = Body(...), mobile: int = 0) -> dict:
+        user = current_user(request)
+        d = eng.plugins.defs.get(pid)
+        if not d or not d.oauth:
+            raise HTTPException(400, "This connector does not support multiple OAuth accounts.")
+        label = str(body.get("label") or "").strip()[:40]
+        if not label:
+            raise HTTPException(400, "Give this account a short label, such as work or personal.")
+        info = eng.plugins.info(pid, owner=user)
+        default_present = info.get("lifecycle_state") in ("connected", "expired")
+        account_count = len(info.get("accounts") or []) + int(default_present)
+        if account_count >= int(info.get("account_limit") or 1):
+            raise HTTPException(409, f"{info.get('name') or pid} allows up to {info.get('account_limit')} connected account(s) in this app.")
+        if eng.db.one("SELECT account_id FROM connector_accounts WHERE owner=? AND connector=? AND lower(label)=lower(?)", (user, pid, label)):
+            raise HTTPException(409, "That account label is already in use for this connector.")
+        account_id = new_id(12)
+        eng.db.insert("connector_accounts", {"owner": user, "connector": pid, "account_id": account_id,
+                                              "label": label, "status": "connecting", "created_at": time.time(),
+                                              "updated_at": time.time()})
+        provider = (d.oauth or {}).get("provider")
+        path = "/auth/google-app/cb" if provider == "google" else "/oauth/callback"
+        scoped_owner = f"{user}::acct::{account_id}"
+        try:
+            url = eng.plugins.begin_oauth(pid, _pub_origin(request) + path, mobile=bool(mobile), owner=scoped_owner)
+            return {"account": {"id": account_id, "label": label, "status": "connecting"}, "url": url}
+        except Exception:
+            eng.db.execute("DELETE FROM connector_accounts WHERE owner=? AND connector=? AND account_id=?", (user, pid, account_id))
+            raise
+
+    @app.delete("/api/plugins/{pid}/accounts/{account_id}", dependencies=[api])
+    def plugins_account_remove(pid: str, account_id: str, request: Request) -> dict:
+        try:
+            eng.plugins.remove_account(pid, current_user(request), account_id)
+            return {"ok": True}
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.post("/api/plugins/{pid}/disconnect", dependencies=[api])
     def plugins_disconnect(pid: str, request: Request) -> dict:
@@ -2034,7 +2699,12 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     # ---------------------------------------------------------------- live connectors
     def _live_index():
         seed = paths.resource_root() / "rn-app" / "src" / "connectorLive.packed.json"
-        return connectors_mod.LiveIndex(paths.data_dir() / "connectorLive.json", seed)
+        try:
+            catalog = connectors_mod.load_catalog(paths.resource_root())
+        except (OSError, ValueError):
+            catalog = {}
+        return connectors_mod.LiveIndex(paths.data_dir() / "connectorLive.json", seed,
+                                        catalog=catalog)
 
     @app.get("/api/connectors/live", dependencies=[api])
     def connectors_live(status: str = "", kind: str = "", limit: int = 5000) -> dict:
@@ -2074,6 +2744,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         result = connectors_mod.classify(url, entry.get("name") or cid, [str(entry.get("sourceUrl") or "")])
         saved = idx.put(kind, cid, {
             "status": result["status"], "auth_method": result.get("auth_method", ""),
+            "oauth_metadata": result.get("oauth_metadata") or {},
             "endpoint": url, "transport": "streamable-http",
             "tools": result.get("tools", 0), "reason": result.get("reason", ""),
             "source": "verify", "checked_at": int(time.time()),
@@ -2096,6 +2767,16 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         entry = connectors_mod.find_entry(cat, kind, cid)
         if not entry:
             raise HTTPException(404, "Unknown catalogue entry.")
+        # A stale seed index may say "needs_credentials" even though the
+        # provider now advertises RFC 9728 protected-resource metadata. Probe
+        # once before falling back to a static header so users get redirect
+        # OAuth whenever the provider supports it.
+        if live.get("status") == "needs_credentials" and live.get("endpoint") and not body.get("headers"):
+            discovered = connectors_mod.probe(str(live.get("endpoint")))
+            metadata = discovered.get("oauth_metadata") or {}
+            if metadata:
+                live = {**live, "status": "needs_auth", "auth_method": "oauth", "oauth_metadata": metadata}
+                live = idx.put(kind, cid, live)
         spec = connectors_mod.connect_spec(entry, live)
         supplied_headers = body.get("headers") or {}
         if live.get("status") == "needs_credentials":
@@ -2126,7 +2807,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         out = {"server": saved, "auth_required": spec["auth_mode"] == "oauth"}
         if out["auth_required"]:
             try:
-                out["auth"] = eng.mcp.begin_auth(saved["id"], _pub_origin(request) + f"/api/mcp/{quote(saved['id'], safe='')}/oauth/callback")
+                out["auth"] = eng.mcp.begin_auth(saved["id"], _pub_origin(request) + "/api/mcp/oauth/callback")
             except Exception as exc:  # noqa: BLE001
                 out["auth_error"] = str(exc)
         return out
@@ -2171,6 +2852,47 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return {"added": added, "skipped": skipped, "failed": failed,
                 "remaining_ready": sum(1 for v in idx.data["entries"].values() if v.get("status") == "ready")}
 
+    @app.get("/api/plugins/skillpacks", dependencies=[api])
+    def plugin_skillpacks() -> dict:
+        """Plugins that ship installable skill packs, with their install state."""
+        cat = connectors_mod.load_catalog(paths.resource_root())
+        rows = []
+        for e in cat.get("plugins") or []:
+            count = int(e.get("skillCount") or 0)
+            if not count:
+                continue
+            pid = str(e.get("id") or "")
+            if not pid:
+                continue
+            rows.append({
+                "id": pid,
+                "name": e.get("name") or e.get("displayName") or pid,
+                "website": e.get("website") or "",
+                "endpoint": str((e.get("registry") or {}).get("endpoint") or ""),
+                "oauth": bool((e.get("registry") or {}).get("oauth")),
+                "skills": e.get("skills") or [],
+                "staged": skillpacks_mod.is_staged(pid),
+                "installed": skillpacks_mod.installed(eng, pid),
+            })
+        return {
+            "plugins": rows,
+            "available": sum(1 for r in rows if r["staged"]),
+            "installed_plugins": sum(1 for r in rows if r["installed"]),
+            "installed_skills": sum(len(r["installed"]) for r in rows),
+        }
+
+    @app.post("/api/plugins/{pid}/install-skills", dependencies=[api])
+    def plugin_install_skills(pid: str) -> dict:
+        res = skillpacks_mod.install(eng, pid)
+        if not res.get("ok"):
+            raise HTTPException(400, res.get("error") or "Install failed.")
+        return res
+
+    @app.post("/api/plugins/skills/install-all", dependencies=[api])
+    def plugin_install_all_skills(body: dict = Body(default={})) -> dict:
+        ids = [str(x) for x in (body.get("ids") or []) if str(x or "").strip()] or None
+        return skillpacks_mod.install_all(eng, ids)
+
     @app.post("/api/mcp", dependencies=[api])
     def mcp_save(request: Request, body: dict = Body(...)) -> dict:
         user = current_user(request)
@@ -2183,7 +2905,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         if not row:
             raise HTTPException(404, "Unknown MCP server.")
         owner = str(row["owner"] or "")
-        if owner and owner != user and not (user and auth_mod.is_admin(user)):
+        if owner != user and not (user and auth_mod.is_admin(user)):
             raise HTTPException(403, "This MCP server belongs to another account.")
 
     @app.delete("/api/mcp/{sid}", dependencies=[api])
@@ -2200,15 +2922,237 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         eng.mcp.restart(sid)
         return {"ok": True}
 
+    @app.post("/api/mcp/{sid}/apps/call", dependencies=[api])
+    def mcp_app_call(request: Request, sid: str, body: dict = Body(...)) -> dict:
+        """Execute an MCP App initiated tool call after an explicit user confirmation."""
+        user = current_user(request)
+        _mcp_owned(sid, user)
+        bot_id = str(body.get("bot_id") or "")
+        bot = eng.bots.get(bot_id, owner=user)
+        if not bot:
+            raise HTTPException(404, "No such Bot.")
+        cfg = eng.db.one("SELECT name,enabled FROM mcp_servers WHERE id=?", (sid,)) or {}
+        if not cfg.get("enabled") or f"mcp:{cfg.get('name', '')}" not in set(bot.get("grants") or []):
+            raise HTTPException(403, "This Bot has not been granted this MCP connector.")
+        tool_name = str(body.get("name") or "").strip()
+        args = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
+        if not tool_name or len(tool_name) > 200 or len(json.dumps(args, ensure_ascii=False, default=str)) > 32000:
+            raise HTTPException(400, "Invalid MCP App tool request.")
+        if body.get("confirmed") is not True:
+            raise HTTPException(428, "Confirm this action in the app before continuing.")
+        conn = eng.mcp.conns.get(sid)
+        if not conn or conn.status != "connected":
+            raise HTTPException(503, "The MCP connector is offline. Reconnect it and try again.")
+        getv = lambda obj, key, default=None: (obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default))
+        registered = next((t for t in conn.tools if str(getv(t, "name", "")) == tool_name), None)
+        if registered is None:
+            raise HTTPException(404, "The MCP server does not expose this tool.")
+        meta = getv(registered, "_meta", {}) or getv(registered, "meta", {}) or {}
+        ui_meta = getv(meta, "ui", {}) or {}
+        visibility = getv(ui_meta, "visibility", ["model", "app"])
+        if "app" not in (visibility if isinstance(visibility, (list, tuple, set)) else []):
+            raise HTTPException(403, "This tool is not exposed to the interactive app.")
+        eng.db.insert("audit_logs", {
+            "id": new_id(16), "owner": user, "action": "mcp_app_tool_call",
+            "target": f"{cfg.get('name', 'MCP')}.{tool_name}"[:240],
+            "details": json.dumps({"bot_id": bot_id, "connector": cfg.get("name", ""),
+                                   "tool": tool_name, "argument_keys": sorted(str(k)[:80] for k in args)[:60]}, ensure_ascii=False),
+            "ip": str(getattr(request.client, "host", "") if request.client else "")[:80], "created_at": time.time(),
+        })
+        try:
+            result = conn.call(tool_name, args)
+            content = []
+            for part in (getv(result, "content", []) or []):
+                if getv(part, "type", "") == "text":
+                    content.append({"type": "text", "text": str(getv(part, "text", ""))[:12000]})
+                elif getv(part, "type", "") == "image":
+                    image_data = str(getv(part, "data", "") or "")
+                    mime = str(getv(part, "mimeType", getv(part, "mime_type", "image/png")) or "image/png")[:100]
+                    if image_data and len(image_data) <= 1400000 and mime.startswith("image/"):
+                        content.append({"type": "image", "data": image_data, "mimeType": mime})
+                    else:
+                        content.append({"type": "text", "text": "[Image result omitted because it exceeded the app bridge size limit.]"})
+                else:
+                    content.append({"type": "text", "text": str(part)[:2000]})
+            return {"content": content, "isError": bool(getv(result, "is_error", getv(result, "isError", False)))}
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, "The MCP tool call failed. Check the connector status and retry.") from exc
+
+    @app.get("/api/mcp/{sid}/apps/tools", dependencies=[api])
+    def mcp_app_tools(request: Request, sid: str, bot_id: str) -> dict:
+        """List only tools exposed to MCP Apps on this server connection."""
+        user = current_user(request)
+        _mcp_owned(sid, user)
+        bot = eng.bots.get(bot_id, owner=user)
+        cfg = eng.db.one("SELECT name,enabled FROM mcp_servers WHERE id=?", (sid,)) or {}
+        if not bot or not cfg.get("enabled") or f"mcp:{cfg.get('name', '')}" not in set(bot.get("grants") or []):
+            raise HTTPException(403, "This Bot has not been granted this MCP connector.")
+        conn = eng.mcp.conns.get(sid)
+        if not conn or conn.status != "connected":
+            raise HTTPException(503, "The MCP connector is offline. Reconnect it and try again.")
+        getv = lambda obj, key, default=None: (obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default))
+        tools = []
+        for tool in conn.tools:
+            meta = getv(tool, "_meta", {}) or getv(tool, "meta", {}) or {}
+            ui_meta = getv(meta, "ui", {}) or {}
+            visibility = getv(ui_meta, "visibility", ["model", "app"])
+            if "app" not in (visibility if isinstance(visibility, (list, tuple, set)) else []):
+                continue
+            schema = getv(tool, "input_schema", getv(tool, "inputSchema", {"type": "object", "properties": {}}))
+            tools.append({"name": str(getv(tool, "name", ""))[:200],
+                          "description": str(getv(tool, "description", "") or "")[:1000],
+                          "inputSchema": schema if isinstance(schema, dict) else {"type": "object"}})
+        return {"tools": tools}
+
+    @app.get("/api/mcp/{sid}/apps/resources", dependencies=[api])
+    def mcp_app_resources(request: Request, sid: str, bot_id: str) -> dict:
+        """List resources exposed by this granted MCP server to its app UI."""
+        user = current_user(request)
+        _mcp_owned(sid, user)
+        bot = eng.bots.get(bot_id, owner=user)
+        cfg = eng.db.one("SELECT name,enabled FROM mcp_servers WHERE id=?", (sid,)) or {}
+        if not bot or not cfg.get("enabled") or f"mcp:{cfg.get('name', '')}" not in set(bot.get("grants") or []):
+            raise HTTPException(403, "This Bot has not been granted this MCP connector.")
+        conn = eng.mcp.conns.get(sid)
+        if not conn or conn.status != "connected":
+            raise HTTPException(503, "The MCP connector is offline. Reconnect it and try again.")
+        getv = lambda obj, key, default=None: (obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default))
+        try:
+            result = conn.list_resources()
+            rows = getv(result, "resources", []) or []
+            resources = []
+            for item in rows[:200]:
+                uri = str(getv(item, "uri", "") or "")[:2048]
+                if not uri or uri.lower().startswith(("javascript:", "data:")):
+                    continue
+                resources.append({"uri": uri, "name": str(getv(item, "name", "") or "")[:300],
+                                  "title": str(getv(item, "title", "") or "")[:300],
+                                  "description": str(getv(item, "description", "") or "")[:1000],
+                                  "mimeType": str(getv(item, "mimeType", getv(item, "mime_type", "")) or "")[:120]})
+            return {"resources": resources}
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, "The MCP resource list could not be loaded. Check the connector and retry.") from exc
+
+    @app.post("/api/mcp/{sid}/apps/resource", dependencies=[api])
+    def mcp_app_resource(request: Request, sid: str, body: dict = Body(...)) -> dict:
+        """Read a resource requested by an app from its own MCP server only."""
+        user = current_user(request)
+        _mcp_owned(sid, user)
+        bot = eng.bots.get(str(body.get("bot_id") or ""), owner=user)
+        cfg = eng.db.one("SELECT name,enabled FROM mcp_servers WHERE id=?", (sid,)) or {}
+        if not bot or not cfg.get("enabled") or f"mcp:{cfg.get('name', '')}" not in set(bot.get("grants") or []):
+            raise HTTPException(403, "This Bot has not been granted this MCP connector.")
+        uri = str(body.get("uri") or "")
+        if not uri or len(uri) > 2048 or uri.lower().startswith(("javascript:", "data:")):
+            raise HTTPException(400, "Invalid MCP resource URI.")
+        conn = eng.mcp.conns.get(sid)
+        if not conn or conn.status != "connected":
+            raise HTTPException(503, "The MCP connector is offline. Reconnect it and try again.")
+        try:
+            eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "mcp_app_resource_read",
+                                          "target": f"{cfg.get('name', 'MCP')}:{uri}"[:240],
+                                          "details": json.dumps({"bot_id": bot["id"], "connector": cfg.get("name", "")}, ensure_ascii=False),
+                                          "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                          "created_at": time.time()})
+            resource = conn.read_resource(uri)
+            contents = []
+            remaining_chars = 500000
+            for item in (getattr(resource, "contents", None) or (resource.get("contents", []) if isinstance(resource, dict) else []))[:20]:
+                getv = lambda obj, key, default=None: (obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default))
+                part = {"uri": str(getv(item, "uri", uri))[:2048], "mimeType": str(getv(item, "mimeType", getv(item, "mime_type", "")))[:120]}
+                if getv(item, "text") is not None:
+                    text_content = str(getv(item, "text"))[:min(120000, remaining_chars)]
+                    part["text"] = text_content
+                    remaining_chars -= len(text_content)
+                if getv(item, "blob") is not None:
+                    blob_content = str(getv(item, "blob"))[:min(160000, remaining_chars)]
+                    part["blob"] = blob_content
+                    remaining_chars -= len(blob_content)
+                meta = getv(item, "_meta", {}) or {}
+                ui_meta = getv(meta, "ui", {}) or {}
+                policy = getv(ui_meta, "csp", {}) or {}
+                part["csp"] = {key: [str(x)[:220] for x in (getv(policy, key, []) or [])[:24]
+                                     if isinstance(x, str) and re.fullmatch(r"(?:https://|wss://)[A-Za-z0-9.-]+(?::[0-9]{1,5})?", x)]
+                               for key in ("connectDomains", "resourceDomains", "frameDomains", "baseUriDomains")}
+                contents.append(part)
+                if remaining_chars <= 0:
+                    break
+            return {"contents": contents}
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, "The MCP UI resource could not be read. Check the connector and retry.") from exc
+
+    @app.post("/api/mcp/{sid}/apps/context", dependencies=[api])
+    def mcp_app_context(request: Request, sid: str, body: dict = Body(...)) -> dict:
+        """Persist app-supplied context for this owned Bot thread, as untrusted data."""
+        user = current_user(request)
+        _mcp_owned(sid, user)
+        bot_id = str(body.get("bot_id") or "")
+        thread_id = str(body.get("thread_id") or "")
+        bot = eng.bots.get(bot_id, owner=user)
+        thread = eng.threads.get(thread_id, owner=user)
+        cfg = eng.db.one("SELECT name,enabled FROM mcp_servers WHERE id=?", (sid,)) or {}
+        if (not bot or not thread or thread.get("bot_id") != bot_id or not cfg.get("enabled")
+                or f"mcp:{cfg.get('name', '')}" not in set(bot.get("grants") or [])):
+            raise HTTPException(403, "This Bot has not been granted this MCP connector for the selected thread.")
+        raw = body.get("context") if isinstance(body.get("context"), dict) else {}
+        content = raw.get("content") if isinstance(raw.get("content"), list) else []
+        safe_content = []
+        ignored_content_blocks = max(0, len(content) - 20)
+        for part in content[:20]:
+            if not isinstance(part, dict) or part.get("type") != "text":
+                ignored_content_blocks += 1
+                continue
+            text_value = str(part.get("text") or "")[:8000]
+            if text_value:
+                safe_content.append({"type": "text", "text": text_value})
+        structured = raw.get("structuredContent") if isinstance(raw.get("structuredContent"), dict) else None
+        safe = {"source": str(cfg.get("name") or "MCP App")[:160], "content": safe_content}
+        if structured is not None:
+            try:
+                if len(json.dumps(structured, ensure_ascii=False, default=str)) <= 24000:
+                    safe["structuredContent"] = structured
+            except Exception:
+                pass
+        encoded = json.dumps(safe, ensure_ascii=False, default=str)
+        if len(encoded.encode("utf-8")) > 48000:
+            raise HTTPException(413, "Interactive app context exceeds the size limit.")
+        eng.threads.set_mcp_context(thread_id, encoded)
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "mcp_app_context_update",
+                                      "target": f"{cfg.get('name', 'MCP')}:{thread_id}"[:240],
+                                      "details": json.dumps({"bot_id": bot_id, "text_blocks": len(safe_content)}, ensure_ascii=False),
+                                      "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                      "created_at": time.time()})
+        return {"ok": True, "ignored_content_blocks": ignored_content_blocks,
+                "warning": "Some non-text context blocks were not passed to the Bot." if ignored_content_blocks else ""}
+
     @app.post("/api/mcp/{sid}/auth/start", dependencies=[api])
     def mcp_auth_start(request: Request, sid: str) -> dict:
         user = current_user(request)
         _mcp_owned(sid, user)
-        callback = _pub_origin(request) + f"/api/mcp/{quote(sid, safe='')}/oauth/callback"
+        callback = _pub_origin(request) + "/api/mcp/oauth/callback"
         try:
             return eng.mcp.begin_auth(sid, callback)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(400, str(e)) from e
+
+    @app.get("/api/mcp/oauth/callback", response_class=HTMLResponse)
+    def mcp_oauth_callback_stable(code: str = "", state: str = "", error: str = "") -> HTMLResponse:
+        """Stable OAuth redirect URI for providers that require pre-registration."""
+        sid, accepted = eng.mcp.complete_auth_by_state(code, state, error)
+        deep = f"zerothebot://mcp-auth/go?sid={quote(sid, safe='')}" if sid else ""
+        if accepted:
+            body = ("<!doctype html><meta name='viewport' content='width=device-width'>"
+                    "<body style='font:16px system-ui;background:#f3f6ff;color:#111827;display:grid;place-items:center;min-height:90vh'>"
+                    "<main style='text-align:center'><h2>Connected ✔</h2><p>You can return to ZerotheBot.</p>"
+                    + (f"<script>setTimeout(function(){{location.replace('{deep}')}},150)</script>" if deep else "")
+                    + "</main></body>")
+        else:
+            body = ("<!doctype html><meta name='viewport' content='width=device-width'>"
+                    "<body style='font:16px system-ui;background:#f3f6ff;color:#111827;display:grid;place-items:center;min-height:90vh'>"
+                    f"<main style='text-align:center'><h2>Sign-in failed</h2><p>{error or 'The OAuth session expired. Start again from ZerotheBot.'}</p></main></body>")
+        return HTMLResponse(body)
 
     @app.get("/api/mcp/{sid}/oauth/callback", response_class=HTMLResponse)
     def mcp_oauth_callback(sid: str, code: str = "", state: str = "", error: str = "") -> HTMLResponse:
@@ -3271,7 +4215,10 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return _public_settings()
 
     @app.put("/api/settings", dependencies=[api])
-    def settings_put(body: dict = Body(...)) -> dict:
+    def settings_put(request: Request, body: dict = Body(...)) -> dict:
+        if any(str(k).split(".", 1)[0] == "admin" for k in body):
+            require_admin(request)
+            raise HTTPException(400, "Use the validated /api/admin/policy controls for administrator policy.")
         old_headless = eng.settings.get("computer.headless")
         for k, v in body.items():
             if k in ("providers",) or k.startswith("plugin_cfg"):
@@ -3403,9 +4350,89 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return eng.net.describe(bot_id)
 
     @app.get("/api/admin", dependencies=[api])
-    def admin() -> dict:
+    def admin(request: Request) -> dict:
+        require_admin(request)
         eng.admin.reload()
         return eng.admin.summary()
+
+    @app.get("/api/admin/policy", dependencies=[api])
+    def admin_policy_get(request: Request) -> dict:
+        owner = require_admin(request)
+        eng.admin.reload()
+        policy = eng.settings.get("admin.policy_override", {}) or {}
+        return {"configured": policy, "effective": eng.admin.summary(),
+                "managed_sections": ["connectors", "providers", "network", "approvals", "limits"],
+                "deployment_file_is_hard_ceiling": bool(eng.admin.path), "owner": owner}
+
+    @app.put("/api/admin/policy", dependencies=[api])
+    def admin_policy_put(request: Request, body: dict = Body(...)) -> dict:
+        """Save the supported app-level governance controls.
+
+        An admin.json supplied by the machine owner remains a hard ceiling; the
+        API override can only narrow its allowlists and increase restrictions.
+        """
+        owner = require_admin(request)
+        allowed_fields = {"allowed_plugins", "allowed_mcp_servers", "allowed_providers",
+                          "allow_plugin_install", "allow_remote_mode", "approval_defaults",
+                          "max_steps", "weekly_token_limit", "network_policy"}
+        unknown = sorted(set(body) - allowed_fields)
+        if unknown:
+            raise HTTPException(400, "Unsupported governance field(s): " + ", ".join(unknown[:8]))
+        cleaned: dict[str, Any] = {}
+        for key in ("allowed_plugins", "allowed_mcp_servers", "allowed_providers"):
+            if key in body:
+                values = body[key]
+                if not isinstance(values, list) or len(values) > 2000 or any(not isinstance(x, str) or not x.strip() or len(x) > 160 for x in values):
+                    raise HTTPException(400, f"{key} must be a list of at most 2,000 non-empty names.")
+                cleaned[key] = list(dict.fromkeys(x.strip() for x in values))
+        for key in ("allow_plugin_install", "allow_remote_mode"):
+            if key in body:
+                if not isinstance(body[key], bool):
+                    raise HTTPException(400, f"{key} must be true or false.")
+                cleaned[key] = body[key]
+        if "approval_defaults" in body:
+            value = body["approval_defaults"]
+            if not isinstance(value, dict) or set(value) - {"default_mode", "always_ask_categories"}:
+                raise HTTPException(400, "approval_defaults supports default_mode and always_ask_categories only.")
+            mode = value.get("default_mode")
+            if mode is not None and mode not in ("ask", "auto_review"):
+                raise HTTPException(400, "The default approval mode must be ask or auto_review.")
+            cats = value.get("always_ask_categories")
+            if cats is not None:
+                supported = {"send", "submit", "purchase", "delete", "overwrite", "command", "outside_workspace", "login", "access", "schedule", "write", "download", "question", "takeover", "install", "deploy"}
+                if not isinstance(cats, list) or any(not isinstance(x, str) or x not in supported for x in cats):
+                    raise HTTPException(400, "always_ask_categories contains an unsupported action category.")
+            cleaned["approval_defaults"] = {k: v for k, v in value.items() if v is not None}
+        for key, low, high in (("max_steps", 1, 100), ("weekly_token_limit", 1000, 100_000_000)):
+            if key in body:
+                value = body[key]
+                if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+                    raise HTTPException(400, f"{key} must be an integer between {low} and {high}.")
+                cleaned[key] = value
+        if "network_policy" in body:
+            value = body["network_policy"]
+            if not isinstance(value, dict) or set(value) - {"mode", "allow", "deny", "block_private", "locked"}:
+                raise HTTPException(400, "network_policy supports mode, allow, deny and block_private.")
+            if value.get("mode", "open") not in ("open", "allowlist"):
+                raise HTTPException(400, "network_policy.mode must be open or allowlist.")
+            domains = {}
+            for key in ("allow", "deny"):
+                rows = value.get(key, [])
+                if not isinstance(rows, list) or len(rows) > 1000 or any(not isinstance(x, str) or len(x) > 253 or not re.fullmatch(r"(?:\*\.)?[A-Za-z0-9.-]+", x.strip()) for x in rows):
+                    raise HTTPException(400, f"network_policy.{key} must contain valid domain patterns.")
+                domains[key] = list(dict.fromkeys(x.strip().lower().rstrip(".") for x in rows))
+            if "block_private" in value and not isinstance(value["block_private"], bool):
+                raise HTTPException(400, "network_policy.block_private must be true or false.")
+            cleaned["network_policy"] = {"mode": value.get("mode", "open"), **domains,
+                                         "block_private": value.get("block_private", True)}
+        eng.settings.set("admin.policy_override", cleaned)
+        eng.admin.reload()
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "admin_governance_changed",
+                                      "target": "platform policy", "details": json.dumps({"fields": sorted(cleaned)}, ensure_ascii=False),
+                                      "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                      "created_at": time.time()})
+        return {"ok": True, "configured": cleaned, "effective": eng.admin.summary(),
+                "deployment_file_is_hard_ceiling": bool(eng.admin.path)}
 
     # ------------------------------------------------------------- admin: multi-user
     @app.get("/api/admin/engineering", dependencies=[api])
@@ -3413,6 +4440,18 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         """Admin-only status for the isolated Engineering Bot and its workspaces."""
         owner = require_admin(request)
         return eng.engineering.dashboard(owner)
+
+    @app.get("/api/admin/engineering/releases/{release_id}/bundle", dependencies=[api])
+    def admin_engineering_bundle(request: Request, release_id: str) -> Response:
+        owner = require_admin(request)
+        row = eng.db.one("SELECT id FROM engineering_releases WHERE id=? AND owner=?", (release_id, owner))
+        if not row:
+            raise HTTPException(404, "No engineering release receipt found.")
+        directory = paths.data_dir() / "engineering-releases" / hashlib.sha256(owner.encode()).hexdigest()[:24]
+        bundle = directory / (release_id + ".zip")
+        if not bundle.is_file():
+            raise HTTPException(404, "This release has no downloadable review bundle.")
+        return FileResponse(bundle, media_type="application/zip", filename=f"zerothebot-release-{release_id}.zip")
 
     @app.put("/api/admin/engineering/config", dependencies=[api])
     def admin_engineering_config(request: Request, body: dict = Body(default={})) -> dict:
@@ -3877,6 +4916,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     def bot_screen_recordings(request: Request, bot_id: str) -> dict:
         """List screen recordings for a bot."""
         user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
         rows = eng.db.query("SELECT * FROM recordings WHERE bot_id=? ORDER BY created_at DESC LIMIT 50", (bot_id,))
         return {"recordings": rows}
 
@@ -3885,7 +4926,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         """Get recording stream data."""
         user = current_user(request)
         row = eng.db.one("SELECT * FROM recordings WHERE id=?", (rid,))
-        if not row:
+        if not row or not eng.bots.get(str(row.get("bot_id") or ""), owner=user):
             raise HTTPException(404, "No such recording.")
         return {"recording": row, "frames": row.get("frames", "[]")}
 
@@ -3893,6 +4934,9 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     def recording_annotate(request: Request, rid: str, body: dict = Body(...)) -> dict:
         """Add annotations to a recording."""
         user = current_user(request)
+        row = eng.db.one("SELECT * FROM recordings WHERE id=?", (rid,))
+        if not row or not eng.bots.get(str(row.get("bot_id") or ""), owner=user):
+            raise HTTPException(404, "No such recording.")
         eng.db.execute("UPDATE recordings SET annotation=? WHERE id=?",
                       (str(body.get("annotation", "")), rid))
         return {"ok": True}
@@ -4572,6 +5616,89 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         eng.db.execute("DELETE FROM files WHERE id=? AND owner=?", (fid, user))
         return {"ok": True}
 
+    # --------------------------------------------------------------- pages/library
+    @app.get("/api/pages", dependencies=[api])
+    def pages_list(request: Request) -> list[dict]:
+        user = current_user(request)
+        return eng.db.query("SELECT id,owner,bot_id,title,content_type,pinned,created_at,updated_at FROM pages WHERE owner=? ORDER BY pinned DESC, updated_at DESC LIMIT 200", (user,))
+
+    @app.post("/api/pages", dependencies=[api])
+    def pages_create(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        bot_id = str(body.get("bot_id") or "")
+        if bot_id and not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        pid = new_id(16)
+        now_ = time.time()
+        eng.db.insert("pages", {
+            "id": pid, "owner": user, "bot_id": bot_id,
+            "title": str(body.get("title") or "Untitled Page")[:200],
+            "content": str(body.get("content") or ""),
+            "content_type": str(body.get("content_type") or "markdown")[:30],
+            "pinned": 1 if body.get("pinned") else 0,
+            "created_at": now_, "updated_at": now_,
+        })
+        return {"ok": True, "id": pid}
+
+    @app.get("/api/pages/{pid}", dependencies=[api])
+    def pages_get(request: Request, pid: str) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT * FROM pages WHERE id=? AND owner=?", (pid, user))
+        if not row:
+            raise HTTPException(404, "No such page.")
+        return row
+
+    @app.put("/api/pages/{pid}", dependencies=[api])
+    def pages_update(request: Request, pid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT * FROM pages WHERE id=? AND owner=?", (pid, user))
+        if not row:
+            raise HTTPException(404, "No such page.")
+        if "bot_id" in body and body["bot_id"] and not eng.bots.get(str(body["bot_id"]), owner=user):
+            raise HTTPException(404, "No such Bot.")
+        patch = {}
+        if "title" in body:
+            patch["title"] = str(body["title"])[:200]
+        if "content" in body:
+            patch["content"] = str(body["content"])
+        if "content_type" in body:
+            patch["content_type"] = str(body["content_type"])[:30]
+        if "pinned" in body:
+            patch["pinned"] = 1 if body["pinned"] else 0
+        if "bot_id" in body:
+            patch["bot_id"] = str(body["bot_id"] or "")
+        if patch:
+            patch["updated_at"] = time.time()
+            eng.db.update("pages", pid, patch)
+        return {"ok": True}
+
+    @app.delete("/api/pages/{pid}", dependencies=[api])
+    def pages_delete(request: Request, pid: str) -> dict:
+        user = current_user(request)
+        eng.db.execute("DELETE FROM pages WHERE id=? AND owner=?", (pid, user))
+        return {"ok": True}
+
+    @app.get("/api/library", dependencies=[api])
+    def library_list(request: Request, bot_id: str | None = None) -> dict:
+        user = current_user(request)
+        if bot_id and not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        # A Bot filter must be real: blank bot_id pages are shared, while a
+        # selected Bot sees only its own pages plus shared pages.
+        if bot_id:
+            pages = eng.db.query("SELECT id,title,content_type,pinned,bot_id,updated_at,'page' AS kind FROM pages WHERE owner=? AND (bot_id=? OR COALESCE(bot_id,'')='') ORDER BY pinned DESC, updated_at DESC LIMIT 100", (user, bot_id))
+        else:
+            pages = eng.db.query("SELECT id,title,content_type,pinned,bot_id,updated_at,'page' AS kind FROM pages WHERE owner=? ORDER BY pinned DESC, updated_at DESC LIMIT 100", (user,))
+        files = eng.db.query("SELECT id,name,path,size,mime,created_at AS updated_at,'file' AS kind FROM files WHERE owner=? ORDER BY created_at DESC LIMIT 100", (user,))
+        items = sorted([*pages, *files], key=lambda x: x.get("updated_at") or 0, reverse=True)
+        now = time.time()
+        groups = {"today": [], "this_week": [], "older": []}
+        for item in items:
+            age = max(0.0, now - float(item.get("updated_at") or now))
+            bucket = "today" if age < 86400 else ("this_week" if age < 7 * 86400 else "older")
+            groups[bucket].append(item)
+        return {"items": items, "groups": groups, "bot_id": bot_id or ""}
+
     # ============================================================================
     # PRIORITY: PROJECT MANAGEMENT (Tasks, Kanban)
     # ============================================================================
@@ -5137,9 +6264,10 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
 
     # -------------------------------------------------------------- secrets
     @app.get("/api/host/secrets", dependencies=[api])
-    def host_secrets() -> dict:
+    def host_secrets(request: Request) -> dict:
         """Three stores in one view: Instabox org Secrets (values never leave
         the platform), this machine's selection, and ZerotheBot's own vault."""
+        require_admin(request)
         org = host_mod.org_secrets()
         return {
             "instabox": org,
@@ -5147,10 +6275,12 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             "local": secrets.list_secrets(),
             "env": secrets.env_secret_names(),
             "vault_backend": secrets.backend_available(),
+            "vault": secrets.vault_status(),
         }
 
     @app.put("/api/host/secrets/{name}", dependencies=[api])
-    def host_secret_put(name: str, body: dict = Body(...)) -> dict:
+    def host_secret_put(request: Request, name: str, body: dict = Body(...)) -> dict:
+        require_admin(request)
         try:
             return host_mod.secret_set(name, body.get("value") or "",
                                        body.get("delivery") or "proxy",
@@ -5159,14 +6289,16 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             raise HTTPException(400, str(e))
 
     @app.delete("/api/host/secrets/{name}", dependencies=[api])
-    def host_secret_delete(name: str) -> dict:
+    def host_secret_delete(request: Request, name: str) -> dict:
+        require_admin(request)
         try:
             return host_mod.secret_delete(name)
         except host_mod.HostError as e:
             raise HTTPException(400, str(e))
 
     @app.post("/api/host/secrets/apply", dependencies=[api])
-    def host_secrets_apply(body: dict = Body(default={})) -> dict:
+    def host_secrets_apply(request: Request, body: dict = Body(default={})) -> dict:
+        require_admin(request)
         try:
             return host_mod.machine_secrets_select(body.get("all"), body.get("env"))
         except host_mod.HostError as e:
@@ -5174,7 +6306,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
 
     # ZerotheBot's own encrypted vault: the keys Bots use for plugins and tools.
     @app.put("/api/host/vault/{name}", dependencies=[api])
-    def host_vault_put(name: str, body: dict = Body(...)) -> dict:
+    def host_vault_put(request: Request, name: str, body: dict = Body(...)) -> dict:
+        require_admin(request)
         value = (body.get("value") or "").strip()
         if not name.strip() or not value:
             raise HTTPException(400, "A name and a value are required.")
@@ -5185,7 +6318,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         return {"ok": True, "name": name.strip()}
 
     @app.delete("/api/host/vault/{name}", dependencies=[api])
-    def host_vault_delete(name: str) -> dict:
+    def host_vault_delete(request: Request, name: str) -> dict:
+        require_admin(request)
         secrets.delete_secret(name)
         return {"ok": True}
 

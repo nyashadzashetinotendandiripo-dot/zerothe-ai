@@ -145,14 +145,25 @@ def _hash_password(password: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _ITERATIONS).hex()
 
 
-def _read_account(email: str) -> dict:
+def _read_account(email: str | None = None) -> dict:
+    if not email:
+        email = next(iter(list_accounts()), "")
+        if not email:
+            try:
+                return json.loads(_legacy_account_path().read_text())
+            except (OSError, ValueError):
+                return {}
     try:
         return json.loads(_account_path(email).read_text())
     except (OSError, ValueError):
         return {}
 
 
-def _write_account(email: str, data: dict) -> None:
+def _write_account(email: str | dict, data: dict | None = None) -> None:
+    if data is None and isinstance(email, dict):
+        data = email
+        email = str(data.get("email") or "")
+    data = data or {}
     p = _account_path(email)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data))
@@ -196,25 +207,52 @@ def email() -> str:
 
 def delete_account(email: str) -> None:
     """Remove the account credentials for the given email."""
+    target = _account_path(_normalize(email))
     try:
-        _account_path(_normalize(email)).unlink()
+        target.unlink()
     except OSError:
         pass
+    # Do not call list_accounts() here: it migrates the legacy mirror back into
+    # accounts/ when the last account disappears, undoing account deletion.
+    remaining = []
+    try:
+        remaining = [p for p in _accounts_dir().glob("*.json") if p.is_file()]
+    except OSError:
+        pass
+    if not remaining:
+        try:
+            _legacy_account_path().unlink()
+        except OSError:
+            pass
 
 
-def google_email(email: str) -> str:
+def google_email(email: str | None = None) -> str:
     """Optional per-account Google allow-list: empty means any verified Google email may sign in."""
-    return _read_account(_normalize(email)).get("google_email", "")
+    return _read_account(_normalize(email or globals().get("email", lambda: "")())).get("google_email", "")
 
 
-def set_google_email(email: str, addr: str) -> None:
+def set_google_email(email: str, addr: str | None = None) -> None:
     """Bind a Google address to the given account."""
+    if addr is None:
+        addr = email
+        email = globals().get("email", lambda: "")()
+        # Legacy single-account setup calls this helper with only the Google
+        # address. If setup has no account yet, make it the Google-only owner.
+        if not email and addr:
+            create_account(addr, None, google_only=True, is_admin=True)
+            email = addr
     email = _normalize(email)
     acc = _read_account(email)
     if not acc.get("email"):
         raise ValueError("Create an account first.")
     acc["google_email"] = (addr or "").strip().lower()
     _write_account(email, acc)
+    if len(list_accounts()) == 1 and _legacy_account_path().exists():
+        try:
+            _legacy_account_path().write_text(json.dumps(acc))
+            os.chmod(_legacy_account_path(), 0o600)
+        except OSError:
+            pass
 
 
 def create_account(addr: str, password: str | None = None, *, google_only: bool = False, is_admin: bool = False, plan: str | None = None) -> None:
@@ -253,6 +291,14 @@ def create_account(addr: str, password: str | None = None, *, google_only: bool 
             "created_at": time.time(),
         }
     _write_account(addr, acc)
+    # Keep a read-only compatibility mirror for older desktop tooling. It is
+    # still hashed credentials and is only written for the first account.
+    if len(list_accounts()) == 1 and not _legacy_account_path().exists():
+        try:
+            _legacy_account_path().write_text(json.dumps(acc))
+            os.chmod(_legacy_account_path(), 0o600)
+        except OSError:
+            pass
 
 
 def set_admin(email: str, is_admin: bool = True) -> None:
@@ -288,8 +334,10 @@ def verify_password(email: str, password: str) -> bool:
     return hmac.compare_digest(cand, hexdigest)
 
 
-def set_password(email: str, password: str) -> None:
+def set_password(email: str, password: str | None = None) -> None:
     """Change the password of the given account."""
+    if password is None:
+        password, email = email, globals().get("email", lambda: "")()
     email = _normalize(email)
     acc = _read_account(email)
     if not acc.get("email"):

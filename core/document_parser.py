@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
+from core import attachments
 from core.db import new_id, now
 
 
@@ -21,20 +23,26 @@ class DocumentParser:
     # ---------------------------------------------------------------- text extraction
     def extract_text(self, file_path: str) -> str:
         """Extract text from a PDF or document file."""
-        try:
-            import PyPDF2  # type: ignore
-        except ImportError:
-            return ""
-
         text_parts = []
         try:
+            import PyPDF2  # type: ignore
             with open(file_path, "rb") as f:
                 reader = PyPDF2.PdfReader(f)
                 for page in reader.pages:
                     text_parts.append(page.extract_text() or "")
         except Exception:  # noqa: BLE001
+            text_parts = []
+        text = "\n".join(text_parts)
+        if text.strip():
+            return text
+        # Scanned PDFs and non-PDF document uploads get the same best-effort
+        # OCR/office extraction as ordinary chat attachments.
+        try:
+            path = Path(file_path)
+            kind, mime = attachments.classify(path.read_bytes()[:64], path.name)
+            return str(attachments.inspect(path, kind=kind, mime=mime).get("preview") or "")
+        except Exception:  # noqa: BLE001
             return ""
-        return "\n".join(text_parts)
 
     # ---------------------------------------------------------------- action detection
     def detect_actions(self, text: str, file_name: str = "") -> list[dict]:

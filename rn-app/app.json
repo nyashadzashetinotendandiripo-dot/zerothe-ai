@@ -2,14 +2,14 @@
   "expo": {
     "name": "ZerotheBot",
     "slug": "zerothebot",
-    "version": "1.17.72",
+    "version": "1.17.75",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "scheme": "zerothebot",
     "android": {
       "package": "ai.zerothebot.app",
-      "versionCode": 135,
+      "versionCode": 138,
       "adaptiveIcon": {
         "backgroundColor": "#EFF3FF",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -22,6 +22,9 @@
       "favicon": "./assets/favicon.png"
     },
     "runtimeVersion": "4",
+    "extra": {
+      "updateManifestUrl": "https://8888-agquljzsz7k42vgoenj7qr6fim.instabox.tech/update.json"
+    },
     "updates": {
       "url": "https://8765-agquljzsz7k42vgoenj7qr6fim.instabox.tech/updates/manifest",
       "checkAutomatically": "ON_LOAD",

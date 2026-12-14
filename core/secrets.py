@@ -10,6 +10,10 @@ import json
 import os
 import re
 import threading
+import time
+from urllib.parse import quote
+
+import httpx
 
 SERVICE = "ZerotheBot"
 OLD_SERVICE = "OpenGrokBot"   # pre-rename credential store; read as a fallback, never written to
@@ -33,6 +37,84 @@ except Exception:  # pragma: no cover
 
 class SecretStoreError(RuntimeError):
     pass
+
+
+class _ExternalVault:
+    """HashiCorp Vault KV v2 adapter used when an external vault is configured.
+
+    Values are exchanged only with Vault over HTTPS. The adapter accepts either
+    a short-lived VAULT_TOKEN or AppRole credentials; no secret value is copied
+    into the ZerotheBot database or local encrypted file.
+    """
+    def __init__(self) -> None:
+        self.addr = (os.environ.get("ZEROTHEBOT_VAULT_ADDR") or os.environ.get("VAULT_ADDR") or "").rstrip("/")
+        self.mount = (os.environ.get("ZEROTHEBOT_VAULT_MOUNT") or "kv").strip("/")
+        self.prefix = (os.environ.get("ZEROTHEBOT_VAULT_PREFIX") or "zerothebot").strip("/")
+        self.token = os.environ.get("ZEROTHEBOT_VAULT_TOKEN") or os.environ.get("VAULT_TOKEN") or ""
+        self.role_id = os.environ.get("ZEROTHEBOT_VAULT_ROLE_ID") or ""
+        self.secret_id = os.environ.get("ZEROTHEBOT_VAULT_SECRET_ID") or ""
+        self._token_at = 0.0
+        self._lock = threading.RLock()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.addr and (self.token or (self.role_id and self.secret_id)))
+
+    def _headers(self) -> dict[str, str]:
+        if not self.token and self.role_id and self.secret_id:
+            r = httpx.post(self.addr + "/v1/auth/approle/login",
+                           json={"role_id": self.role_id, "secret_id": self.secret_id}, timeout=20)
+            r.raise_for_status()
+            self.token = str((r.json().get("auth") or {}).get("client_token") or "")
+            self._token_at = time.time()
+        if not self.token:
+            raise SecretStoreError("External Vault is configured without a token or AppRole credentials.")
+        return {"X-Vault-Token": self.token, "Accept": "application/json"}
+
+    def _path(self, name: str) -> str:
+        clean = "/".join(p for p in str(name).strip().split("/") if p and p not in (".", ".."))
+        if not clean:
+            raise SecretStoreError("Secret name is empty.")
+        return quote("/".join(x for x in (self.prefix, clean) if x), safe="/")
+
+    def get(self, name: str) -> str | None:
+        with self._lock:
+            r = httpx.get(f"{self.addr}/v1/{self.mount}/data/{self._path(name)}", headers=self._headers(), timeout=20)
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            data = (r.json().get("data") or {}).get("data") or {}
+            value = data.get("value")
+            return str(value) if value is not None else None
+
+    def set(self, name: str, value: str) -> None:
+        with self._lock:
+            r = httpx.post(f"{self.addr}/v1/{self.mount}/data/{self._path(name)}",
+                           headers=self._headers(), json={"data": {"value": value}}, timeout=20)
+            r.raise_for_status()
+
+    def delete(self, name: str) -> None:
+        with self._lock:
+            r = httpx.delete(f"{self.addr}/v1/{self.mount}/metadata/{self._path(name)}",
+                             headers=self._headers(), timeout=20)
+            if r.status_code not in (200, 204, 404):
+                r.raise_for_status()
+
+    def status(self) -> dict:
+        return {"configured": self.configured, "address": self.addr, "mount": self.mount,
+                "prefix": self.prefix, "auth": "approle" if self.role_id and self.secret_id and not self.token else "token" if self.token else "missing"}
+
+
+_EXTERNAL: _ExternalVault | None = None
+
+
+def external_vault() -> _ExternalVault:
+    global _EXTERNAL
+    # Re-read environment after service bootstrap so deployment can inject
+    # Vault credentials without importing this module a second time.
+    if _EXTERNAL is None or _EXTERNAL.addr != (os.environ.get("ZEROTHEBOT_VAULT_ADDR") or os.environ.get("VAULT_ADDR") or "").rstrip("/"):
+        _EXTERNAL = _ExternalVault()
+    return _EXTERNAL
 
 
 VAULT_FILE = "secrets.vault"       # encrypted JSON blob (Fernet) in the data dir
@@ -194,6 +276,8 @@ _ENV_ALIASES = {
 
 
 def backend_available() -> bool:
+    if external_vault().configured:
+        return True
     if keyring is None:
         return False
     try:
@@ -213,6 +297,13 @@ def _read_keyring(service: str, name: str) -> str | None:
 
 
 def get_secret(name: str) -> str | None:
+    remote = external_vault()
+    if remote.configured:
+        try:
+            return remote.get(name)
+        except Exception:
+            # A temporary Vault outage must not leak values or crash startup.
+            return None
     v = _read_keyring(SERVICE, name)
     if v:
         return v
@@ -234,6 +325,13 @@ def has_secret(name: str) -> bool:
 
 
 def set_secret(name: str, value: str) -> None:
+    remote = external_vault()
+    if remote.configured:
+        try:
+            remote.set(name, value)
+            return
+        except Exception as e:
+            raise SecretStoreError(f"Could not save secret to external Vault: {e}") from e
     if keyring is None or not backend_available():
         raise SecretStoreError(
             "No credential store is available on this machine. Set the environment variable "
@@ -248,6 +346,13 @@ def set_secret(name: str, value: str) -> None:
 
 
 def delete_secret(name: str) -> None:
+    remote = external_vault()
+    if remote.configured:
+        try:
+            remote.delete(name)
+        except Exception:
+            pass
+        return
     if keyring is None:
         return
     for service in (SERVICE, OLD_SERVICE):
@@ -275,6 +380,13 @@ def list_secrets() -> list[str]:
                     names.add(name)
     # OS keyrings cannot be enumerated; the encrypted vault file is the listable store.
     return sorted(names)
+
+
+def vault_status() -> dict:
+    """Return configuration metadata only; never return secret values."""
+    remote = external_vault()
+    return {"backend": "external-vault" if remote.configured else "local",
+            "external": remote.status(), "local_backend": bool(vault_backend())}
 
 
 def env_secret_names() -> list[str]:

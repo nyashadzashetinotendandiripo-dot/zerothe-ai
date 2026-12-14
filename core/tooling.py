@@ -30,10 +30,77 @@ class ToolResult:
     data: str = ""
     images: list[str] = field(default_factory=list)   # file paths (images)
     files: list[dict] = field(default_factory=list)   # file attachments: [{"path","name","size","mime"}]
+    ui: dict = field(default_factory=dict)             # bounded interactive result metadata (e.g. MCP App)
     is_error: bool = False
     url: str = ""
     path: str = ""
     untrusted: str = ""   # label of the external source, e.g. "web page example.com"
+    failure_code: str = ""
+    recovery_action: str = ""
+
+
+def failure_details(message: str, provider_kind: str = "", tool_name: str = "") -> tuple[str, str]:
+    """Normalize known provider/tool failure categories to stable UI actions.
+
+    Provider errors use their explicit category. Legacy tool adapters without a
+    typed category use a conservative text fallback until they adopt the
+    structured ToolResult contract.
+    """
+    typed = {
+        "auth": ("auth_expired", "reconnect"),
+        "billing": ("provider_billing", "open_usage"),
+        "rate_limit": ("provider_rate_limited", "retry"),
+        "network": ("network_blocked", "retry"),
+        "bad_request": ("request_invalid", "review_task"),
+        "size": ("context_too_large", "start_new_chat"),
+        "vision": ("vision_unsupported", "review_task"),
+        "server": ("provider_unavailable", "retry"),
+    }
+    if provider_kind in typed:
+        return typed[provider_kind]
+    text = str(message or "").lower()
+    # Keep the user-facing task tray actionable for failures that occur after
+    # a turn has started. The order matters: classify a provider/connector
+    # condition before falling back to a generic retry.
+    if "approval" in text and any(x in text for x in ("expired", "timed out", "no longer pending")):
+        return "approval_expired", "review_task"
+    if "disabled by" in text or "disabled by admin" in text or "disabled by team" in text:
+        return "app_disabled", "contact_admin"
+    if "routine" in text and "paused" in text:
+        return "routine_paused", "open_routines"
+    if any(x in text for x in ("no data", "no results", "empty source", "returned nothing")):
+        return "source_no_data", "inspect_source"
+    if any(x in text for x in ("site changed", "page changed", "element not found", "selector not found")):
+        return "site_changed", "refresh_page"
+    if "update available" in text or "computer update" in text:
+        return "computer_update_available", "update_computer"
+    if "recovery required" in text or "computer needs recovery" in text:
+        return "computer_recovery_required", "recover_computer"
+    if "connector" in text or "mcp" in text or ("plugin" in text and any(x in text for x in ("not found", "unavailable", "missing"))):
+        return "connector_missing", "configure_connector"
+    if "partial" in text and any(x in text for x in ("failed", "interrupted", "stopped")):
+        return "task_partial", "review_task"
+    if any(x in text for x in ("captcha", "two-factor", "two factor", "verification code", "human verification")):
+        return "human_verification_required", "review_task"
+    if any(x in text for x in ("rate limit", "too many requests", "http 429", "status 429")):
+        return "provider_rate_limited", "retry"
+    if any(x in text for x in ("permission denied", "forbidden", "http 403", "status 403", "insufficient scope")):
+        return "permission_denied", "reconnect"
+    if any(x in text for x in ("unsupported file", "file processing", "document extraction", "could not parse")):
+        return "file_processing_failed", "review_task"
+    if any(x in text for x in ("budget exceeded", "budget limit", "token budget")):
+        return "run_budget_exhausted", "review_task"
+    if any(x in text for x in ("timeout", "timed out")):
+        return "browser_timeout" if any(x in (text + tool_name.lower()) for x in ("browser", "computer", "cdp")) else "execution_timeout", "retry"
+    if any(x in text for x in ("browser", "computer", "cdp", "desktop")) and any(x in text for x in ("unreachable", "not running", "closed", "unavailable", "connection refused")):
+        return "computer_unreachable", "open_computer"
+    if any(x in text for x in ("network", "connection", "offline")):
+        return "network_blocked", "retry"
+    if any(x in text for x in ("credential", "oauth", "token expired", "unauthorized")):
+        return "auth_expired", "reconnect"
+    if any(x in text for x in ("browser", "computer", "cdp")):
+        return "computer_unreachable", "open_computer"
+    return "execution_failed", "retry"
 
 
 @dataclass

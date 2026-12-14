@@ -2,8 +2,8 @@
 // One visual language for every screen: card surfaces, hairline borders,
 // status dots, pastel stat tiles, execution + approval cards, drawer & bar nav.
 // No new dependencies: icons are inline react-native-svg line drawings.
-import React, { useState } from 'react';
-import { View, Text, Pressable, Modal, ScrollView, StyleSheet } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { View, Text, Pressable, Modal, ScrollView, StyleSheet, Dimensions } from 'react-native';
 import Svg, { Path, Circle as SvgCircle, Line, Rect, Ellipse } from 'react-native-svg';
 import { C, cardBox, shadow } from './theme';
 
@@ -50,6 +50,14 @@ const ICONS = {
     <React.Fragment>
       <Path d="M4.5 6 H19.5 V18.5 A1.5 1.5 0 0 1 18 20 H6 A1.5 1.5 0 0 1 4.5 18.5 Z" {...p} />
       <Path d="M4.5 13 H9 A3 3 0 0 0 15 13 H19.5" {...p} />
+    </React.Fragment>
+  ),
+  tasks: (p) => (
+    <React.Fragment>
+      <Rect x="3" y="5" width="18" height="14" rx="2" {...p} />
+      <Rect x="6" y="8" width="6" height="6" {...p} />
+      <Rect x="12" y="8" width="6" height="4" {...p} />
+      <Rect x="12" y="12" width="6" height="4" {...p} />
     </React.Fragment>
   ),
   tools: (p) => (
@@ -171,6 +179,142 @@ const ICONS = {
     <React.Fragment>
       <Path d="M4 6.5 A2.5 2.5 0 0 1 6.5 4 H17.5 A2.5 2.5 0 0 1 20 6.5 V14 A2.5 2.5 0 0 1 17.5 16.5 H9 L4.8 20.2 L4 20 Z" {...p} />
       <Line x1="8.5" y1="10" x2="15.5" y2="10" {...p} />
+    </React.Fragment>
+  ),
+  // --- line icons that replace pictorial emoji in the UI chrome
+  users: (p) => (
+    <React.Fragment>
+      <SvgCircle cx="9" cy="8" r="3.2" {...p} />
+      <Path d="M3.5 19 A5.5 5.5 0 0 1 14.5 19" {...p} />
+      <Path d="M16 5.6 A3.2 3.2 0 0 1 16 11.4" {...p} />
+      <Path d="M17.5 14.2 A5.5 5.5 0 0 1 20.5 19" {...p} />
+    </React.Fragment>
+  ),
+  message: (p) => (
+    <React.Fragment>
+      <Path d="M4 5.5 A1.5 1.5 0 0 1 5.5 4 H18.5 A1.5 1.5 0 0 1 20 5.5 V13 A1.5 1.5 0 0 1 18.5 14.5 H10 L6 18 V14.5 H5.5 A1.5 1.5 0 0 1 4 13 Z" {...p} />
+    </React.Fragment>
+  ),
+  folder: (p) => (
+    <Path d="M3.5 7 A1.5 1.5 0 0 1 5 5.5 H9 L11 8 H19 A1.5 1.5 0 0 1 20.5 9.5 V17.5 A1.5 1.5 0 0 1 19 19 H5 A1.5 1.5 0 0 1 3.5 17.5 Z" {...p} />
+  ),
+  file: (p) => (
+    <React.Fragment>
+      <Path d="M6 3.5 H14 L18.5 8 V19 A1.5 1.5 0 0 1 17 20.5 H7 A1.5 1.5 0 0 1 5.5 19 V5 A1.5 1.5 0 0 1 7 3.5 Z" {...p} />
+      <Line x1="13.5" y1="4" x2="13.5" y2="8.5" x2="18" y2="8.5" {...p} />
+    </React.Fragment>
+  ),
+  refresh: (p) => (
+    <React.Fragment>
+      <Path d="M19.5 12 A7.5 7.5 0 1 1 17 5.8" {...p} />
+      <Path d="M17.5 3.5 V6.5 H14.5" {...p} />
+    </React.Fragment>
+  ),
+  check: (p) => <Path d="M4.5 12.5 L9.5 17.5 L19.5 6.5" {...p} />,
+  robot: (p) => (
+    <React.Fragment>
+      <Rect x="4" y="7.5" width="16" height="12" rx="3.5" {...p} />
+      <Line x1="12" y1="3.5" x2="12" y2="7.5" {...p} />
+      <SvgCircle cx="12" cy="3" r="1.2" {...p} />
+      <SvgCircle cx="9" cy="13" r="1.3" {...p} />
+      <SvgCircle cx="15" cy="13" r="1.3" {...p} />
+    </React.Fragment>
+  ),
+  mail: (p) => (
+    <React.Fragment>
+      <Rect x="3" y="5.5" width="18" height="13" rx="2.5" {...p} />
+      <Path d="M3.8 7 L12 13 L20.2 7" {...p} />
+    </React.Fragment>
+  ),
+  cart: (p) => (
+    <React.Fragment>
+      <Path d="M3.5 4.5 H6.5 L9 15.5 H17.5 L20 8 H7.5" {...p} />
+      <SvgCircle cx="10" cy="19" r="1.4" {...p} />
+      <SvgCircle cx="17" cy="19" r="1.4" {...p} />
+    </React.Fragment>
+  ),
+  camera: (p) => (
+    <React.Fragment>
+      <Path d="M3.5 8.5 H8 L9.5 6 H14.5 L16 8.5 H20.5 V18 A1.5 1.5 0 0 1 19 19.5 H5 A1.5 1.5 0 0 1 3.5 18 Z" {...p} />
+      <SvgCircle cx="12" cy="13.5" r="3.6" {...p} />
+    </React.Fragment>
+  ),
+  chart: (p) => (
+    <React.Fragment>
+      <Line x1="4" y1="4" x2="4" y2="20" {...p} />
+      <Line x1="4" y1="20" x2="20" y2="20" {...p} />
+      <Rect x="7" y="12" width="3" height="6" {...p} />
+      <Rect x="12" y="8" width="3" height="10" {...p} />
+      <Rect x="17" y="14" width="3" height="4" {...p} />
+    </React.Fragment>
+  ),
+  bank: (p) => (
+    <React.Fragment>
+      <Path d="M3.5 9 L12 4 L20.5 9" {...p} />
+      <Line x1="5.5" y1="11" x2="5.5" y2="17.5" {...p} />
+      <Line x1="10" y1="11" x2="10" y2="17.5" {...p} />
+      <Line x1="14" y1="11" x2="14" y2="17.5" {...p} />
+      <Line x1="18.5" y1="11" x2="18.5" y2="17.5" {...p} />
+      <Line x1="3.5" y1="19.5" x2="20.5" y2="19.5" {...p} />
+    </React.Fragment>
+  ),
+  image: (p) => (
+    <React.Fragment>
+      <Rect x="3.5" y="5" width="17" height="14" rx="2.5" {...p} />
+      <SvgCircle cx="8.5" cy="10" r="1.6" {...p} />
+      <Path d="M4.5 17 L9.5 12 L13 15 L16 11.5 L19.5 15.5" {...p} />
+    </React.Fragment>
+  ),
+  plug: (p) => (
+    <React.Fragment>
+      <Path d="M9 3.5 V8 M15 3.5 V8" {...p} />
+      <Path d="M6.5 8 H17.5 V11.5 A5.5 5.5 0 0 1 6.5 11.5 Z" {...p} />
+      <Line x1="12" y1="17" x2="12" y2="20.5" {...p} />
+    </React.Fragment>
+  ),
+  target: (p) => (
+    <React.Fragment>
+      <SvgCircle cx="12" cy="12" r="8.5" {...p} />
+      <SvgCircle cx="12" cy="12" r="4.5" {...p} />
+      <SvgCircle cx="12" cy="12" r="1.2" fill={p.stroke || p.color} strokeWidth={0} {...p} />
+    </React.Fragment>
+  ),
+  wrench: (p) => (
+    <React.Fragment>
+      <Path d="M15.5 4.5 A5 5 0 0 0 8 12 L4.5 19.5 A1.8 1.8 0 0 0 7.5 21 L11 16 A5 5 0 0 0 18.5 8.5 L15 10 L13 8 L14.5 4.5 Z" {...p} />
+    </React.Fragment>
+  ),
+  doc: (p) => (
+    <React.Fragment>
+      <Path d="M6 3.5 H13 L17.5 8 V19 A1.5 1.5 0 0 1 16 20.5 H6 A1.5 1.5 0 0 1 4.5 19 V5 A1.5 1.5 0 0 1 6 3.5 Z" {...p} />
+      <Line x1="8" y1="11" x2="14" y2="11" {...p} />
+      <Line x1="8" y1="14.5" x2="14" y2="14.5" {...p} />
+    </React.Fragment>
+  ),
+  phone: (p) => (
+    <React.Fragment>
+      <Rect x="7" y="2.5" width="10" height="19" rx="2.5" {...p} />
+      <Line x1="10.5" y1="5.5" x2="13.5" y2="5.5" {...p} />
+      <SvgCircle cx="12" cy="18" r="1" fill={p.stroke || p.color} strokeWidth={0} {...p} />
+    </React.Fragment>
+  ),
+  clipboard: (p) => (
+    <React.Fragment>
+      <Path d="M8 4.5 H6.5 A1.5 1.5 0 0 0 5 6 V18.5 A1.5 1.5 0 0 0 6.5 20 H17.5 A1.5 1.5 0 0 0 19 18.5 V6 A1.5 1.5 0 0 0 17.5 4.5 H16" {...p} />
+      <Rect x="8" y="2.5" width="8" height="4" rx="1.2" {...p} />
+    </React.Fragment>
+  ),
+  pause: (p) => (
+    <React.Fragment>
+      <Rect x="7" y="5" width="3.5" height="14" rx="1" {...p} />
+      <Rect x="13.5" y="5" width="3.5" height="14" rx="1" {...p} />
+    </React.Fragment>
+  ),
+  play: (p) => <Path d="M7 4.5 L19 12 L7 19.5 Z" {...p} />,
+  shield: (p) => (
+    <React.Fragment>
+      <Path d="M12 3 L19.5 6 V12 C19.5 16.5 16 19.5 12 21 C8 19.5 4.5 16.5 4.5 12 V6 Z" {...p} />
+      <Line x1="8.8" y1="12" x2="11.2" y2="14.4" x2="15.5" y2="9.6" {...p} />
     </React.Fragment>
   ),
 };
@@ -317,21 +461,32 @@ export function EmptyState({ title, sub, actionLabel, onAction }) {
 // steps: [{ label, state: 'done' | 'run' | 'todo' }], progress: 0..100
 export function ExecutionCard({ title = 'Task Execution', live = false, steps = [], progress, note, defaultOpen = false, style }) {
   const [open, setOpen] = useState(defaultOpen);
-  const shown = open ? steps : steps.filter((s) => s.state !== 'done').slice(0, 2);
-  const shownList = shown.length ? shown : steps.slice(-2);
+  const hasFailure = steps.some((step) => step.state === 'error');
+  const completed = steps.length > 0 && steps.every((step) => step.state === 'done');
+  // Keep the conversation focused on the user-facing answer. Step detail is
+  // available on demand; collapsed cards never surface commands or tool names.
+  const shown = open ? steps : [];
+  const shownList = shown.length ? shown : steps.slice(-3);
   return (
-    <Card style={[{ padding: 13, borderColor: C.primaryBorder, backgroundColor: '#FBFCFF' }, style]}>
+    <Card style={[{ padding: 12, borderColor: C.primaryBorder, backgroundColor: '#FBFCFF' }, style]}>
       <Pressable onPress={() => setOpen((o) => !o)}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <View style={{ width: 22, height: 22, borderRadius: 8, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' }}>
+          <View style={{ width: 20, height: 20, borderRadius: 7, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center', marginTop: 1 }}>
             <Svg width={11} height={11} viewBox="0 0 24 24"><Path d="M13 2 L4.5 13.5 H10.5 L9 22 L19.5 9.5 H13.5 Z" fill="#fff" /></Svg>
           </View>
           <Text style={{ color: C.text, fontSize: 13.5, fontWeight: '800', flex: 1 }} numberOfLines={1}>{title}</Text>
-          {live ? <Chip label="Live" tint="live" /> : <Chip label="Done" tint="ok" />}
+          {live ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: C.okSoft, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 3 }}>
+              <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: C.ok }} />
+              <Text style={{ color: C.ok, fontSize: 11, fontWeight: '800' }}>Live</Text>
+            </View>
+          ) : (
+            <Chip label={hasFailure ? 'Failed' : completed ? 'Done' : 'Needs review'} tint={hasFailure ? 'bad' : completed ? 'ok' : 'warn'} />
+          )}
           <Icon name="chevron" size={15} color={C.faint} width={2.4} style={{ transform: open ? [{ rotate: '90deg' }] : undefined }} />
         </View>
-        {!!shownList.length && (
-          <View style={{ marginTop: 10, gap: 8 }}>
+        {!!open && !!shownList.length && (
+          <View style={{ marginTop: 10, gap: 7 }}>
             {shownList.map((s, i) => <ExecRow key={String(s.label) + i} label={s.label} state={s.state} />)}
           </View>
         )}
@@ -407,10 +562,12 @@ export function ApprovalBar({ title, summary, bullets = [], warning, onApprove, 
 // ------------------------------------------------------- navigation
 // Grouped destinations (same keys as the routing switch in App.js).
 const NAV_GROUPS = [
-  { title: 'Workspace', items: [['chat', 'Chats'], ['home', 'Home'], ['bots', 'Bots'], ['inbox', 'Inbox'], ['computer', 'Computer'], ['control', 'Control']] },
-  { title: 'Build', items: [['skills', 'Skills'], ['routines', 'Routines'], ['workflow', 'Workflow'], ['swarm', 'Swarm'], ['memory', 'Memory']] },
-  { title: 'Operate', items: [['usage', 'Usage'], ['analytics', 'Analytics'], ['webhooks', 'Webhooks'], ['marketplace', 'Marketplace'], ['plugins', 'Plugins']] },
-  { title: 'Account', items: [['set', 'Settings']] },
+  { title: 'Workspace', items: [['home', 'Home'], ['bots', 'Bots'], ['inbox', 'Inbox'], ['timeline', 'Tasks'], ['actionlog', 'Activity'], ['goals', 'Goals'], ['search', 'Global Search']] },
+  { title: 'Agents & Automations', items: [['skills', 'Skills'], ['routines', 'Routines'], ['workflow', 'Workflow Builder'], ['swarm', 'Agent Swarms']] },
+  { title: 'Knowledge & Insights', items: [['memory', 'Memory & Knowledge'], ['spaces', 'Spaces'], ['analytics', 'Analytics'], ['usage', 'Usage & Budgets'], ['audit', 'Activity & Audit Logs']] },
+  { title: 'Connectors', items: [['plugins', 'Apps, Plugins & MCP'], ['marketplace', 'Agent Templates'], ['providers', 'Models & Providers'], ['webhooks', 'Webhooks']] },
+  { title: 'Tools & Platform', items: [['computer', 'Computer'], ['files', 'Files'], ['controlCenter', 'Control Centre'], ['control', 'Device Control'], ['notifications', 'Notifications']] },
+  { title: 'Account', items: [['account', 'Account & Security'], ['apiKeys', 'API Keys'], ['set', 'Settings']] },
 ];
 
 const NAV_ICON = {
@@ -418,15 +575,24 @@ const NAV_ICON = {
   control: 'sliders', skills: 'skills', routines: 'routines', workflow: 'workflow',
   swarm: 'swarm', memory: 'memory', usage: 'usage', analytics: 'analytics',
   webhooks: 'webhooks', marketplace: 'marketplace', plugins: 'plugins', set: 'gear',
+  goals: 'tasks', spaces: 'workflow', actionlog: 'routines', files: 'computer', search: 'search', audit: 'usage',
+  notifications: 'inbox', providers: 'bots', controlCenter: 'sliders',
+  timeline: 'tasks', account: 'gear', apiKeys: 'usage',
 };
 
 export function NavDrawer({ open, onClose, screen, onGo, badge = 0, account = 'Profile', email = '', bottomInset = 0 }) {
   const initials = (String(account || 'U').trim()[0] || 'U').toUpperCase();
+  const [expanded, setExpanded] = useState('Workspace');
+  useEffect(() => {
+    if (!open) return;
+    const group = NAV_GROUPS.find((g) => g.items.some(([key]) => key === screen));
+    if (group) setExpanded(group.title);
+  }, [open, screen]);
   return (
     <Modal transparent visible={open} animationType="fade" statusBarTranslucent onRequestClose={onClose}>
       <View style={{ flex: 1, flexDirection: 'row' }}>
         <Pressable style={{ flex: 1, backgroundColor: '#0F172A55' }} onPress={onClose} />
-        <Pressable onPress={() => { }} style={{ width: 300, backgroundColor: '#FFFFFF', borderTopRightRadius: 0 }}>
+        <Pressable onPress={() => { }} style={{ width: Math.min(340, Dimensions.get('window').width * 0.86), backgroundColor: '#FFFFFF', borderTopRightRadius: 0 }}>
           <View style={{ paddingTop: 18 + 26, paddingHorizontal: 14, paddingBottom: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
               <View style={{ width: 42, height: 42, borderRadius: 21, backgroundColor: C.primary, alignItems: 'center', justifyContent: 'center' }}>
@@ -441,8 +607,11 @@ export function NavDrawer({ open, onClose, screen, onGo, badge = 0, account = 'P
           <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 8, paddingBottom: 20 + bottomInset }} showsVerticalScrollIndicator={false}>
             {NAV_GROUPS.map((group) => (
               <View key={group.title}>
-                <Text style={{ color: C.faint, fontSize: 10.5, fontWeight: '800', letterSpacing: 0.8, paddingHorizontal: 18, marginTop: 12, marginBottom: 4 }}>{group.title.toUpperCase()}</Text>
-                {group.items.map(([k, label]) => {
+                <Pressable onPress={() => setExpanded((v) => v === group.title ? '' : group.title)} accessibilityRole="button" accessibilityState={{ expanded: expanded === group.title }} style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 18, paddingVertical: 9, marginTop: 5 }}>
+                  <Text style={{ color: C.faint, fontSize: 10.5, fontWeight: '800', letterSpacing: 0.8 }}>{group.title.toUpperCase()}</Text>
+                  <Icon name="chevron" size={13} color={C.faint} width={2.4} style={{ transform: expanded === group.title ? [{ rotate: '90deg' }] : undefined }} />
+                </Pressable>
+                {expanded === group.title && group.items.map(([k, label]) => {
                   const on = screen === k;
                   return (
                     <Pressable key={k} onPress={() => onGo(k)}
@@ -476,18 +645,19 @@ export function NavDrawer({ open, onClose, screen, onGo, badge = 0, account = 'P
   );
 }
 
-export function BottomBar({ screen, onGo, badge = 0, onMore, bottomInset = 0, hidden }) {
+export function BottomBar({ screen, onGo, badge = 0, onMore, bottomInset = 0, hidden, compact = false }) {
   if (hidden) return null;
   const items = [
     { key: 'home', icon: 'home', label: 'Home' },
-    { key: 'bots', icon: 'bots', label: 'Bots' },
-    { key: 'inbox', icon: 'inbox', label: 'Inbox', badge: true },
+    { key: 'chat', icon: 'message', label: 'Chat' },
+    { key: 'work', icon: 'tasks', label: 'Work' },
+    { key: 'plugins', icon: 'plugins', label: 'Connect' },
   ];
-  const activeKeys = ['home', 'bots', 'inbox', 'computer', 'skills', 'routines', 'workflow', 'swarm', 'memory', 'usage', 'analytics', 'webhooks', 'marketplace', 'plugins', 'set', 'control'];
+  const activeKeys = ['home', 'bots', 'inbox', 'computer', 'skills', 'routines', 'workflow', 'swarm', 'memory', 'usage', 'analytics', 'webhooks', 'marketplace', 'plugins', 'set', 'control', 'timeline', 'goals', 'files', 'search', 'audit', 'actionlog', 'notifications', 'providers', 'controlCenter'];
   return (
     <View style={{
       flexDirection: 'row', backgroundColor: '#FFFFFF', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line,
-      paddingBottom: Math.max(10, bottomInset), paddingTop: 8,
+      paddingBottom: Math.max(compact ? 6 : 10, bottomInset), paddingTop: compact ? 5 : 8,
     }}>
       {items.map((it) => {
         const on = screen === it.key;
@@ -495,7 +665,7 @@ export function BottomBar({ screen, onGo, badge = 0, onMore, bottomInset = 0, hi
           <Pressable key={it.key} onPress={() => onGo(it.key)} style={{ flex: 1, alignItems: 'center', gap: 3 }}>
             <Icon name={it.icon} size={22} color={on ? C.primary : '#68738B'} width={on ? 2.4 : 2} />
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-              <Text style={{ color: on ? C.primary : '#68738B', fontSize: 10.5, fontWeight: on ? '800' : '600' }}>{it.label}</Text>
+            {!compact && <Text style={{ color: on ? C.primary : '#68738B', fontSize: 10.5, fontWeight: on ? '800' : '600' }}>{it.label}</Text>}
               {it.badge && badge > 0 ? <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: C.bad }} /> : null}
             </View>
           </Pressable>
@@ -504,12 +674,12 @@ export function BottomBar({ screen, onGo, badge = 0, onMore, bottomInset = 0, hi
       <Pressable onPress={onMore} style={{ flex: 1, alignItems: 'center', gap: 3 }}>
         <View style={{ width: 22, height: 22, alignItems: 'center', justifyContent: 'center' }}>
           <View style={{ flexDirection: 'row', gap: 3 }}>
-            <View style={{ width: 3.4, height: 3.4, borderRadius: 2, backgroundColor: activeKeys.includes(screen) && screen !== 'home' && screen !== 'bots' && screen !== 'inbox' ? C.primary : '#68738B' }} />
+              <View style={{ width: 3.4, height: 3.4, borderRadius: 2, backgroundColor: activeKeys.includes(screen) && !['home', 'bots', 'chat', 'work', 'plugins'].includes(screen) ? C.primary : '#68738B' }} />
             <View style={{ width: 3.4, height: 3.4, borderRadius: 2, backgroundColor: '#68738B' }} />
             <View style={{ width: 3.4, height: 3.4, borderRadius: 2, backgroundColor: '#68738B' }} />
           </View>
         </View>
-        <Text style={{ color: '#68738B', fontSize: 10.5, fontWeight: '600' }}>More</Text>
+        {!compact && <Text style={{ color: '#68738B', fontSize: 10.5, fontWeight: '600' }}>More</Text>}
       </Pressable>
     </View>
   );

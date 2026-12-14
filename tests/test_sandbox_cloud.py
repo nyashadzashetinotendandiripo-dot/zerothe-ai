@@ -19,8 +19,8 @@ class FakeTransport:
         self.exec_result = exec_result if exec_result is not None else {"stdout": "hi-cloud\n", "stderr": "", "exitCode": 0}
         self.fail_exec = fail_exec
 
-    def __call__(self, method, path, body=None):
-        self.calls.append((method, path))
+    def __call__(self, method, path, body=None, headers=None):
+        self.calls.append((method, path, body, headers))
         if path == "/v1/machines" and method == "POST":
             return {"id": "op_1", "machineId": "m_1", "state": "done"}
         if path == "/v1/operations/op_1":
@@ -30,6 +30,8 @@ class FakeTransport:
                 raise cloud.InstaBoxError("boom")
             return dict(self.exec_result)
         if path == "/v1/machines/m_1" and method == "DELETE":
+            if not headers or headers.get("X-Confirm-Delete") != "m_1":
+                raise AssertionError("machine delete needs X-Confirm-Delete")
             return {"id": "op_2", "state": "done"}
         raise AssertionError("unexpected call %s %s" % (method, path))
 
@@ -37,7 +39,7 @@ class FakeTransport:
 def run_with(transport, **kw):
     kw.setdefault("timeout", 120)
     with mock.patch.object(cloud.Client, "call", autospec=True) as m:
-        m.side_effect = lambda self, method, path, body=None: transport(method, path, body)
+        m.side_effect = lambda self, method, path, body=None, headers=None: transport(method, path, body, headers)
         with mock.patch.dict("os.environ", {"INSTABOX_API_KEY": "ibk_test"}):
             return cloud.run("echo hi", **kw)
 
@@ -49,18 +51,18 @@ class CloudBackend(unittest.TestCase):
         self.assertEqual(d["exit"], 0)
         self.assertIn("hi-cloud", d["output"])
         self.assertFalse(d["timed_out"])
-        methods = [m for m, _ in t.calls]
+        methods = [c[0] for c in t.calls]
         self.assertIn("DELETE", methods)   # machine always cleaned up
-        self.assertEqual(t.calls[0], ("POST", "/v1/machines"))
+        self.assertEqual(t.calls[0][:2], ("POST", "/v1/machines"))
 
     def test_create_body_defaults(self):
         bodies: list = []
         orig = FakeTransport.__call__
 
-        def spy(self, method, path, body=None):
+        def spy(self, method, path, body=None, headers=None):
             if path == "/v1/machines":
                 bodies.append(body)
-            return orig(self, method, path, body)
+            return orig(self, method, path, body, headers)
 
         with mock.patch.object(FakeTransport, "__call__", spy):
             run_with(FakeTransport())

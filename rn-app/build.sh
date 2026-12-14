@@ -61,6 +61,7 @@ for perm in [
     'android.permission.SYSTEM_ALERT_WINDOW',
     'android.permission.FOREGROUND_SERVICE',
     'android.permission.POST_NOTIFICATIONS',
+    'android.permission.REQUEST_INSTALL_PACKAGES',
     'android.permission.INTERNET',
     'com.android.alarm.permission.SET_ALARM',
     'android.permission.READ_CONTACTS',

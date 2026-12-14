@@ -48,6 +48,8 @@ GUIDE = """Job Hunt - how to use it
 2. SEARCH
    jobhunt_search_jobs(query, region, location). Regions: zw, za, africa, europe, uk, us,
    gulf, remote, global. Zimbabwe/South Africa/Africa boards come first by default.
+   Results from public ATS APIs are cached and indexed locally for fast repeat searches;
+   use local_first=false when you need provider-only results.
    jobhunt_read_job(job_id) pulls the advert text.
    jobhunt_analyze_job(job_id) extracts must-haves, ATS keywords and application needs.
    jobhunt_rank_jobs() scores everything in the tracker against the profile.
@@ -69,7 +71,9 @@ GUIDE = """Job Hunt - how to use it
    letter and certificates. jobhunt_send_application(pack) sends it through the Gmail
    connector (asks for approval first).
    jobhunt_apply_online(url) fills an online application form in the Bot's browser,
-   uploads the documents and stops before submit unless you approve it.
+   uploads the documents and stops before submit unless you approve it. Login, CAPTCHA,
+   identity checks and unusual-traffic pages pause for human takeover. Submissions are
+   idempotent and tracked as discovered -> filling -> awaiting_review -> submitted.
 
 Files live in shared/jobhunt/ and every generated PDF/Word file is attached to the chat.
 """
@@ -148,8 +152,8 @@ def profile_get(ctx, a):
              f"referees: {region['referees']}",
              f"Skills ({len(C.profile_skills(prof))}): " + (", ".join(C.profile_skills(prof)[:24]) or "none"),
              f"Roles: {len(prof.get('experience') or [])} | Education: {len(prof.get('education') or [])} | "
-             f"Certificates: {len((prof.get('documents') or {}).get('certificates') or [])}",
-             f"Preferences: {json.dumps(prof.get('preferences') or {}, ensure_ascii=False)}"]
+             f"Certificates: {len((C.as_dict(prof.get('documents'))).get('certificates') or [])}",
+             f"Preferences: {json.dumps(C.as_dict(prof.get('preferences')), ensure_ascii=False)}"]
     if missing:
         lines.append("Still missing: " + ", ".join(missing) + ". Use jobhunt_profile_save to add them.")
     else:
@@ -222,7 +226,8 @@ def register(api):
             "sources": _a("Limit to specific boards, e.g. ['linkedin','vacancymail','careerjunction']"),
             "companies": _a("Company ATS slugs, e.g. ['lever:shopify','greenhouse:stripe']"),
             "limit": _i("Max results (default 20, max 100)"),
-            "use_browser": _s("auto (default), always or never - use the Bot browser for JS/anti-bot sites")},
+            "use_browser": _s("auto (default), always or never - use the Bot browser for JS/anti-bot sites"),
+            "local_first": _b("Use the local SQLite job index before refreshing providers (default true)")},
            [], search_jobs),
 
         _t("read_job",
@@ -391,6 +396,7 @@ def register(api):
             "cover_letter_text": _s("Text to put in a cover-letter/message box"),
             "dry_run": _b("Fill only, do not submit (default true)"),
             "submit": _b("Press the final apply/submit button (requires dry_run=false and approval)"),
+            "idempotency_key": _s("Optional stable key so retries cannot submit twice"),
             "wait_ms": _i("Extra wait after page load (default 2500)"), "region": _s("Region override")},
            [], apply_online, risk="submit", needs_screen=True),
     ]

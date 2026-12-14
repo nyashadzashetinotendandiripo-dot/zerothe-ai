@@ -60,9 +60,10 @@ export async function api(path, opts = {}) {
   try {
     // instabox-port --private requires ?_token= in each request URL (not just the Bearer header).
     // API_BASE is kept clean; the token is appended per-request in api().
-    const sep = API_BASE.includes('?') ? '&' : '?';
-    const url = API_BASE + path + sep + '_token=' + encodeURIComponent(TOKEN);
-    const r = await fetch(url, {
+    const url = API_BASE + path;
+    const sep = url.includes('?') ? '&' : '?';
+    const requestUrl = url + sep + '_token=' + encodeURIComponent(TOKEN);
+    const r = await fetch(requestUrl, {
       ...rest,
       signal: ctl ? ctl.signal : undefined,
       headers: {
@@ -78,7 +79,17 @@ export async function api(path, opts = {}) {
     });
     if (r.status === 401) throw new Error('Not authorized');
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || data.detail || ('HTTP ' + r.status));
+    if (!r.ok) {
+      const payload = data.error != null ? data.error : data.detail;
+      let message = payload;
+      if (Array.isArray(payload)) {
+        message = payload.map((item) => item && (item.message || item.msg || item.detail)).filter(Boolean).join('; ');
+      } else if (payload && typeof payload === 'object') {
+        message = payload.message || payload.error || payload.detail;
+      }
+      if (message && typeof message === 'object') message = message.message || message.error || message.detail;
+      throw new Error(typeof message === 'string' && message ? message : ('HTTP ' + r.status));
+    }
     return data;
   } catch (e) {
     if (e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))) {
@@ -94,16 +105,35 @@ export async function api(path, opts = {}) {
 // flows pass the server the user just typed; everything else falls back to
 // the saved API_BASE). Adds the Bearer header + ?_token= the private port needs.
 async function authed(base, path, opts = {}) {
+  // Same rule as api(): a request that never answers must not leave a screen
+  // spinning forever. Callers can pass { timeout: ms } (the slow public tunnel
+  // can otherwise hold a 200 KB response for half a minute).
+  const { timeout, ...rest } = opts;
   const b = String(base || API_BASE || '').replace(/\/+$/, '');
   const url = b + path;
   const sep = url.includes('?') ? '&' : '?';
-  const r = await fetch(url + sep + '_token=' + encodeURIComponent(TOKEN), {
-    ...opts,
-    headers: { 'Authorization': 'Bearer ' + TOKEN, ...(opts.headers || {}) },
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || data.detail || ('HTTP ' + r.status));
-  return data;
+  let ctl = null, timer = null;
+  if (timeout && typeof AbortController !== 'undefined') {
+    ctl = new AbortController();
+    timer = setTimeout(() => { try { ctl.abort(); } catch (e) { /* ignore */ } }, timeout);
+  }
+  try {
+    const r = await fetch(url + sep + '_token=' + encodeURIComponent(TOKEN), {
+      ...rest,
+      signal: ctl ? ctl.signal : rest.signal,
+      headers: { 'Authorization': 'Bearer ' + TOKEN, ...(rest.headers || {}) },
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || data.detail || ('HTTP ' + r.status));
+    return data;
+  } catch (e) {
+    if (e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))) {
+      throw new Error('The server took too long to answer.');
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function tryConf(base, token) {          // validate before saving
@@ -194,7 +224,16 @@ export async function approvalDecide(base, aid, approve, remember = false, note 
 // ---------------------------------------------------------------- plugins & connectors
 // List every connector with connection status, fields and tools.
 export async function pluginsList(base) {
-  return authed(base, '/api/plugins');
+  // The public tunnel is bandwidth-bound: give the list a hard ceiling so the
+  // Connectors screen can show an error instead of spinning forever.
+  return authed(base, '/api/plugins', { timeout: 30000 });
+}
+
+// Install a reviewed catalog bundle on the server (the APK never receives its code or secrets).
+export async function pluginInstall(base, source) {
+  return authed(base, '/api/plugins/install', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source }),
+  });
 }
 
 // Start an OAuth sign-in. Returns { url } — open it in the system browser.
@@ -223,7 +262,11 @@ export async function pluginTest(base, pid) {
 // ---------------------------------------------------------------- MCP servers
 // List configured MCP servers with live status and tool counts.
 export async function mcpList(base) {
-  return authed(base, '/api/mcp');
+  return authed(base, '/api/mcp', { timeout: 15000 });
+}
+
+export async function mcpRegistrySearch(base, search) {
+  return authed(base, '/api/mcp/registry?search=' + encodeURIComponent(String(search || '')));
 }
 
 // Add or update one server, or import many: { import_json: '{"mcpServers": {...}}' }.
@@ -239,6 +282,45 @@ export async function mcpDelete(base, sid) {
 
 export async function mcpRestart(base, sid) {
   return authed(base, '/api/mcp/' + encodeURIComponent(sid) + '/restart', { method: 'POST' });
+}
+
+export async function mcpAuthStart(base, sid) {
+  return authed(base, '/api/mcp/' + encodeURIComponent(sid) + '/auth/start', { method: 'POST' });
+}
+
+// ------------------------------------------------------- live connector catalogue
+// Per-entry connection status generated from real MCP handshakes.
+export async function connectorLive(base, status = '', kind = '') {
+  const q = [];
+  if (status) q.push('status=' + encodeURIComponent(status));
+  if (kind) q.push('kind=' + encodeURIComponent(kind));
+  // This payload is ~200 KB before compression; the tunnel can take 10–20 s.
+  // A timeout keeps the Connectors screen usable when it stalls entirely.
+  return authed(base, '/api/connectors/live' + (q.length ? '?' + q.join('&') : ''), { timeout: 25000 });
+}
+
+// Probe one catalogue entry now: { kind, id }.
+export async function connectorVerify(base, kind, id) {
+  return authed(base, '/api/connectors/verify', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, id }),
+  });
+}
+
+// Turn a verified entry into a working MCP server: { kind, id }.
+export async function connectorConnect(base, kind, id, headers = null) {
+  return authed(base, '/api/connectors/connect', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, id, ...(headers ? { headers } : {}) }),
+  });
+}
+
+// Connect every verified credential-free connector at once.
+export async function connectorConnectAll(base, limit = 40) {
+  return authed(base, '/api/connectors/connect-all', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ limit }),
+  });
 }
 
 // ---------------------------------------------------------------- email (IMAP) connector
@@ -260,12 +342,32 @@ export async function emailCreateApprovals(base) {
 // ---------------------------------------------------------------- document upload & parsing
 export async function documentUpload(base, fileUri, fileName) {
   const form = new FormData();
+  const ext = String(fileName || '').split('.').pop().toLowerCase();
+  const mime = ({
+    pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    txt: 'text/plain', csv: 'text/csv', json: 'application/json', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    xlsm: 'application/vnd.ms-excel.sheet.macroEnabled.12', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  })[ext] || 'application/octet-stream';
   form.append('file', {
     uri: fileUri,
     name: fileName,
-    type: 'application/pdf',
+    type: mime,
   });
   return authed(base, '/api/document/upload', { method: 'POST', body: form });
+}
+
+export async function managedFileUpload(base, fileUri, fileName, mime = 'application/octet-stream') {
+  const form = new FormData();
+  form.append('file', { uri: fileUri, name: fileName || 'file.bin', type: mime });
+  return authed(base, '/api/files/upload', { method: 'POST', body: form });
+}
+
+export async function fileStorage(base) {
+  return authed(base, '/api/files/storage');
+}
+
+export async function processFile(base, fileId) {
+  return authed(base, '/api/files/' + encodeURIComponent(fileId) + '/process', { method: 'POST', body: '{}' });
 }
 
 // Sign in with Google: the reader app hands the verified Google ID token here
@@ -285,8 +387,9 @@ export function connectEvents({ since, onEvent, onConn, onSince }) {
   const open = () => {
     if (stop) return;
     // instabox-port --private requires ?_token= in each request URL
-    const sep = API_BASE.includes('?') ? '&' : '?';
-    es = new EventSource(`${API_BASE}/api/events?kind=mobile&since=${last}${sep}_token=${encodeURIComponent(TOKEN)}`, {
+    const eventUrl = `${API_BASE}/api/events?kind=mobile&since=${last}`;
+    const sep = eventUrl.includes('?') ? '&' : '?';
+    es = new EventSource(`${eventUrl}${sep}_token=${encodeURIComponent(TOKEN)}`, {
       headers: { Authorization: 'Bearer ' + TOKEN },
     });
     es.addEventListener('open', () => onConn(true));

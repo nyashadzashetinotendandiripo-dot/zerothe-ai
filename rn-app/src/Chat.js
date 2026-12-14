@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { View, Text, TextInput, Pressable, FlatList, StyleSheet, KeyboardAvoidingView, Platform, Image, ActivityIndicator, ScrollView, Alert, Linking, Animated, Easing } from 'react-native';
+import { View, Text, TextInput, Pressable, FlatList, StyleSheet, KeyboardAvoidingView, Platform, Image, ActivityIndicator, ScrollView, Alert, Linking, Animated, Easing, Dimensions, Modal } from 'react-native';
+import Svg, { Circle, Path, Text as SvgText } from 'react-native-svg';
 import { WebView } from 'react-native-webview';
 import { api, API_BASE, conf, agentMessages, threadExportText } from './session';
 import md from './md';
@@ -65,6 +66,26 @@ function AnsRow({ onSend, placeholder, secure = false }) {
   );
 }
 
+function SecureLoginForm({ onSend, hint }) {
+  const [username, setUsername] = useState(hint || '');
+  const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(false);
+  return (
+    <View style={{ gap: 7, marginTop: 8 }}>
+      <Text style={{ color: MUTED, fontSize: 11.5 }}>Credentials go directly to the browser sign-in form and are not added to chat history.</Text>
+      <TextInput value={username} onChangeText={setUsername} placeholder="Email or username" placeholderTextColor={MUTED} autoCapitalize="none" autoCorrect={false} keyboardType="email-address" style={st.ansIn} />
+      <TextInput value={password} onChangeText={setPassword} placeholder="Password" placeholderTextColor={MUTED} autoCapitalize="none" autoCorrect={false} secureTextEntry style={st.ansIn} />
+      <Pressable onPress={() => setRemember(!remember)} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 }} accessibilityRole="checkbox" accessibilityState={{ checked: remember }}>
+        <View style={{ width: 19, height: 19, borderRadius: 5, borderWidth: 1.5, borderColor: remember ? ACCENT : '#AAB3C2', backgroundColor: remember ? ACCENT : 'transparent', alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: '#fff', fontSize: 12, fontWeight: '900' }}>{remember ? '✓' : ''}</Text></View>
+        <Text style={{ color: MUTED, fontSize: 11.5 }}>Save in encrypted credential vault for this site</Text>
+      </Pressable>
+      <Pressable disabled={!password} onPress={() => onSend({ username, password, remember })} style={{ alignSelf: 'flex-start', borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: password ? ACCENT : OFF }}>
+        <Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>Continue securely</Text>
+      </Pressable>
+    </View>
+  );
+}
+
 function fmtT(it) {
   const d2 = parseDate(it);
   return d2 ? d2.toTimeString().slice(0, 5) : '';
@@ -80,6 +101,201 @@ function _fmtSize(n) {
 }
 
 const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+const pendingMessageFile = (threadId) => (FileSystem.documentDirectory || '') + 'pending-message-' + String(threadId || '').replace(/[^a-zA-Z0-9_-]/g, '_') + '.json';
+const pendingQueue = (value) => Array.isArray(value) ? value : (value && typeof value === 'object' ? [value] : []);
+function mcpAppResource(raw, csp) {
+  const list = (key) => Array.isArray(csp && csp[key]) ? csp[key].filter((x) => typeof x === 'string' && /^(?:https:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?|wss:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?)$/.test(x)).slice(0, 24) : [];
+  const urls = (key) => list(key).join(' ') || "'none'";
+  const policy = [
+    "default-src 'none'",
+    "script-src 'unsafe-inline' 'unsafe-eval' data: " + urls('resourceDomains'),
+    "style-src 'unsafe-inline' data: " + urls('resourceDomains'),
+    "img-src data: blob: " + urls('resourceDomains'),
+    "font-src data: " + urls('resourceDomains'),
+    "media-src data: blob: " + urls('resourceDomains'),
+    "connect-src " + urls('connectDomains'),
+    "frame-src " + urls('frameDomains'),
+    "base-uri 'self' " + urls('baseUriDomains'),
+    "object-src 'none'", "form-action 'none'",
+  ].join('; ');
+  let html = String(raw || '');
+  if (!/<html(?:\s[^>]*)?>/i.test(html)) html = `<!doctype html><html><head></head><body>${html}</body></html>`;
+  if (!/<head(?:\s[^>]*)?>/i.test(html)) html = html.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}<head></head>`);
+  const tag = `<meta http-equiv="Content-Security-Policy" content="${policy.replace(/&/g, '&amp;').replace(/\"/g, '&quot;')}">`;
+  return html.replace(/<head(?:\s[^>]*)?>/i, (m) => m + tag);
+}
+function mcpAppDocument() {
+  return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src about:; connect-src 'none'; object-src 'none'; base-uri 'none'"><style>html,body,#view{margin:0;width:100%;height:100%;border:0;overflow:hidden}#view{display:block;background:white}</style></head><body><iframe id="view" title="MCP App" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe><script>(function(){var frame=document.getElementById('view'),ready=false;function nativeSend(m){try{window.ReactNativeWebView.postMessage(JSON.stringify({__mcpAppMessage:m}));}catch(e){}}function sendToView(m){if(frame&&frame.contentWindow)frame.contentWindow.postMessage(m,'*');}window.__mcpHostSend=function(m){if(!m||typeof m!=='object')return;if(m.method==='ui/notifications/sandbox-resource-ready'){var p=m.params||{};if(typeof p.html==='string')frame.srcdoc=p.html;return;}sendToView(m);};frame.addEventListener('load',function(){if(!ready){ready=true;nativeSend({jsonrpc:'2.0',method:'ui/notifications/sandbox-proxy-ready',params:{}});}});window.addEventListener('message',function(e){if(e.source!==frame.contentWindow)return;var m=e.data;if(!m||typeof m!=='object')return;if(typeof m.method==='string'&&m.method.indexOf('ui/notifications/sandbox-')===0)return;nativeSend(m);});})();</script></body></html>`;
+}
+
+function McpAppFrame({ app, callId, botId, threadId, send, displayMode, onDisplayMode, onHeight, theme, height }) {
+  const ref = useRef(null);
+  const initialized = useRef(false);
+  const declaredModes = useRef(['inline']);
+  const sendHost = (message) => {
+    try {
+      if (!ref.current) return;
+      const packet = JSON.stringify(message).replace(/</g, '\\u003c');
+      ref.current.injectJavaScript(`window.__mcpHostSend(${packet});true;`);
+    } catch (_e) {}
+  };
+  useEffect(() => {
+    if (initialized.current) sendHost({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme } });
+  }, [theme]);
+  const respond = (message, result, error) => {
+    if (!ref.current || message?.id == null) return;
+    sendHost(error ? { jsonrpc: '2.0', id: message.id, error: { code: -32000, message: String(error) } } : { jsonrpc: '2.0', id: message.id, result });
+  };
+  return <WebView ref={ref} originWhitelist={['about:blank']} javaScriptEnabled domStorageEnabled={false} allowFileAccess={false}
+    allowUniversalAccessFromFileURLs={false} mixedContentMode="never" source={{ html: mcpAppDocument() }}
+    style={{ width: '100%', height: displayMode === 'fullscreen' ? '100%' : (displayMode === 'pip' ? 190 : (height || 300)), backgroundColor: '#fff' }}
+    onShouldStartLoadWithRequest={(request) => request.url === 'about:blank'}
+    onMessage={(ev) => {
+      let msg; try { const outer = JSON.parse(ev.nativeEvent.data || '{}'); msg = outer.__mcpAppMessage || outer; if (typeof msg === 'string') msg = JSON.parse(msg); } catch (_e) { return; }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.method === 'ui/notifications/sandbox-proxy-ready') {
+        sendHost({ jsonrpc: '2.0', method: 'ui/notifications/sandbox-resource-ready', params: { html: mcpAppResource(app.html, app.csp) } });
+        return;
+      }
+      if (msg.method === 'ui/initialize') {
+        const declared = msg.params?.appCapabilities?.availableDisplayModes;
+        declaredModes.current = Array.isArray(declared) ? declared.filter((x) => ['inline', 'fullscreen', 'pip'].includes(x)) : ['inline'];
+        respond(msg, { protocolVersion: msg.params?.protocolVersion || '2026-01-26', hostInfo: { name: 'ZerotheBot', version: '1.0' },
+          hostCapabilities: { openLinks: {}, serverTools: { listChanged: false }, serverResources: { listChanged: false }, sandbox: { permissions: {}, csp: app.csp || {} } },
+          hostContext: { toolInfo: { id: callId, tool: app.tool || {} }, theme: theme || 'light', displayMode,
+            availableDisplayModes: ['inline', 'fullscreen', 'pip'], containerDimensions: { maxWidth: Math.max(320, Dimensions.get('window').width - 20), maxHeight: Math.max(480, Dimensions.get('window').height - 80) },
+            locale: Intl.DateTimeFormat().resolvedOptions().locale || 'en', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+            styles: { variables: theme === 'dark' ? {
+              '--color-background-primary': '#111827', '--color-background-secondary': '#1F2937',
+              '--color-text-primary': '#F9FAFB', '--color-text-secondary': '#D1D5DB', '--color-border-primary': '#374151',
+              '--color-accent': '#3B82F6', '--font-sans': 'system-ui, sans-serif',
+            } : {
+              '--color-background-primary': '#FFFFFF', '--color-background-secondary': '#F3F6FC',
+              '--color-text-primary': '#111827', '--color-text-secondary': '#475569', '--color-border-primary': '#E5E9F2',
+              '--color-accent': '#2563EB', '--font-sans': 'system-ui, sans-serif',
+            } },
+            platform: 'mobile', deviceCapabilities: { touch: true, hover: false } } });
+        return;
+      }
+      if (msg.method === 'ui/notifications/initialized' || msg.method === 'notifications/initialized') {
+        initialized.current = true;
+        sendHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: app.tool?.arguments || {} } });
+        sendHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: app.tool_result || { content: [] } });
+        return;
+      }
+      if (String(msg.method || '').startsWith('ui/notifications/sandbox-')) return;
+      if (msg.method === 'ui/notifications/size-changed') { const h = Number(msg.params?.height); if (Number.isFinite(h)) onHeight?.(Math.max(180, Math.min(850, Math.round(h)))); return; }
+      if (msg.method === 'ping') { respond(msg, {}); return; }
+      if (msg.id != null && !initialized.current) { respond(msg, null, 'Complete the MCP App initialize handshake before sending requests.'); return; }
+      if (msg.method === 'tools/list' || msg.method === 'resources/list') {
+        if (!app.server_id || !botId) { respond(msg, null, 'This app is not linked to an authorized MCP server.'); return; }
+        const suffix = msg.method === 'tools/list' ? 'tools' : 'resources';
+        api(`/api/mcp/${encodeURIComponent(app.server_id)}/apps/${suffix}?bot_id=${encodeURIComponent(botId)}`).then((out) => respond(msg, out)).catch((e) => respond(msg, null, e.message || 'List could not be loaded.'));
+        return;
+      }
+      if (msg.method === 'ui/message') {
+        const content = msg.params?.content;
+        const prompt = Array.isArray(content) ? content.map((x) => x?.text || '').join('\n') : (content && typeof content === 'object' ? String(content.text || '') : String(msg.params?.text || ''));
+        if (prompt.trim()) send(prompt.trim()); respond(msg, {}); return;
+      }
+      if (msg.method === 'ui/open-link') {
+        const url = String(msg.params?.url || '');
+        if (!/^https:\/\//i.test(url)) { respond(msg, null, 'Only HTTPS links can be opened.'); return; }
+        Alert.alert('Open link?', url, [{ text: 'Cancel', style: 'cancel', onPress: () => respond(msg, null, 'User cancelled.') }, { text: 'Open', onPress: () => { Linking.openURL(url).catch(() => {}); respond(msg, {}); } }]); return;
+      }
+      if (msg.method === 'tools/call') {
+        const name = String(msg.params?.name || ''), args = msg.params?.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
+        if (!app.server_id || !botId) { respond(msg, null, 'This app is not linked to an authorized bot connector.'); return; }
+        Alert.alert('Allow connector action?', `${app.server_name || 'MCP connector'} wants to run “${name}”.\n\nReview the arguments before continuing:\n${JSON.stringify(redactMcpArgs(args)).slice(0, 900)}`, [
+          { text: 'Cancel', style: 'cancel', onPress: () => respond(msg, null, 'User cancelled this action.') },
+          { text: 'Allow once', onPress: async () => { try { const out = await api(`/api/mcp/${encodeURIComponent(app.server_id)}/apps/call`, { method: 'POST', body: JSON.stringify({ bot_id: botId, name, arguments: args, confirmed: true }) }); respond(msg, out); sendHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: out }); }
+            catch (e) { const message = e.message || 'Connector action failed.'; sendHost({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [{ type: 'text', text: String(message).slice(0, 2000) }], isError: true } }); respond(msg, null, message); } } },
+        ]); return;
+      }
+      if (msg.method === 'resources/read') {
+        if (!app.server_id || !botId) { respond(msg, null, 'This app is not linked to an authorized MCP server.'); return; }
+        api(`/api/mcp/${encodeURIComponent(app.server_id)}/apps/resource`, { method: 'POST', body: JSON.stringify({ bot_id: botId, uri: String(msg.params?.uri || '') }) }).then((out) => respond(msg, out)).catch((e) => respond(msg, null, e.message || 'Resource read failed.')); return;
+      }
+      if (msg.method === 'ui/update-model-context') {
+        if (!app.server_id || !botId || !threadId) { respond(msg, null, 'This app is not linked to an authorized conversation.'); return; }
+        api(`/api/mcp/${encodeURIComponent(app.server_id)}/apps/context`, { method: 'POST', body: JSON.stringify({ bot_id: botId, thread_id: threadId, context: msg.params || {} }) }).then((out) => respond(msg, out)).catch((e) => respond(msg, null, e.message || 'Context could not be saved.')); return;
+      }
+      if (msg.method === 'ui/request-display-mode') {
+        const requested = String(msg.params?.mode || 'inline');
+        const next = declaredModes.current.includes(requested) && ['inline', 'fullscreen', 'pip'].includes(requested) ? requested : displayMode;
+        respond(msg, { mode: next });
+        if (next !== displayMode) { onDisplayMode?.(next); sendHost({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { displayMode: next } }); }
+        return;
+      }
+      if (msg.method === 'notifications/message' || msg.method === 'ui/resource-teardown' || msg.method === 'ui/notifications/request-teardown') { if (msg.id != null) respond(msg, {}); return; }
+      if (msg.id != null) respond(msg, null, 'Unsupported MCP App request method: ' + String(msg.method || ''));
+    }} />;
+}
+function redactMcpArgs(value) {
+  if (Array.isArray(value)) return value.slice(0, 30).map(redactMcpArgs);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  Object.keys(value).slice(0, 50).forEach((key) => {
+    out[key] = /password|secret|token|api.?key|credential|authorization/i.test(key) ? '[hidden]' : redactMcpArgs(value[key]);
+  });
+  return out;
+}
+
+function ImageMarkupEditor({ image, onClose, onSave }) {
+  const [natural, setNatural] = useState({ width: 1, height: 1 });
+  const [noteText, setNoteText] = useState('');
+  const [anchor, setAnchor] = useState({ x: 0.5, y: 0.5 });
+  const [strokes, setStrokes] = useState((image && image.markup && image.markup.strokes) || []);
+  const [comments, setComments] = useState((image && image.markup && image.markup.comments) || []);
+  const [frame, setFrame] = useState({ width: Dimensions.get('window').width - 32, height: Dimensions.get('window').height * 0.55 });
+  const current = useRef([]);
+  const scale = Math.min(frame.width / natural.width, frame.height / natural.height);
+  const width = Math.max(1, natural.width * (Number.isFinite(scale) ? scale : 1));
+  const height = Math.max(1, natural.height * (Number.isFinite(scale) ? scale : 1));
+  const uri = image && (image.uri || ('data:' + image.type + ';base64,' + image.data));
+  const point = (event) => ({ x: Math.max(0, Math.min(1, event.nativeEvent.locationX / width)), y: Math.max(0, Math.min(1, event.nativeEvent.locationY / height)) });
+  const touchStart = (event) => { const p = point(event); current.current = [p]; setAnchor(p); };
+  const touchMove = (event) => { const p = point(event); if (current.current.length < 100) current.current = [...current.current, p]; setAnchor(p); };
+  const touchEnd = () => { if (current.current.length > 1) setStrokes((prev) => [...prev, current.current]); current.current = []; };
+  const addComment = () => {
+    const text = noteText.trim();
+    if (!text) return;
+    if (comments.length >= 20) { Alert.alert('Comment limit reached', 'An image can have up to 20 numbered comments.'); return; }
+    setComments((prev) => [...prev, { x: anchor.x, y: anchor.y, text: text.slice(0, 500) }]);
+    setNoteText('');
+  };
+  return (
+    <Modal visible animationType="slide" onRequestClose={onClose}>
+      <View style={{ flex: 1, backgroundColor: '#F6F7FB', paddingTop: 20, paddingHorizontal: 16, paddingBottom: 20 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+          <Text style={{ color: '#0F172A', fontSize: 18, fontWeight: '800', flex: 1 }}>Mark up image</Text>
+          <Pressable onPress={onClose} hitSlop={8}><Text style={{ color: '#475569', fontWeight: '700' }}>Cancel</Text></Pressable>
+        </View>
+        <Text style={{ color: '#64748B', fontSize: 12, marginBottom: 8 }}>Draw over the image. Tap where a numbered comment should point, write the change request, then save.</Text>
+        <View style={{ flex: 1, minHeight: 180, alignItems: 'center', justifyContent: 'center' }} onLayout={(e) => setFrame({ width: Math.max(1, e.nativeEvent.layout.width), height: Math.max(1, e.nativeEvent.layout.height * 0.78) })}>
+          <View style={{ width, height, maxWidth: '100%', backgroundColor: '#fff', overflow: 'hidden' }} onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true} onResponderGrant={touchStart} onResponderMove={touchMove} onResponderRelease={touchEnd} onResponderTerminate={touchEnd}>
+            {!!uri && <Image source={{ uri }} resizeMode="stretch" onLoad={(e) => setNatural({ width: Math.max(1, e.nativeEvent.source.width || 1), height: Math.max(1, e.nativeEvent.source.height || 1) })} style={{ position: 'absolute', width: '100%', height: '100%' }} />}
+            <Svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} pointerEvents="none">
+              {[...strokes, ...(current.current.length > 1 ? [current.current] : [])].map((stroke, i) => <Path key={'s' + i} d={(stroke || []).map((p, j) => `${j ? 'L' : 'M'} ${Number(p.x || 0) * width} ${Number(p.y || 0) * height}`).join(' ')} stroke="#EF4444" strokeWidth={3} fill="none" strokeLinecap="round" strokeLinejoin="round" />)}
+              {comments.map((c, i) => <React.Fragment key={'c' + i}><Circle cx={c.x * width} cy={c.y * height} r={13} fill="#2563EB" /><SvgText x={c.x * width} y={c.y * height + 4} fontSize="11" fontWeight="bold" fill="#fff" textAnchor="middle">{String(i + 1)}</SvgText></React.Fragment>)}
+            </Svg>
+          </View>
+        </View>
+        <View style={{ flexDirection: 'row', gap: 8, marginVertical: 8 }}>
+          <TextInput value={noteText} onChangeText={setNoteText} placeholder={`Comment for point ${comments.length + 1}`} placeholderTextColor="#6B7280" style={{ flex: 1, backgroundColor: '#fff', borderWidth: 1, borderColor: '#E5E9F2', borderRadius: 12, paddingHorizontal: 12, color: '#0F172A' }} />
+          <Pressable onPress={addComment} style={{ backgroundColor: '#EAF0FE', borderRadius: 12, justifyContent: 'center', paddingHorizontal: 14 }}><Text style={{ color: '#2563EB', fontWeight: '800' }}>Add point</Text></Pressable>
+        </View>
+        <ScrollView style={{ maxHeight: 130 }}>
+          {comments.map((c, i) => <View key={i} style={{ flexDirection: 'row', gap: 8, marginVertical: 3, alignItems: 'center' }}><Text style={{ color: '#2563EB', fontWeight: '900' }}>{i + 1}.</Text><Text style={{ color: '#0F172A', flex: 1, fontSize: 12 }}>{c.text}</Text><Pressable onPress={() => setComments((prev) => prev.filter((_x, j) => j !== i))}><Text style={{ color: '#E5484D' }}>Remove</Text></Pressable></View>)}
+        </ScrollView>
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+          <Pressable onPress={() => { setStrokes([]); setComments([]); }} style={{ flex: 1, borderWidth: 1, borderColor: '#E5E9F2', borderRadius: 13, padding: 12, alignItems: 'center' }}><Text style={{ color: '#475569', fontWeight: '700' }}>Clear marks</Text></Pressable>
+          <Pressable onPress={() => onSave({ strokes: strokes.slice(0, 12), comments: comments.slice(0, 20) })} style={{ flex: 1, backgroundColor: '#2563EB', borderRadius: 13, padding: 12, alignItems: 'center' }}><Text style={{ color: '#fff', fontWeight: '800' }}>Save markup</Text></Pressable>
+        </View>
+      </View>
+    </Modal>
+  );
+}
 
 // Upload files as multipart data as soon as they are selected.  The message
 // request then carries small file IDs instead of embedding megabytes of base64
@@ -124,14 +340,26 @@ function plainText(src) {
 }
 
 // If a model forgets a UI block while explicitly asking the user to choose,
-// turn its short bullet choices into safe, ordinary chat replies automatically.
+// turn its short bullet/numbered choices into safe, ordinary chat replies automatically.
 function suggestedReplies(src) {
   const text = uiPlain(String(src || '')).trim();
   if (!text || !/(\?|choose|pick one|which option|which would|would you prefer|select one|reply with|tell me which)/i.test(text)) return [];
-  const lines = text.split(/\r?\n/).map((line) => line.trim());
-  const options = lines.map((line) => line.replace(/^(?:[-*â€¢]|\d+[.)])\s+/, '').replace(/[.!?]+$/, '').trim())
-    .filter((line, i) => line && line !== lines[i] && line.length <= 100 && !/^https?:\/\//i.test(line));
-  if (options.length) return [...new Set(options)].slice(0, 4).map((label) => ({ label, reply: label }));
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  // Only treat actual list items as choices. This avoids echoing the bot's own
+  // question/greeting back as a "suggested reply" (QA bug: bot greeting was shown
+  // as a tappable suggestion, which is not a plausible user reply).
+  const options = [];
+  for (const line of lines) {
+    const m = line.match(/^(?:[-*\u2022]|\d+[.)])\s+(.+)/);
+    if (!m) continue;
+    const label = m[1].replace(/[.!?]+$/, '').trim();
+    if (!label || label.length > 100 || /^https?:\/\//i.test(label)) continue;
+    // Skip labels that are basically the whole message/question echoed back.
+    if (text.length < 220 && label.toLowerCase() === text.toLowerCase().replace(/[.!?]+$/, '').trim()) continue;
+    options.push(label);
+  }
+  const uniq = [...new Set(options)];
+  if (uniq.length >= 2) return uniq.slice(0, 4).map((label) => ({ label, reply: label }));
 
   // Turn natural either/or questions into taps too. This gives users a clear
   // next step when a provider asks in prose and forgets to emit a ui block.
@@ -187,6 +415,15 @@ function ChatBackdrop() {
 }
 
 const TOOL_GLYPH = { running: 'running', ok: 'done', error: 'error', denied: 'denied', blocked: 'blocked' };
+const RECOVERY_LABEL = {
+  approve: 'Review and approve the requested action',
+  reconnect: 'Reconnect the provider or connector',
+  retry: 'Retry the failed step',
+  review_task: 'Review the task details and input',
+  open_usage: 'Review usage and provider billing settings',
+  start_new_chat: 'Start a new chat with a shorter request',
+  open_computer: 'Reopen the Bot computer and retry',
+};
 
 // One assistant message can carry several rows (the text plus each tool call), and
 // they share the message id â€” so identity needs the type and the tool call id.
@@ -243,6 +480,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const composerRef = useRef(null);
   const sendLockRef = useRef(false);
   const failedRequestRef = useRef(null);
+  const sendRef = useRef(null);
+  const queueReadyRef = useRef(false);
+  const onlineBeforeRef = useRef(false);
   const [spaceSaving, setSpaceSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [liveFull, setLiveFull] = useState(false);
@@ -253,18 +493,18 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [typeText, setTypeText] = useState('');                    // text posted to the live desktop
   const [typeBusy, setTypeBusy] = useState(false);
   const [zoom, setZoom] = useState(1);                             // live desktop fit scale
-  // Real bot-browser takeover: screen.jpg polling + /screen/input taps.
-  // The phone streams the machine's X desktop (VNC) by default; this instead shows
-  // the Bot's own browser tab and lets the user tap/click inside it.
+  // Bot-browser takeover uses the persistent VM desktop stream. There is no
+  // screenshot polling surface in the user-facing takeover flow.
   const [browserOpen, setBrowserOpen] = useState(false);           // full-screen browser view visible
   const [controlling, setControlling] = useState(false);           // user is driving (takeover started)
-  const [browserShot, setBrowserShot] = useState(null);            // screen.jpg uri
-  const [browserW, setBrowserW] = useState(1280);                  // real screenshot width
-  const [browserH, setBrowserH] = useState(800);                   // real screenshot height
+  const [browserDesktopUrl, setBrowserDesktopUrl] = useState('');  // real InstaBox noVNC stream
   const [browserErr, setBrowserErr] = useState('');
-  const browserRef = useRef(null);                                 // the <Image> layout ref
-  const browserPoll = useRef(null);                                // interval id
+  const [browserText, setBrowserText] = useState('');
+  const [browserTextBusy, setBrowserTextBusy] = useState(false);
+  const browserOpenRef = useRef(false);                            // takeover view still open
   const [attachOpen, setAttachOpen] = useState(false);              // photo/file chooser sheet
+  const [markupTarget, setMarkupTarget] = useState(null);
+  const [screenCaptureBusy, setScreenCaptureBusy] = useState(false);
   const [filePrev, setFilePrev] = useState(null);                   // {name, path, mime, url} for side preview
   const [histOpen, setHistOpen] = useState(false);
   const [histQ, setHistQ] = useState('');
@@ -286,12 +526,40 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [theme, setTheme] = useState('light');   // 'light' | 'dark'
   const pickTheme = (next) => { applyTheme(next); setTheme(next); };
   const [online, setOnline] = useState(true);    // SSE / poll connection state
+  const [queueReady, setQueueReady] = useState(false);
   const [notifCount, setNotifCount] = useState(0); // unread notification count
   const [chatSearch, setChatSearch] = useState(''); // filter messages in this thread
   const [searchOpen, setSearchOpen] = useState(false); // shows/hides the search bar
   const [schedTime, setSchedTime] = useState(null); // scheduled send epoch ms
   const [proactiveMsgs, setProactiveMsgs] = useState([]); // agent-initiated messages
   const [proactiveLoaded, setProactiveLoaded] = useState(false);
+  const [mcpAppHeights, setMcpAppHeights] = useState({});
+  const [mcpAppModes, setMcpAppModes] = useState({});
+  useEffect(() => {
+    let live = true;
+    failedRequestRef.current = [];
+    queueReadyRef.current = false;
+    onlineBeforeRef.current = false;
+    setQueueReady(false);
+    setErr('');
+    const restore = async () => {
+      if (!thread?.id || !FileSystem.documentDirectory) { queueReadyRef.current = true; setQueueReady(true); return; }
+      try {
+        const path = pendingMessageFile(thread.id);
+        const info = await FileSystem.getInfoAsync(path);
+        if (!info.exists) return;
+        const queued = pendingQueue(JSON.parse(await FileSystem.readAsStringAsync(path))).filter((q) => q && q.threadId === thread.id && q.requestId && q.text);
+        if (!live || !queued.length) return;
+        failedRequestRef.current = queued;
+        setText(queued[0].text);
+        setItems((prev) => [...prev, ...queued.filter((q) => !prev.some((item) => item && item.requestId === q.requestId)).map((q) => ({ id: 'pending-' + q.requestId, type: 'user', text: q.text, requestId: q.requestId, ts: (q.savedAt || Date.now()) / 1000, pending: true }))]);
+        setErr(queued.length > 1 ? queued.length + ' messages are saved on this device and waiting to retry.' : 'A message is saved on this device and waiting to retry.');
+      } catch (e) { note('offline-queue', e, 'restore pending chat message'); }
+      finally { if (live) { queueReadyRef.current = true; onlineBeforeRef.current = false; setQueueReady(true); } }
+    };
+    restore();
+    return () => { live = false; };
+  }, [thread?.id]);
   // Tell the hardware back button to close open sheets/modals instead of quitting.
   useEffect(() => {
     if (!modalOpenRef) return;
@@ -307,7 +575,6 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   }, [histOpen, pick, attachOpen, liveFull, browserOpen, modalOpenRef]);
   useEffect(() => {
     return () => {
-      if (browserPoll.current) { clearInterval(browserPoll.current); browserPoll.current = null; }
       if (deleteTimerRef.current) { clearTimeout(deleteTimerRef.current); deleteTimerRef.current = null; }
     };
   }, []);
@@ -356,11 +623,13 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     try {
       const d = await api('/api/threads/' + thread.id, { timeout: 15000 });
       apply(d, !!quiet);
+      return true;
     } catch (e) {
       // Keep the screen usable even if the first load is slow â€” polling will
       // retry automatically, so "stuck on loading" never happens.
       noteOnce('load', 'net', e, 'thread ' + thread.id);
       if (!quiet) setErr(String(e.message || e));
+      return false;
     }
     setLoading(false);
   }, [thread.id, apply]);
@@ -471,8 +740,10 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const _origLoad = load;
   const loadWithConn = async (quiet) => {
     try {
-      await _origLoad(quiet);
-      if (!online) setOnline(true);
+      const ok = await _origLoad(quiet);
+      if (ok) { if (!online) setOnline(true); }
+      else if (online) setOnline(false);
+      return !!ok;
     } catch (e) {
       if (online) setOnline(false);
       throw e;
@@ -555,6 +826,26 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     } catch (e) { note('upload', e, 'camera'); Alert.alert('Could not capture photo', String(e?.message || e)); }
   };
 
+  const pointAndChat = async () => {
+    if (!activeBotId) { Alert.alert('Select a Bot first', 'Open this conversation from the Bot you want to work with.'); return; }
+    if (attachments.length >= 6) { Alert.alert('Attachment limit reached', 'A message can contain up to 6 files. Remove a file before capturing the screen.'); return; }
+    setScreenCaptureBusy(true);
+    try {
+      const { token } = conf();
+      if (!token) throw new Error('Sign in again to capture this Bot’s screen.');
+      const target = (FileSystem.cacheDirectory || FileSystem.documentDirectory || '') + 'point-chat-' + Date.now() + '.jpg';
+      const url = API_BASE + '/api/bots/' + encodeURIComponent(activeBotId) + '/screen.jpg?token=' + encodeURIComponent(token) + '&q=78';
+      const downloaded = await FileSystem.downloadAsync(url, target);
+      if (downloaded.status < 200 || downloaded.status >= 300) throw new Error('The Bot screen could not be captured. Open its computer once and retry.');
+      const uploaded = await uploadChatFile(downloaded.uri, 'selected-screen-region.jpg', 'image/jpeg');
+      const index = attachments.length;
+      setAttachments((prev) => [...prev, uploaded].slice(0, 6));
+      setAttachOpen(false);
+      setMarkupTarget(index);
+    } catch (e) { note('point-chat', e, 'capture bot screen'); Alert.alert('Could not capture screen', String(e.message || e)); }
+    finally { setScreenCaptureBusy(false); }
+  };
+
   const pickFile = async () => {
     try {
       const result = await DocumentPicker.getDocumentAsync({
@@ -580,9 +871,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     }
   };
 
-  const send = async (widgetText, retryRequestId = '') => {
-    const fromWidget = typeof widgetText === 'string';
-    const t = fromWidget ? widgetText.trim() : text.trim();
+  const send = async (widgetText, retryRequestId = '', retryPayload = null) => {
+    const fromWidget = typeof widgetText === 'string' && !retryPayload;
+    const t = retryPayload ? String(retryPayload.text || '').trim() : (fromWidget ? widgetText.trim() : text.trim());
     if (!t && (!attachments.length || fromWidget)) return;
     if (!fromWidget && attachments.length > 6) {
       Alert.alert('Too many attachments', 'A message can contain up to 6 files.');
@@ -598,7 +889,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     if (!thread?.id || sendLockRef.current || busyRef.current) return;
     // Feature 12: scheduled send â€” if a time is set and we haven't reached it,
     // stash the message and fire again at the scheduled time.
-    if (!fromWidget && schedTime && Date.now() < schedTime) {
+    if (!retryPayload && !fromWidget && schedTime && Date.now() < schedTime) {
       try {
         await api('/api/threads/' + thread.id + '/schedule', { method: 'POST', body: JSON.stringify({ text: t, run_at: schedTime / 1000 }) });
         setText(''); setAttachments([]); setSchedTime(null);
@@ -606,10 +897,35 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       } catch (e) { Alert.alert('Could not schedule', String(e?.message || e)); }
       return;
     }
-    sendLockRef.current = true;
     const requestId = retryRequestId || ('msg-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
     const pid = replyTo ? replyTo.id : 0;
-    const snapshot = t;
+    let snapshot = t;
+    if (!fromWidget) {
+      const annotations = attachments.filter((a) => a && a.markup && ((a.markup.comments || []).length || (a.markup.strokes || []).length));
+      if (annotations.length) {
+        const notes = annotations.map((a, index) => {
+          const comments = (a.markup.comments || []).slice(0, 20).map((c, i) => `${i + 1}. At ${(Number(c.x || 0) * 100).toFixed(0)}% across and ${(Number(c.y || 0) * 100).toFixed(0)}% down: ${String(c.text || '').slice(0, 500)}`);
+          const strokes = (a.markup.strokes || []).slice(0, 12).map((stroke) => (stroke || []).slice(0, 60).map((p) => `${Math.round(Number(p.x || 0) * 100)},${Math.round(Number(p.y || 0) * 100)}`).join(' → ')).filter(Boolean);
+          return `${a.name || 'Attached image ' + (index + 1)}${comments.length ? '\nNumbered comments:\n' + comments.join('\n') : ''}${strokes.length ? '\nMarked regions, approximate normalized coordinates: ' + strokes.join(' | ') : ''}`;
+        }).join('\n\n');
+        snapshot = (snapshot ? snapshot + '\n\n' : '') + 'Image review instructions (the original attached image is included):\n' + notes;
+      }
+    }
+    const pending = pendingQueue(failedRequestRef.current);
+    if (pending.length && !retryPayload) {
+      const queued = { threadId: thread.id, requestId, text: snapshot, parentId: pid,
+        fileIds: attachments.map((a) => a.file_id).filter(Boolean), savedAt: Date.now() };
+      const nextQueue = [...pending, queued];
+      failedRequestRef.current = nextQueue;
+      setText(''); setAttachments([]); setReplyTo(null); setErr(nextQueue.length + ' messages are saved on this device and waiting to retry.');
+      setItems((prev) => [...prev, { id: 'pending-' + requestId, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }]);
+      try {
+        if (FileSystem.documentDirectory) await FileSystem.writeAsStringAsync(pendingMessageFile(thread.id), JSON.stringify(nextQueue), { encoding: FileSystem.EncodingType.UTF8 });
+        else Alert.alert('Message is not saved offline', 'Keep ZerotheBot open until the saved message queue can be sent.');
+      } catch (e) { note('offline-queue', e, 'persist queued chat message'); Alert.alert('Could not save message', 'This message could not be stored on the device. Keep the app open until it can be sent.'); }
+      return;
+    }
+    sendLockRef.current = true;
     setTurnFailed(false);
     breadcrumb('send', snapshot.slice(0, 80));
     if (!fromWidget) setText('');
@@ -620,22 +936,38 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     // Show the message immediately (WhatsApp does), then replace it with the
     // server's row as soon as the POST returns or a poll sees it.
     const tmp = 'tmp' + Date.now() + Math.random().toString(36).slice(2, 6);
-    setItems((prev) => [...prev, { id: tmp, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }]);
+    if (!retryPayload) setItems((prev) => [...prev, { id: tmp, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }]);
     try {
       // The POST is the one call that must not hang: a stuck request used to
       // leave the bubble saying "sending" with no way out.
       await api('/api/threads/' + thread.id + '/messages', { method: 'POST', timeout: 60000, body: JSON.stringify({
         request_id: requestId, text: snapshot,
-        file_ids: fromWidget ? [] : attachments.map((a) => a.file_id).filter(Boolean),
+        file_ids: retryPayload ? (retryPayload.fileIds || []) : (fromWidget ? [] : attachments.map((a) => a.file_id).filter(Boolean)),
         // Keep compatibility with older servers for attachments selected before
         // the multipart endpoint was available.
-        images: fromWidget ? [] : attachments.filter((a) => a.data).map((a) => ({ data: a.data, type: a.type, name: a.name })),
-        parent_id: pid,
+        images: retryPayload || fromWidget ? [] : attachments.filter((a) => a.data).map((a) => ({ data: a.data, type: a.type, name: a.name })),
+        parent_id: retryPayload ? (retryPayload.parentId || 0) : pid,
       }) });
-      failedRequestRef.current = null;
+      const remaining = pendingQueue(failedRequestRef.current).filter((q) => q && q.requestId !== requestId);
+      failedRequestRef.current = remaining;
+      if (remaining.length) setErr(remaining.length + ' messages are saved on this device and waiting to retry.');
+      else setErr('');
+      try {
+        const queuePath = pendingMessageFile(thread.id);
+        if (remaining.length && FileSystem.documentDirectory) {
+          await FileSystem.writeAsStringAsync(queuePath, JSON.stringify(remaining), { encoding: FileSystem.EncodingType.UTF8 });
+        } else {
+          await FileSystem.deleteAsync(queuePath, { idempotent: true });
+        }
+      } catch (e) { note('offline-queue', e, 'update sent message queue'); }
+      setItems((prev) => prev.filter((item) => item.requestId !== requestId));
       sendLockRef.current = false;
       breadcrumb('send:ok', snapshot.slice(0, 40));
       await loadWithConn();
+      if (remaining.length && online) {
+        const next = remaining[0];
+        setTimeout(() => { if (sendRef.current) sendRef.current(next.text, next.requestId, next); }, 300);
+      }
       if (!fromWidget) setAttachments([]);            // keep draft attachments when a widget is used
     } catch (e) {
       sendLockRef.current = false;
@@ -645,10 +977,42 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       setText(snapshot);                       // never lose the message
       setBusy(null);
       setErr(String(e.message || e));
-      failedRequestRef.current = { requestId, text: snapshot };
-      setItems((prev) => prev.filter((i) => i.id !== tmp));
+      const failed = { threadId: thread.id, requestId, text: snapshot, parentId: pid,
+        fileIds: retryPayload ? (retryPayload.fileIds || []) : (fromWidget ? [] : attachments.map((a) => a.file_id).filter(Boolean)),
+        savedAt: Date.now() };
+      const queue = pendingQueue(failedRequestRef.current);
+      const nextQueue = queue.some((q) => q && q.requestId === requestId) ? queue : [...queue, failed];
+      failedRequestRef.current = nextQueue;
+      try {
+        if (FileSystem.documentDirectory) await FileSystem.writeAsStringAsync(pendingMessageFile(thread.id), JSON.stringify(nextQueue), { encoding: FileSystem.EncodingType.UTF8 });
+        else Alert.alert('Message is not saved offline', 'Keep ZerotheBot open until the saved message queue can be sent.');
+      } catch (queueErr) { note('offline-queue', queueErr, 'persist failed chat message'); Alert.alert('Could not save message', 'The failed message remains in memory only. Keep the app open until it can be sent.'); }
+      setItems((prev) => {
+        const withoutTmp = prev.filter((i) => i.id !== tmp);
+        return withoutTmp.some((i) => i.requestId === requestId)
+          ? withoutTmp.map((i) => i.requestId === requestId ? { ...i, pending: true } : i)
+          : [...withoutTmp, { id: 'pending-' + requestId, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }];
+      });
     }
   };
+  sendRef.current = send;
+
+  // Drain restored/offline requests once when connectivity comes back. The
+  // server deduplicates request IDs, and retries stay ordered so user messages
+  // cannot overtake each other after a disconnect.
+  useEffect(() => {
+    if (!online) { onlineBeforeRef.current = false; return; }
+    if (onlineBeforeRef.current) return;
+    onlineBeforeRef.current = true;
+    if (!queueReady || !queueReadyRef.current) return;
+    const queued = pendingQueue(failedRequestRef.current);
+    if (!queued.length) return;
+    const first = queued[0];
+    const timer = setTimeout(() => {
+      if (!sendLockRef.current && !busyRef.current && sendRef.current) sendRef.current(first.text, first.requestId, first);
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [online, queueReady, thread?.id]);
 
   const copyMessage = async (value) => {
     try {
@@ -666,6 +1030,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const deleteConversation = async () => {
     try {
       await api('/api/threads/' + thread.id, { method: 'DELETE' });
+      try { await FileSystem.deleteAsync(pendingMessageFile(thread.id), { idempotent: true }); } catch (e) { /* queue already cleared */ }
+      failedRequestRef.current = [];
       setItems([]); setStreams({}); setApps([]); setErr('');
       setText(''); setAttachments([]); setReplyTo(null);
       busyRef.current = null; setBusy(null); setTurnFailed(false);
@@ -751,10 +1117,10 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setTimeout(() => loadWithConn(), 600);
   };
   const retryLastTurn = () => {
-    if (failedRequestRef.current) {
-      const retry = failedRequestRef.current;
-      failedRequestRef.current = null;
-      send(retry.text, retry.requestId);
+    const queue = pendingQueue(failedRequestRef.current);
+    if (queue.length) {
+      const retry = queue[0];
+      send(retry.text, retry.requestId, retry);
       return;
     }
     const lastUser = [...items].reverse().find((item) => item && item.type === 'user' && !item.pending && String(item.text || '').trim());
@@ -816,69 +1182,61 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setLiveFull(false); setLiveUrl(''); setLiveInteractive(false); setZoom(1);
     api('/api/host/desktop', { method: 'DELETE' }).catch(() => {});
   };
-  // ---------------------------------------------------------------- real bot-browser takeover
-  // Uses the proven /screen.jpg + /screen/input + /takeover pipeline (same as the desktop app)
-  // instead of the machine's X-desktop VNC stream, so taps land inside the Bot's browser tab.
-  const browserUrl = () => {
-    const { base, token } = conf();
-    return base + '/api/bots/' + encodeURIComponent(activeBotId) + '/screen.jpg?q=55&token=' + encodeURIComponent(token || '') + '&t=' + Date.now();
-  };
-  const fetchBrowserShot = async () => {
-    try {
-      const u = browserUrl();
-      setBrowserShot(u);
-      const { width, height } = await new Promise((res, rej) =>
-        Image.getSize(u, (w, h) => res({ width: w, height: h }), rej));
-      setBrowserW(width || 1280);
-      setBrowserH(height || 800);
-      setBrowserErr('');
-    } catch (e) { setBrowserErr(String(e.message || e)); }
-  };
   const startBrowserScreen = async () => {
     if (!activeBotId) { setBrowserErr('This conversation is not linked to a bot.'); return; }
     setBrowserErr('');
     setControlling(true);
     try {
-      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', {
-        method: 'POST', body: JSON.stringify({ action: 'start' })
-      });
+      // Open the real VM desktop (visible Chrome + noVNC). There is no image
+      // fallback: an unavailable computer is an explicit recovery error.
+      try {
+        const desktop = await api('/api/bots/' + encodeURIComponent(activeBotId) + '/computer', {
+          method: 'POST', body: JSON.stringify({ action: 'open', takeover: true, viewOnly: false, ttl: 3600 })
+        });
+      if (desktop && desktop.url) setBrowserDesktopUrl(desktop.url);
+      else throw new Error('The computer service did not return an interactive desktop stream.');
+      } catch (desktopError) {
+        setBrowserDesktopUrl('');
+        setBrowserErr(String(desktopError && desktopError.message || desktopError));
+        setControlling(false);
+        return;
+      }
     } catch (e) {
       setControlling(false); setBrowserErr(String(e.message || e)); return;
     }
-    await fetchBrowserShot();
     setBrowserOpen(true);
-    browserPoll.current = setInterval(fetchBrowserShot, 700);
+    browserOpenRef.current = true;
   };
   const stopBrowserScreen = async () => {
+    browserOpenRef.current = false;
     setBrowserOpen(false);
-    if (browserPoll.current) { clearInterval(browserPoll.current); browserPoll.current = null; }
+    try { await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'handback' }) }); } catch (e) { /* best effort */ }
+    setControlling(false); setBrowserErr(''); setBrowserText('');
+    setBrowserDesktopUrl('');
+    api('/api/bots/' + encodeURIComponent(activeBotId) + '/computer', { method: 'POST', body: JSON.stringify({ action: 'close' }) }).catch(() => {});
+  };
+  // The takeover surface is a real Playwright Chromium tab on the server. A
+  // native TextInput is deliberately kept outside the screenshot so Android's
+  // keyboard can type into password/search/custom fields reliably. The text is
+  // sent to the focused page; secrets are never echoed into the chat transcript.
+  const browserType = async (submit = false) => {
+    const value = browserText;
+    if ((!value.trim() && !submit) || browserTextBusy) return;
+    setBrowserTextBusy(true);
     try {
-      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', {
-        method: 'POST', body: JSON.stringify({ action: 'handback' })
-      });
-    } catch (e) { /* best effort */ }
-    setControlling(false); setBrowserShot(null); setBrowserErr('');
+      await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text: value, enter: !!submit }) });
+      setBrowserText('');
+    } catch (e) { setBrowserErr(String(e.message || e)); }
+    finally { setBrowserTextBusy(false); }
   };
-  const onBrowserTap = (e) => {
-    if (!browserRef.current || !browserShot) return;
-    const l = browserRef.current;
-    const sc = Math.min(l.width / browserW, l.height / browserH);
-    const offX = (l.width - browserW * sc) / 2, offY = (l.height - browserH * sc) / 2;
-    const x = Math.round((e.nativeEvent.locationX - offX) / sc);
-    const y = Math.round((e.nativeEvent.locationY - offY) / sc);
-    if (x < 0 || y < 0 || x >= browserW || y >= browserH) return;
-    api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', {
-      method: 'POST', body: JSON.stringify({ type: 'click', x, y, button: 'left', count: 1 })
-    }).catch(() => {});
-  };
-  const onBrowserScroll = (g) => {
-    api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', {
-      method: 'POST', body: JSON.stringify({ type: 'scroll', x: 640, y: 400, dx: 0, dy: g && (g.translationY || 0) * 2 })
-    }).catch(() => {});
+  const browserKey = async (key) => {
+    try {
+      await api('/api/host/key', { method: 'POST', body: JSON.stringify({ key: String(key || '').toLowerCase() }) });
+    } catch (e) { setBrowserErr(String(e.message || e)); }
   };
 
   // The VNC canvas swallows the phone keyboard, so text and special keys are
-  // posted to the server and typed with xdotool into the focused window.
+  // posted to the VM desktop and typed into the focused Chrome window.
   const desktopType = async (enter) => {
     const t = typeText;
     if (!t && !enter) return;
@@ -966,6 +1324,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         <Pressable onLongPress={() => item.id && setPick(item)} delayLongPress={350} style={st.bubbleOut}>
           {!!(item.images || []).length && <View style={st.userImageRow}>{(item.images || []).map((name, i) => <Image key={i} source={{ uri: shotUrl(name) }} style={st.userImageThumb} />)}</View>}
           <Text selectable style={st.bubbleOutT}>{visibleMessageText(item.text)}</Text>
+          {!!(item.files || []).length && <View style={{ marginTop: 7, gap: 6 }}>{(item.files || []).map((f, i) => <FileRow key={(f.path || f.name || 'file') + i} f={f} />)}</View>}
           <MsgFoot it={item} time={fmtT(item)} outgoing />
         </Pressable>
         {!item.pending && <View style={st.messageActions}>
@@ -1027,10 +1386,57 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       // Compact tool row so the phone chat actually shows "working" per bot: what the bot
       // is doing right now, its status, and how long it took â€” Claude-style tool evidence.
       const dur = item.duration_ms ? ` Â· ${(item.duration_ms / 1000).toFixed(1)}s` : '';
+      const images = Array.isArray(item.images) ? item.images : [];
+      const mcpApp = item.mcp_app && typeof item.mcp_app === 'object' ? item.mcp_app : null;
+      const appHtml = mcpApp && typeof mcpApp.html === 'string' ? mcpApp.html : '';
       return (
-        <View style={st.toolRow}>
-          <Text style={st.toolName}>{asText(item.tool || item.label || 'tool')}</Text>
-          <Text style={st.toolStatus}>{asText(item.status || item.summary || '')}{dur}</Text>
+        <View style={st.toolGroup}>
+          <View style={st.toolRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={st.toolName}>{asText(item.tool || item.label || 'tool')}</Text>
+              {!!item.summary && <Text style={st.toolSummary} numberOfLines={2}>{asText(item.summary)}</Text>}
+              {!!item.recovery_action && item.status !== 'ok' && <Text style={{ color: '#8A5B00', fontSize: 11, lineHeight: 15, marginTop: 3 }}>{RECOVERY_LABEL[item.recovery_action] || 'Review this failed step'}</Text>}
+            </View>
+            <Text style={st.toolStatus}>{asText(item.status || '')}{dur}</Text>
+          </View>
+          {!!images.length && <View style={st.toolArtifact}>
+            <Text style={st.artifactLabel}>Browser result</Text>
+            <Pressable onPress={startBrowserScreen} accessibilityRole="button" accessibilityLabel="Open browser result">
+              <Image source={{ uri: shotUrl(images[images.length - 1]) }} style={st.toolShot} resizeMode="contain" />
+            </Pressable>
+            <View style={st.artifactActions}>
+              <Text style={st.artifactHint}>The Bot captured this page</Text>
+              <Pressable onPress={startBrowserScreen} style={st.artifactBtn}><Text style={st.artifactBtnT}>Open & control</Text></Pressable>
+            </View>
+          </View>}
+          {!!mcpApp && !!appHtml && (() => {
+            const mode = mcpAppModes[item.call_id] || 'inline';
+            const onMode = (next) => setMcpAppModes((old) => ({ ...old, [item.call_id]: next }));
+            const frame = (displayMode) => <McpAppFrame key={item.call_id + ':' + displayMode} app={mcpApp} callId={item.call_id} botId={activeBotId} threadId={thread?.id}
+              send={send} displayMode={displayMode} theme={themeKey} height={mcpAppHeights[item.call_id] || 300} onDisplayMode={onMode}
+              onHeight={(height) => setMcpAppHeights((old) => ({ ...old, [item.call_id]: height }))} />;
+            return <>
+              <View style={st.mcpAppCard}>
+                <View style={st.mcpAppHead}><Text style={st.artifactLabel}>Interactive MCP App</Text><Text style={st.mcpAppUri} numberOfLines={1}>{String(mcpApp.uri || '')}</Text></View>
+                {mode === 'inline' && frame('inline')}
+                {mode === 'pip' && <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={() => onMode('inline')}>
+                  <View style={st.mcpAppPipLayer} pointerEvents="box-none"><View style={st.mcpAppPipCard}>
+                    <View style={st.mcpAppPipHead}><Text style={st.artifactLabel} numberOfLines={1}>Interactive MCP App</Text>
+                      <Pressable onPress={() => onMode('fullscreen')} accessibilityRole="button"><Text style={st.artifactLabel}>Expand</Text></Pressable>
+                      <Pressable onPress={() => onMode('inline')} accessibilityRole="button"><Text style={st.artifactLabel}>Close</Text></Pressable></View>
+                    {frame('pip')}
+                  </View></View>
+                </Modal>}
+                <Text style={st.artifactHint}>The app runs in a sandboxed frame. Connector actions require your confirmation and use this bot’s granted MCP connection.</Text>
+              </View>
+              <Modal visible={mode === 'fullscreen'} animationType="slide" presentationStyle="fullScreen" onRequestClose={() => onMode('inline')}>
+                <View style={st.mcpAppFullscreen}>
+                  <View style={st.mcpAppHead}><Text style={st.artifactLabel}>Interactive MCP App</Text><Pressable onPress={() => onMode('inline')} accessibilityRole="button"><Text style={st.artifactLabel}>Close</Text></Pressable></View>
+                  {mode === 'fullscreen' && frame('fullscreen')}
+                </View>
+              </Modal>
+            </>;
+          })()}
         </View>
       );
     }
@@ -1154,7 +1560,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       ) : null}
 
       {!!err && (
-        <Pressable style={st.errBar} onPress={() => text.trim() ? send() : loadWithConn()}>
+        <Pressable style={st.errBar} onPress={() => pendingQueue(failedRequestRef.current).length ? retryLastTurn() : (text.trim() ? send() : loadWithConn())}>
           <Text style={st.errT} numberOfLines={2}>{err} Â· tap to retry send</Text>
         </Pressable>
       )}
@@ -1200,7 +1606,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       {!!apps.length && (
         <View style={st.appCard}>
           {apps.map((a, i) => {
-            const isAsk = a.category === 'question' || a.tool === 'ask_code';
+            const isSecureForm = a.tool === 'login_fill';
+            const isAsk = a.category === 'question' || a.tool === 'ask_code' || isSecureForm;
             const isAccess = a.category === 'access';
             const accessItems = isAccess && a.details && Array.isArray(a.details.resources) ? a.details.resources : [];
             const hasSelection = Object.prototype.hasOwnProperty.call(accessSelection, a.id);
@@ -1222,7 +1629,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
                     </Pressable>;
                   })}
                 </View>}
-                {isAsk ? <AnsRow onSend={(t) => decide(a, true, false, t)} secure={a.tool === 'ask_code' || a.tool === 'whatsapp_link_phone'} placeholder={a.tool === 'ask_code' ? 'Enter the one-time code' : a.tool === 'whatsapp_link_phone' ? 'Enter number, e.g. +27821234567' : 'Type an answer'} /> : null}
+                {isSecureForm ? <SecureLoginForm hint={a.details?.username_hint} onSend={(v) => decide(a, true, false, JSON.stringify(v))} /> : null}
+                {!isSecureForm && isAsk ? <AnsRow onSend={(t) => decide(a, true, false, t)} secure={a.tool === 'ask_code' || a.tool === 'whatsapp_link_phone'} placeholder={a.tool === 'ask_code' ? 'Enter the one-time code' : a.tool === 'whatsapp_link_phone' ? 'Enter number, e.g. +27821234567' : 'Type an answer'} /> : null}
                 <View style={st.appBtns}>
                   {!isAsk && (
                     isAccess ? (
@@ -1266,12 +1674,16 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             {attachments.map((a, i) => {
               const isImg = (a.type || '').startsWith('image/');
               return (
-                <Pressable key={i} onPress={() => setAttachments((prev) => prev.filter((_x, j) => j !== i))} style={[st.attachChip, isImg && { paddingHorizontal: 0, paddingVertical: 0 }]}>
+                <View key={i} style={[st.attachChip, isImg && { paddingHorizontal: 0, paddingVertical: 0, overflow: 'hidden' }]}>
                   {isImg ? (
                     <Image source={{ uri: a.uri || ('data:' + a.type + ';base64,' + a.data) }} style={st.attachThumb} />
                   ) : null}
-                  <Text numberOfLines={1} style={st.attachChipT}>Attach {asText(a.name).slice(0, 18)} Close</Text>
-                </Pressable>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, paddingVertical: 6, maxWidth: 180 }}>
+                    <Text numberOfLines={1} style={st.attachChipT}>{asText(a.name).slice(0, 22)}</Text>
+                    {isImg && <Pressable onPress={() => setMarkupTarget(i)} hitSlop={6}><Text style={{ color: ACCENT, fontWeight: '800', fontSize: 11 }}>{a.markup ? 'Edit marks' : 'Mark up'}</Text></Pressable>}
+                    <Pressable onPress={() => setAttachments((prev) => prev.filter((_x, j) => j !== i))} hitSlop={6}><Text style={{ color: MUTED, fontWeight: '800', fontSize: 13 }}>×</Text></Pressable>
+                  </View>
+                </View>
               );
             })}
           </View>
@@ -1323,6 +1735,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             <Pressable onPress={() => { setAttachOpen(false); captureImage(); }} style={st.sheetBtn}>
               <Text style={st.sheetBtnT}>Camera</Text>
             </Pressable>
+            {!!activeBotId && <Pressable disabled={screenCaptureBusy} onPress={pointAndChat} style={[st.sheetBtn, screenCaptureBusy && { opacity: .55 }]}>
+              <Text style={st.sheetBtnT}>{screenCaptureBusy ? 'Capturing Bot screen…' : 'Point & chat about screen'}</Text>
+            </Pressable>}
             <Pressable onPress={() => { setAttachOpen(false); pickFile(); }} style={st.sheetBtn}>
               <Text style={st.sheetBtnT}>Files (PDF, docs, zipâ€¦)</Text>
             </Pressable>
@@ -1337,6 +1752,13 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             </Pressable>
           </View>
         </View>
+      )}
+
+      {markupTarget != null && attachments[markupTarget] && (
+        <ImageMarkupEditor image={attachments[markupTarget]} onClose={() => setMarkupTarget(null)} onSave={(markup) => {
+          setAttachments((prev) => prev.map((item, index) => index === markupTarget ? { ...item, markup } : item));
+          setMarkupTarget(null);
+        }} />
       )}
 
       {!!pick && (
@@ -1495,24 +1917,50 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             <Pressable onPress={stopBrowserScreen} hitSlop={8}><Text style={st.fullX}>Close</Text></Pressable>
           </View>
           <View style={{ flex: 1, backgroundColor: '#000' }}>
-            {!browserShot ? (
-              <View style={st.fullErr}>
-                <ActivityIndicator color={MUTED} />
-                <Text style={st.fullErrT}>{browserErr || 'Fetching the Botâ€™s browser screenâ€¦'}</Text>
-              </View>
-            ) : (
-              <Image
-                ref={browserRef}
-                style={{ flex: 1, width: '100%', height: '100%', backgroundColor: '#000' }}
-                source={{ uri: browserShot }}
-                resizeMode="contain"
-                onStartShouldSetResponder={() => true}
-                onTouchStart={onBrowserTap}
-              />
-            )}
+            {browserDesktopUrl ? <WebView
+              source={{ uri: browserDesktopUrl }}
+              style={{ flex: 1, backgroundColor: '#000' }}
+              javaScriptEnabled
+              domStorageEnabled
+              allowsInlineMediaPlayback
+              mediaPlaybackRequiresUserAction={false}
+              setSupportMultipleWindows={false}
+              mixedContentMode="always"
+              useWideViewPort
+              loadWithOverviewMode
+              scalesPageToFit
+              originWhitelist={['*']}
+              onError={() => setBrowserErr('The interactive computer stream could not connect. Use Retry to reconnect the VM computer.')}
+            /> : <View style={st.fullErr}>
+              <ActivityIndicator color={MUTED} />
+              <Text style={st.fullErrT}>{browserErr || 'Connecting to the Bot computer…'}</Text>
+            </View>}
           </View>
           <View style={[st.typeBar, { paddingBottom: 8 + (ins?.bottom || 0) }]}>
-            <Text style={st.fullErrS}>Tap to click inside the browser Â· Close to hand back to the Bot</Text>
+            <View style={st.typeKeys}>
+              {[['Backspace','Backspace'], ['Tab','Tab'], ['Enter','Enter']].map(([label, key]) => (
+                <Pressable key={key} onPress={() => browserKey(key)} style={st.typeKey}><Text style={st.typeKeyT}>{label}</Text></Pressable>
+              ))}
+            </View>
+            <View style={st.typeRow}>
+              <TextInput
+                value={browserText}
+                onChangeText={setBrowserText}
+                placeholder="Type into the browser"
+                placeholderTextColor={MUTED}
+                style={st.typeIn}
+                autoCapitalize="none"
+                autoCorrect={false}
+                multiline
+                returnKeyType="send"
+                onSubmitEditing={() => browserType(true)}
+                accessibilityLabel="Browser keyboard input"
+              />
+              <Pressable onPress={() => browserType(false)} disabled={browserTextBusy || !browserText.length} style={[st.typeSend, (browserTextBusy || !browserText.length) && { backgroundColor: '#e7e7e7' }]}>
+                <Text style={st.typeSendT}>{browserTextBusy ? '…' : 'Type'}</Text>
+              </Pressable>
+            </View>
+            <Text style={st.fullErrS}>Tap the page to focus a field · use the phone keyboard to type · Hand back when finished</Text>
           </View>
         </View>
       )}
@@ -1812,9 +2260,26 @@ const buildStyles = () => StyleSheet.create({
   fpText: { color: TEXT, fontSize: 13.5, lineHeight: 20 },
   fpLoading: { padding: 22, alignItems: 'center', gap: 8 },
   fpNote: { color: MUTED, fontSize: 12.5 },
-  toolRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 6, marginVertical: 5 },
+  toolGroup: { marginVertical: 5 },
+  toolRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 12, paddingHorizontal: 10, paddingVertical: 7 },
   toolName: { color: ACCENT, fontSize: 12, fontWeight: '700' },
+  toolSummary: { color: MUTED, fontSize: 11.5, lineHeight: 16, marginTop: 2 },
   toolStatus: { color: MUTED, fontSize: 11.5 },
+  toolArtifact: { backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderTopWidth: 0, borderBottomLeftRadius: 12, borderBottomRightRadius: 12, padding: 8 },
+  artifactLabel: { color: TEXT, fontSize: 12, fontWeight: '800', marginBottom: 6 },
+  toolShot: { width: '100%', height: 180, borderRadius: 9, backgroundColor: '#0B1020' },
+  artifactActions: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 7 },
+  artifactHint: { color: MUTED, fontSize: 11.5, flex: 1 },
+  mcpAppCard: { backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 12, padding: 8, marginTop: 8, overflow: 'hidden' },
+  mcpAppHead: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 },
+  mcpAppFullscreen: { flex: 1, backgroundColor: BG, paddingTop: Platform.OS === 'android' ? 28 : 48, paddingHorizontal: 10, paddingBottom: 8 },
+  mcpAppPipLayer: { flex: 1, backgroundColor: 'transparent', justifyContent: 'flex-end', alignItems: 'flex-end', padding: 12 },
+  mcpAppPipCard: { width: Math.min(Dimensions.get('window').width - 24, 380), height: 236, backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 16, overflow: 'hidden', elevation: 16, shadowColor: '#000', shadowOpacity: 0.22, shadowRadius: 12 },
+  mcpAppPipHead: { height: 38, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 10, borderBottomWidth: 1, borderColor: LINE },
+  mcpAppUri: { color: MUTED, fontSize: 10, flex: 1 },
+  mcpAppView: { height: 240, width: '100%', backgroundColor: '#fff', borderRadius: 8 },
+  artifactBtn: { backgroundColor: SOFT, borderRadius: 999, paddingHorizontal: 11, paddingVertical: 7 },
+  artifactBtnT: { color: ACCENT, fontSize: 11.5, fontWeight: '800' },
   filePrevName: { color: TEXT, fontSize: 16, fontWeight: '600', marginTop: 10 },
   filePrevMime: { color: MUTED, fontSize: 12, marginTop: 4 },
   // ---- new feature styles ----

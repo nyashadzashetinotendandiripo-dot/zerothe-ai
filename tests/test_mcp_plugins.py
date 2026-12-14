@@ -68,32 +68,28 @@ class McpPluginTests(unittest.TestCase):
         ap.make_provider = lambda *a, **k: fake
         return fake
 
-    def test_mcp_stdio_server_tools_are_gated_by_grant_and_work(self):
-        cfg = self.eng.mcp.save({"name": "demo", "transport": "stdio", "command": sys.executable, "args": [str(ROOT / "tests" / "mcp_demo_server.py")], "trust": "trusted"})
+    def test_mcp_stdio_server_tools_are_available_to_same_owner_bots(self):
+        cfg = self.eng.mcp.save({"name": "demo", "transport": "stdio", "command": sys.executable, "args": [str(ROOT / "tests" / "mcp_demo_server.py")], "trust": "trusted", "owner": "account-1"})
         conn = self.eng.mcp.conns[cfg["id"]]
         self.assertTrue(conn.ready.wait(60), "MCP server did not become ready")
         self.assertEqual(conn.status, "connected", conn.error)
         self.assertEqual({t.name for t in conn.tools}, {"add", "shout"})
-        bot = self.eng.bots.create("McpUser", job="x")
+        bot = self.eng.bots.create("McpUser", job="x", owner="account-1")
         th = self.eng.threads.main_thread(bot["id"])
         names_without = {t.name for t in self.eng.tools_for(type("R", (), {"bot": bot})())}
-        self.assertNotIn("mcp__demo__add", names_without)
+        self.assertIn("mcp__demo__add", names_without)
+        other_bot = self.eng.bots.create("OtherMcpUser", job="x", owner="account-2")
+        names_other = {t.name for t in self.eng.tools_for(type("R", (), {"bot": other_bot})())}
+        self.assertNotIn("mcp__demo__add", names_other)
         fake = self.use([
-            LLMResult(tool_calls=[ToolCall("a", "request_access", {"resource": "mcp:demo", "reason": "need to add numbers"})]),
             LLMResult(tool_calls=[ToolCall("b", "mcp__demo__add", {"a": 2, "b": 40})]),
             LLMResult(text="42"),
         ])
         self.eng.send_user_message(th["id"], "add 2 and 40")
-        self.assertTrue(wait_for(lambda: self.eng.approvals.pending_count() > 0, 30))
-        appr = self.eng.approvals.list("pending", bot["id"])[0]
-        self.assertEqual(appr["category"], "access")
-        self.eng.approvals.decide(appr["id"], True)
         self.assertTrue(wait_for(lambda: not self.eng.turns.is_busy(bot["id"]), 30))
-        self.assertIn("mcp:demo", self.eng.bots.get(bot["id"])["grants"])
         results = [b for r in self.eng.threads.rows(th["id"]) if r["role"] == "user" and r["author"] == bot["id"] for b in json.loads(r["content"]) if b.get("type") == "tool_result"]
         self.assertIn("42", json.dumps(results[-1]))
-        self.assertNotIn("mcp__demo__add", fake.calls[0]["tools"])   # hidden until the user grants access
-        self.assertIn("mcp__demo__add", fake.calls[1]["tools"])
+        self.assertIn("mcp__demo__add", fake.calls[0]["tools"])
         self.eng.mcp.delete(cfg["id"])
 
     def test_mcp_import_json_format(self):
@@ -120,8 +116,8 @@ class McpPluginTests(unittest.TestCase):
         self.eng.plugins.set_config("acme", {"api_key": "k-123"})
         self.assertTrue(self.eng.plugins.configured("acme"))
         bot = self.eng.bots.create("PlugUser", job="x")
-        self.eng.bots.grant(bot["id"], "plugin:acme")
         th = self.eng.threads.main_thread(bot["id"])
+        self.assertIn("acme_list_items", {t.name for t in self.eng.tools_for(type("R", (), {"bot": bot})())})
         self.use([
             LLMResult(tool_calls=[ToolCall("1", "acme_list_items", {"q": "al pha"})]),
             LLMResult(tool_calls=[ToolCall("2", "acme_create_item", {"name": "beta"})]),

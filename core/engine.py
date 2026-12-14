@@ -11,9 +11,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import VERSION, attachments, auth as auth_mod, backup, commands, notify as notifier, paths, push, quiet
+from . import VERSION, attachments, auth as auth_mod, backup, commands, connector_runtime, notify as notifier, paths, push, quiet
 from .actionlog import ActionLog
 from .agent import AgentRun, TurnManager, run_reflection
+from .agentmail import AgentMail
 from .approvals import ApprovalManager
 from .bots import Bots
 from .computer import Computer
@@ -62,7 +63,7 @@ class Engine:
             self.log.info(restored)
         self.db = Database(paths.db_path())
         self.settings = Settings(self.db)
-        self.admin = Admin()
+        self.admin = Admin(self.settings)
         self.events = EventBus()
         self.net = NetworkPolicy(self.db, self.settings, self.admin)
         self.bots = Bots(self.db, self.settings, self.admin, self.events)
@@ -87,6 +88,7 @@ class Engine:
         self.updates = Updates(self.settings)
         self.mcp = McpManager(self.db, self.admin)
         self.plugins = PluginManager(self)
+        self.agentmail = AgentMail(self)
         self.messaging = Messaging(self)
         self.goals = Goals(self)
         self.turns = TurnManager(self)
@@ -217,6 +219,11 @@ class Engine:
             for old in keep:
                 old.unlink(missing_ok=True)
             self.db.execute("DELETE FROM notifications WHERE ts < ?", (time.time() - 30 * 86400,))
+            self.db.execute("DELETE FROM agentmail_events WHERE received_at < ?", (time.time() - 90 * 86400,))
+            try:
+                connector_runtime.prune(paths.workspace_dir(), older_than_days=90)
+            except Exception:
+                self.log.exception("connector runtime cleanup failed")
             # Prune bot output older than 7 days and cap the workspace size.
             removed = self._prune_workspace()
             try:
@@ -333,6 +340,8 @@ class Engine:
         for t in self.plugins.tool_specs(granted, owner=owner):
             specs.setdefault(t.name, t)
         for t in self.mcp.tool_specs(granted, owner=owner):
+            specs.setdefault(t.name, t)
+        for t in self.agentmail.tool_specs(run.bot):
             specs.setdefault(t.name, t)
         return list(specs.values())
 

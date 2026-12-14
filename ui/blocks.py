@@ -11,9 +11,9 @@ import operator
 from dataclasses import dataclass
 from typing import Callable
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QDate, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QSizePolicy, QTableWidget, QTableWidgetItem,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QSlider, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from . import theme
@@ -70,15 +70,24 @@ def _form_block(d: dict, ctx: BlockCtx) -> QWidget:
             ed.setPlaceholderText(str(f.get("placeholder") or ""))
             ed.setMaximumHeight(80)
             fields.append((key, "long", ed, ed.toPlainText))
-        elif kind == "choice":
+        elif kind in ("choice", "select", "radio"):
             ed = QComboBox()
             for o in (f.get("options") or [])[:12]:
                 ed.addItem(str(o))
             fields.append((key, "choice", ed, ed.currentText))
-        elif kind == "toggle":
+        elif kind in ("toggle", "checkbox"):
             ed = QCheckBox(str(f["label"]))
             fields.append((key, "toggle", ed, ed.isChecked))
             out.pop()   # the checkbox carries its own label
+        elif kind == "date":
+            ed = QDateEdit(QDate.currentDate())
+            ed.setCalendarPopup(True)
+            fields.append((key, "date", ed, lambda e=ed: e.date().toString(Qt.DateFormat.ISODate)))
+        elif kind == "slider":
+            ed = QSlider(Qt.Orientation.Horizontal)
+            ed.setRange(int(f.get("min", 0)), int(f.get("max", 100)))
+            ed.setValue(int(f.get("value", f.get("min", 0))))
+            fields.append((key, "slider", ed, ed.value))
         else:
             ed = QLineEdit()
             ed.setPlaceholderText(str(f.get("placeholder") or ""))
@@ -112,9 +121,9 @@ def _table_block(d: dict, ctx: BlockCtx) -> QWidget:  # noqa: ARG001
     if d.get("caption"):
         out.append(label(str(d["caption"]), muted=True))
     t = QTableWidget(max(0, len(rows)), max(1, len(cols)))
-    t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    t.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-    t.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    t.setEditTriggers(QTableWidget.EditTrigger.DoubleClicked | QTableWidget.EditTrigger.EditKeyPressed)
+    t.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+    t.setSortingEnabled(True)
     if cols:
         t.setHorizontalHeaderLabels(cols)
     for r, row in enumerate(rows):
@@ -127,7 +136,26 @@ def _table_block(d: dict, ctx: BlockCtx) -> QWidget:  # noqa: ARG001
     n = max(1, len(rows))
     t.setMinimumHeight(min(220, 44 + n * 30))
     t.setMaximumHeight(min(280, 44 + n * 30))
-    out.append(t)
+    filter_box = QLineEdit()
+    filter_box.setPlaceholderText("Filter rows…")
+    filter_box.textChanged.connect(lambda q: [t.setRowHidden(i, bool(q) and not any(q.casefold() in (t.item(i, c).text().casefold() if t.item(i, c) else "") for c in range(t.columnCount()))) for i in range(t.rowCount())])
+    copy_btn = button("Copy selected / visible CSV", on=lambda: QApplication.clipboard().setText("\n".join(
+        ",".join('"' + (t.item(r, c).text() if t.item(r, c) else "").replace('"', '""') + '"' for c in range(t.columnCount()))
+        for r in range(t.rowCount()) if not t.isRowHidden(r) and (not t.selectedItems() or any(item.row() == r for item in t.selectedItems())))))
+    out.extend([filter_box, copy_btn, t])
+    return _wrap(out)
+
+
+def _app_block(d: dict, ctx: BlockCtx) -> QWidget:
+    out: list[QWidget] = []
+    if d.get("title"):
+        out.append(label(str(d["title"]), h2=True))
+    if d.get("description"):
+        out.append(label(str(d["description"]), muted=True))
+    for item in (d.get("components") or [])[:12]:
+        if isinstance(item, dict) and item.get("type") != "app":
+            out.append(render_block(item, ctx))
+    out.append(label("Safe preview · registered native components only", muted=True, wrap=False))
     return _wrap(out)
 
 
@@ -334,7 +362,7 @@ def _calc_block(d: dict, ctx: BlockCtx) -> QWidget:
 
 
 _RENDER = {"buttons": _buttons_block, "form": _form_block, "table": _table_block, "chart": _chart_block,
-           "steps": _steps_block, "stats": _stats_block, "calculator": _calc_block}
+           "steps": _steps_block, "stats": _stats_block, "calculator": _calc_block, "app": _app_block}
 
 
 def render_block(data: object, ctx: BlockCtx) -> QWidget:

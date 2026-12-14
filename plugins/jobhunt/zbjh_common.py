@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -12,6 +13,7 @@ from urllib.parse import quote_plus, urljoin, urlparse
 try:
     from core.plugins import ConnectorError
     from core.tooling import ToolResult
+    from core import connector_runtime as runtime
 except ImportError:  # pragma: no cover - allows running the plugin standalone
     class ConnectorError(RuntimeError):
         pass
@@ -28,6 +30,7 @@ except ImportError:  # pragma: no cover - allows running the plugin standalone
         url: str = ""
         path: str = ""
         untrusted: str = ""
+    runtime = None
 
 
 BASE = "shared/jobhunt"
@@ -37,6 +40,9 @@ CV_DIR = BASE + "/cvs"
 LETTER_DIR = BASE + "/cover-letters"
 APP_DIR = BASE + "/applications"
 CERT_DIR = BASE + "/certificates"
+CACHE_DIR = BASE + "/cache"
+SOURCE_HEALTH_PATH = CACHE_DIR + "/source-health.json"
+INDEX_PATH = BASE + "/jobs-index.sqlite3"
 
 _API = None
 
@@ -50,6 +56,20 @@ def api_http(ctx, method: str, url: str, **kw):
     if _API is None:
         raise ConnectorError("Job Hunt is not initialised.")
     return _API.http(ctx, method, url, **kw)
+
+
+def runtime_workspace(ctx):
+    """Return the account workspace for connector runtime state, if available."""
+    try:
+        return Path(ctx.engine.computer.workspace)
+    except Exception:
+        return None
+
+
+def runtime_operation_key(namespace: str, *parts) -> str:
+    if runtime:
+        return runtime.operation_key(namespace, *parts)
+    return hashlib.sha256("\x1f".join(str(x) for x in parts).encode()).hexdigest()[:32]
 
 
 # ---------------------------------------------------------------- small utilities
@@ -119,6 +139,29 @@ def unique_path(p: Path) -> Path:
     return p.with_name(f"{stem}-{int(time.time())}{suffix}")
 
 
+def as_dict(v) -> dict:
+    """Coerce a profile field to a dict.
+
+    Profile files written by older versions (or by hand) store nested objects
+    like "preferences" and "skills" as JSON *strings* rather than objects.
+    Callers that do prof.get("preferences") would crash on a str, so every
+    nested read goes through here.
+    """
+    if isinstance(v, dict):
+        return v
+    if isinstance(v, str):
+        text = v.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                return {}
+        return {}
+    return {}
+
+
 def as_list(v) -> list:
     if v is None:
         return []
@@ -131,6 +174,14 @@ def as_list(v) -> list:
     text = str(v).strip()
     if not text:
         return []
+    # A JSON array stored as a string: parse it instead of splitting into lines.
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [x for x in parsed if x not in (None, "")]
+        except Exception:
+            pass
     lines = [x.strip(" -•\t") for x in text.splitlines() if x.strip(" -•\t")]
     if len(lines) <= 1:
         lines = [x.strip() for x in re.split(r"[;\u2022]+", text) if x.strip()]
@@ -241,6 +292,190 @@ def fetch_json(ctx, url: str, *, params: dict | None = None, headers: dict | Non
         raise ConnectorError(f"Expected JSON from {url}, got text.")
 
 
+def _cache_key(url: str, params: dict | None = None) -> str:
+    """Return a stable key for a public provider request.
+
+    Job boards are public, frequently repeated reads. Keeping this key local to
+    the account workspace avoids cross-user leakage while allowing the search
+    plugin to reuse a single response across bots in that account.
+    """
+    query = "&".join(f"{k}={params[k]}" for k in sorted(params or {}))
+    return hashlib.sha256((str(url) + "?" + query).encode("utf-8", "replace")).hexdigest()
+
+
+def fetch_json_cached(ctx, url: str, *, params: dict | None = None, headers: dict | None = None,
+                     timeout: float = 30, ttl: int = 300):
+    """Fetch public JSON with a bounded on-disk cache and stale fallback.
+
+    A failing provider should not make a previously successful search unusable.
+    Fresh responses are reused for ``ttl`` seconds; stale data is returned only
+    when the live request fails, and is marked with ``_stale`` for callers that
+    want to surface that fact.
+    """
+    cache_path = resolve(ctx, f"{CACHE_DIR}/{_cache_key(url, params)}.json")
+    cached = load_json(cache_path, {})
+    now = now_ts()
+    if isinstance(cached, dict) and "data" in cached and now - int(cached.get("fetched_at", 0) or 0) <= max(1, int(ttl)):
+        return cached["data"]
+    try:
+        data = fetch_json(ctx, url, params=params, headers=headers, timeout=timeout)
+        save_json(cache_path, {"url": url, "params": params or {}, "fetched_at": now, "data": data})
+        return data
+    except Exception:
+        if isinstance(cached, dict) and "data" in cached:
+            data = cached["data"]
+            if isinstance(data, dict):
+                data = dict(data)
+                data["_stale"] = True
+            return data
+        raise
+
+
+def source_health(ctx, source: str) -> dict:
+    data = load_json(resolve(ctx, SOURCE_HEALTH_PATH), {})
+    row = data.get(str(source), {}) if isinstance(data, dict) else {}
+    return row if isinstance(row, dict) else {}
+
+
+def record_source_health(ctx, source: str, ok: bool, error: str = "", method: str = "",
+                         latency_ms: float = 0, result_count: int = 0) -> dict:
+    """Record provider health without making a failed board stop all searches."""
+    path = resolve(ctx, SOURCE_HEALTH_PATH)
+    data = load_json(path, {})
+    if not isinstance(data, dict):
+        data = {}
+    key = str(source or "unknown")
+    row = dict(data.get(key) or {})
+    now = now_ts()
+    row["last_checked"] = now
+    row["last_latency_ms"] = round(float(latency_ms or 0), 2)
+    row["last_result_count"] = int(result_count or 0)
+    prev_latency = float(row.get("avg_latency_ms", 0) or 0)
+    row["avg_latency_ms"] = round((prev_latency * 0.8) + (float(latency_ms or 0) * 0.2), 2)
+    if method:
+        row["method"] = method
+    if ok:
+        row["last_success"] = now
+        row["consecutive_failures"] = 0
+        row.pop("last_error", None)
+        row.pop("disabled_until", None)
+    else:
+        failures = int(row.get("consecutive_failures", 0) or 0) + 1
+        row["consecutive_failures"] = failures
+        row["last_error"] = str(error or "provider failed")[:240]
+        # A flaky public board is cooled down briefly. Explicit source lists can
+        # still be retried by the search call; this only controls defaults.
+        if failures >= 3:
+            row["disabled_until"] = now + 600
+    data[key] = row
+    save_json(path, data)
+    try:
+        ws = runtime_workspace(ctx)
+        if runtime and ws:
+            runtime.record_health(ws, "jobhunt:" + key, ok=ok, latency_ms=latency_ms,
+                                  result_count=result_count, error=error)
+    except Exception:
+        pass
+    return row
+
+
+def source_available(ctx, source: str) -> bool:
+    row = source_health(ctx, source)
+    return int(row.get("disabled_until", 0) or 0) <= now_ts()
+
+
+def _job_index(ctx):
+    p = resolve(ctx, INDEX_PATH)
+    ensure_parent(p)
+    c = sqlite3.connect(str(p), timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS jobs_index(
+        id TEXT PRIMARY KEY, title TEXT, company TEXT, location TEXT, url TEXT, source TEXT,
+        posted TEXT, salary TEXT, remote INTEGER DEFAULT 0, snippet TEXT, description TEXT,
+        payload TEXT NOT NULL, indexed_at REAL NOT NULL)""")
+    try:
+        c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS jobs_fts USING fts5(id UNINDEXED, title, company, location, snippet, description)")
+    except sqlite3.OperationalError:
+        pass
+    return c
+
+
+def index_jobs(ctx, jobs: list[dict]) -> int:
+    if not jobs:
+        return 0
+    c = _job_index(ctx)
+    try:
+        count = 0
+        for job in jobs:
+            jid = str(job.get("id") or job_id(job.get("url", ""), job.get("title", ""), job.get("company", "")))
+            row = {"id": jid, "title": job.get("title", ""), "company": job.get("company", ""),
+                   "location": job.get("location", ""), "url": job.get("url", ""), "source": job.get("source", ""),
+                   "posted": job.get("posted", ""), "salary": job.get("salary", ""), "remote": int(bool(job.get("remote"))),
+                   "snippet": job.get("snippet", ""), "description": job.get("description", "")}
+            c.execute("""INSERT INTO jobs_index(id,title,company,location,url,source,posted,salary,remote,snippet,description,payload,indexed_at)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+                         company=excluded.company,location=excluded.location,url=excluded.url,source=excluded.source,
+                         posted=excluded.posted,salary=excluded.salary,remote=excluded.remote,snippet=excluded.snippet,
+                         description=excluded.description,payload=excluded.payload,indexed_at=excluded.indexed_at""",
+                      (*[row[k] for k in ("id", "title", "company", "location", "url", "source", "posted", "salary", "remote", "snippet", "description")],
+                       json.dumps(job, ensure_ascii=False), time.time()))
+            try:
+                c.execute("DELETE FROM jobs_fts WHERE id=?", (jid,))
+                c.execute("INSERT INTO jobs_fts(id,title,company,location,snippet,description) VALUES(?,?,?,?,?,?)",
+                          (jid, row["title"], row["company"], row["location"], row["snippet"], row["description"]))
+            except sqlite3.OperationalError:
+                pass
+            count += 1
+        c.commit()
+        return count
+    finally:
+        c.close()
+
+
+def search_index(ctx, query: str, limit: int = 20) -> list[dict]:
+    q = collapse(query)
+    if not q:
+        return []
+    c = _job_index(ctx)
+    try:
+        rows = []
+        try:
+            rows = c.execute("SELECT j.payload FROM jobs_fts f JOIN jobs_index j ON j.id=f.id WHERE jobs_fts MATCH ? ORDER BY j.indexed_at DESC LIMIT ?",
+                             (" OR ".join(re.findall(r"[A-Za-z0-9_]+", q)) or q, max(1, int(limit)))).fetchall()
+        except sqlite3.OperationalError:
+            like = "%" + q.replace("%", "") + "%"
+            rows = c.execute("SELECT payload FROM jobs_index WHERE title LIKE ? OR company LIKE ? OR description LIKE ? ORDER BY indexed_at DESC LIMIT ?",
+                             (like, like, like, max(1, int(limit)))).fetchall()
+        return [json.loads(r[0]) for r in rows if r[0]]
+    finally:
+        c.close()
+
+
+def prune_jobhunt_state(ctx, *, cache_days: int = 7, index_days: int = 180) -> None:
+    """Bound public-response cache and old indexed jobs without touching deliverables."""
+    cutoff = time.time() - max(1, int(cache_days)) * 86400
+    cache = resolve(ctx, CACHE_DIR)
+    if cache.is_dir():
+        for p in cache.glob("*.json"):
+            if p.name == Path(SOURCE_HEALTH_PATH).name:
+                continue
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+    try:
+        c = _job_index(ctx)
+        c.execute("DELETE FROM jobs_index WHERE indexed_at < ?", (time.time() - max(1, int(index_days)) * 86400,))
+        try:
+            c.execute("DELETE FROM jobs_fts WHERE id NOT IN (SELECT id FROM jobs_index)")
+        except sqlite3.OperationalError:
+            pass
+        c.commit(); c.close()
+    except Exception:
+        pass
+
+
 def browser_page(ctx):
     br = ctx.engine.computer.browser
     scr = br.screen(ctx.bot["id"])
@@ -303,7 +538,36 @@ def deep_merge(base: dict, extra: dict) -> dict:
 
 def load_profile(ctx) -> dict:
     p = load_json(resolve(ctx, PROFILE_PATH), {})
-    return deep_merge(DEFAULT_PROFILE, p if isinstance(p, dict) else {})
+    prof = deep_merge(DEFAULT_PROFILE, p if isinstance(p, dict) else {})
+    return normalise_profile(prof)
+
+
+# Nested profile fields that older profiles (and hand-edited files) stored as
+# JSON strings. They are decoded on load so every caller sees real objects.
+_PROFILE_JSON_FIELDS = ("preferences", "skills", "experience", "education",
+                        "referees", "certifications", "projects", "documents")
+
+
+def normalise_profile(prof: dict) -> dict:
+    """Decode JSON-string profile fields into real dicts/lists."""
+    out = dict(prof or {})
+    for key in _PROFILE_JSON_FIELDS:
+        if key not in out:
+            continue
+        val = out[key]
+        if not isinstance(val, str):
+            continue
+        text = val.strip()
+        if not text:
+            out[key] = {} if key in ("preferences", "documents") else []
+            continue
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            continue
+        if isinstance(parsed, (dict, list)):
+            out[key] = parsed
+    return out
 
 
 def save_profile(ctx, data: dict) -> dict:
@@ -313,7 +577,7 @@ def save_profile(ctx, data: dict) -> dict:
 
 
 def profile_skills(prof: dict) -> list[str]:
-    sk = prof.get("skills")
+    sk = as_dict(prof).get("skills")
     if isinstance(sk, dict):
         out = []
         for v in sk.values():

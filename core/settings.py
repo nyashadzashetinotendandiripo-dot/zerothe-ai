@@ -37,13 +37,16 @@ DEFAULTS: dict[str, Any] = {
                       "min_turn_seconds": 20, "ntfy_url": "", "ntfy_topic": "",
                       "quiet_enabled": False, "quiet_start": "22:00", "quiet_end": "07:00", "dnd_until": 0},
     "usage": {"weekly_token_limit": 0, "reset_weekday": 0},
-    "computer": {"headless": True, "viewport_w": 1280, "viewport_h": 800, "browser": "chromium"},
+    # The normal agent path stays headless to conserve RAM.  A takeover can
+    # switch this to a real visible browser on the VM's X display; the
+    # persistent profile is preserved when the browser is restarted.
+    "computer": {"headless": True, "visible": False, "display": ":1", "viewport_w": 1280, "viewport_h": 800, "browser": "chromium"},
     "mobile": {"enabled": True, "host": "127.0.0.1", "port": 8765},
     "proactive": {"interval_min": 180},
     "digest": {"enabled": False, "time": "18:00", "last_sent": ""},
     "pricing": {"currency": "$", "models": {}},
     "updates": {"check": True},
-    "defaults": {"step_limit": 0},
+    "defaults": {"step_limit": 25},
     "failover": {"chain": [], "cooldown_min": 10},
     "context": {"compact_tokens": 20000, "lazy_tools": True, "lazy_top_k": 24, "max_history_tokens": 12000, "max_tokens": 4096},
     "rest_connectors": [],
@@ -127,9 +130,15 @@ class Settings:
 
 
 class Admin:
-    """Deployment presets read from admin.json. Absent file means no restrictions."""
+    """Deployment presets plus account-admin policy overrides.
 
-    def __init__(self) -> None:
+    The file remains the system administrator's hard ceiling. App-admin
+    overrides can tighten that ceiling, but cannot widen an explicit file
+    allowlist or turn off a restriction configured there.
+    """
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings
         self.path = None
         self.data: dict[str, Any] = {}
         self.reload()
@@ -141,9 +150,64 @@ class Admin:
                 if p.is_file():
                     self.data = json.loads(p.read_text(encoding="utf-8"))
                     self.path = str(p)
-                    return
+                    break
             except (OSError, ValueError):
                 continue
+        override = self.settings.get("admin.policy_override", {}) if self.settings else {}
+        if not isinstance(override, dict) or not override:
+            return
+        self._apply_override(override)
+
+    def _apply_override(self, override: dict[str, Any]) -> None:
+        """Merge app-managed policy without weakening deployment-file limits."""
+        for key in ("allowed_plugins", "allowed_mcp_servers", "allowed_providers"):
+            value = override.get(key)
+            if not isinstance(value, list):
+                continue
+            base = self.data.get(key)
+            clean = list(dict.fromkeys(str(x) for x in value if isinstance(x, str) and x.strip()))
+            self.data[key] = sorted(set(clean) & set(base)) if isinstance(base, list) else clean
+        for key in ("allow_plugin_install", "allow_remote_mode"):
+            if key in override:
+                self.data[key] = bool(self.data.get(key, True)) and bool(override[key])
+        approval = override.get("approval_defaults")
+        if isinstance(approval, dict):
+            base = self.data.get("approval_defaults") or {}
+            merged = dict(base)
+            requested_mode = approval.get("default_mode")
+            # Ask is stricter than Auto Review. A saved admin choice is a
+            # platform-wide lock; a machine-level lock remains authoritative,
+            # except that the app admin may tighten Auto Review to Ask.
+            base_mode = base.get("mode") or base.get("default_mode")
+            if base.get("locked"):
+                effective_mode = "ask" if requested_mode == "ask" else base_mode
+                if effective_mode:
+                    merged["mode"] = effective_mode
+            elif requested_mode in ("ask", "auto_review"):
+                merged["mode"] = requested_mode
+                merged["locked"] = True
+            if "always_ask_categories" in approval:
+                merged["always_ask_categories"] = approval.get("always_ask_categories") or []
+            if "always_ask_categories" in merged:
+                merged["always_ask_categories"] = sorted(set(merged.get("always_ask_categories") or []) |
+                                                          set((base.get("always_ask_categories") or [])))
+            self.data["approval_defaults"] = merged
+        for key in ("max_steps", "weekly_token_limit"):
+            value = override.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                base = self.data.get(key)
+                self.data[key] = min(value, base) if isinstance(base, int) and base > 0 else value
+        network = override.get("network_policy")
+        if isinstance(network, dict):
+            base = self.data.get("network_policy") or {}
+            out = dict(base)
+            mode = str(network.get("mode") or base.get("mode") or "open")
+            out["mode"] = "allowlist" if "allowlist" in (mode, str(base.get("mode") or "open")) else "open"
+            out["allow"] = sorted(set(network.get("allow") or []) & set(base.get("allow") or [])) if base.get("mode") == "allowlist" else list(network.get("allow") or [])
+            out["deny"] = sorted(set(network.get("deny") or []) | set(base.get("deny") or []))
+            out["block_private"] = bool(network.get("block_private", True)) or bool(base.get("block_private", True))
+            out["locked"] = bool(network.get("locked")) or bool(base.get("locked"))
+            self.data["network_policy"] = out
 
     @property
     def active(self) -> bool:

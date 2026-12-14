@@ -1,9 +1,9 @@
 {
   "id": "whatsapp",
   "name": "WhatsApp Web",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Read and send WhatsApp messages through the Bot's browser tab. Each tool does a whole WhatsApp task in one call.",
-  "help": "No API key needed. The Bot opens WhatsApp Web in its own browser tab, which shares the app's logins. FIRST RUN: use whatsapp_status. If it says the phone is not linked, open the Computer page, look at the Bot's tab and scan the QR code with your phone (WhatsApp > Settings > Linked devices > Link a device). The pairing is remembered, so you only do it once. Then grant this plugin to the Bots that should use WhatsApp (request_access or the Bot's settings). Sending messages always asks for your approval first.",
+  "help": "No API key needed. This connector uses only the official web.whatsapp.com linked-device flow; it does not use unofficial WhatsApp clients, proxies or stored phone numbers. FIRST RUN: use whatsapp_status, then whatsapp_link_phone, or scan the QR code from WhatsApp > Linked devices > Link a device. Confirm the one-time linking code on your primary phone. The account-scoped browser profile remembers the session, serializes tasks per Bot, closes stale tabs and recovers a crashed renderer. For business advertising, save approved groups with whatsapp_group_allowlist, preview campaigns with dry_run, and send only after approval; each group send is verified and idempotent.",
   "entry": "plugin.py",
   "fields": []
 }

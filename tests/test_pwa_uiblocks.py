@@ -31,6 +31,7 @@ class PwaUiBlocks(unittest.TestCase):
         for marker in ("function uiSplit", "function uiPlain", "function uiEval", "function uiBlock", "function aiBody",
                        "data-uireply", "data-uiopen", "data-uikey", "uiform-send", "uicalc-send", "wireUI("):
             self.assertIn(marker, js, marker)
+        self.assertIn("app: uiApp", js)
 
     def test_actions_post_replies_like_the_desktop(self):
         js = (WEB / "app.js").read_text(encoding="utf-8")

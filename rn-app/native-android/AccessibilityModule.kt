@@ -2,6 +2,8 @@ package ai.zerothebot.app.accessibility
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.view.KeyEvent
 import com.facebook.react.bridge.ReactApplicationContext
@@ -26,6 +28,64 @@ class AccessibilityModule(reactContext: ReactApplicationContext) : ReactContextB
     override fun getName(): String = "ZerotheBotAccessibility"
 
     private fun svc(): ZerotheBotAccessibilityService? = ServiceHolder.instance
+
+    @ReactMethod
+    fun canRequestPackageInstalls(promise: Promise) {
+        try {
+            promise.resolve(Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                reactApplicationContext.packageManager.canRequestPackageInstalls())
+        } catch (e: Exception) {
+            promise.reject("INSTALL_PERMISSION_CHECK_FAILED", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun openInstallPermissionSettings(promise: Promise) {
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${reactApplicationContext.packageName}")
+            )
+            val activity = reactApplicationContext.currentActivity
+            if (activity != null) activity.startActivity(intent)
+            else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                reactApplicationContext.startActivity(intent)
+            }
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("INSTALL_SETTINGS_FAILED", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun installApk(contentUri: String, promise: Promise) {
+        try {
+            val uri = Uri.parse(contentUri)
+            if (uri.scheme != "content") {
+                promise.reject("INVALID_APK_URI", "The update must be opened from a secure content URI.")
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !reactApplicationContext.packageManager.canRequestPackageInstalls()) {
+                promise.reject("INSTALL_PERMISSION_REQUIRED", "Allow ZerotheBot to install updates in Android Settings.")
+                return
+            }
+            val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val activity = reactApplicationContext.currentActivity
+            if (activity != null) activity.startActivity(intent)
+            else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                reactApplicationContext.startActivity(intent)
+            }
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("APK_INSTALLER_FAILED", e.message, e)
+        }
+    }
 
     @ReactMethod
     fun isAccessibilityEnabled(promise: Promise) {
