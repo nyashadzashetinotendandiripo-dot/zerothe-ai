@@ -2,6 +2,39 @@
 
 This is a gap register for the 18 capabilities in the latest supplied note. “Partial” means some related code exists; it does not mean the referenced user flow is complete. The document describes the requested behavior. It is not evidence that each behavior is currently available in Grok or in ZerotheBot.
 
+## Concrete workflow checklist from the later handoff
+
+The 24 workflows in the later checklist have not been delivered end to end. These statuses are based on the checked-in code; they are not runtime test results.
+
+| # | Requested workflow | Status in this codebase |
+|---:|---|---|
+| 1 | Sales outbound with buying signals, personalized drafts, review and send | Partial building blocks: routines, email drafts and approvals exist; CRM/usage/hiring/web signals, scoring and a recipient review queue do not. |
+| 2 | Talent Scout with ATS deduplication and approved outreach | Missing as a workflow. Job search tooling exists, but ATS matching, duplicate skipping and candidate outreach lifecycle are absent. |
+| 3 | Paid media metrics and approved budget changes | Missing as a workflow. |
+| 4 | Expense Manager receipt extraction, categorization, entry and weekly follow-up | Partial records and file parsing exist; receipt-to-expense automation, owner nudges and complete reporting do not. |
+| 5 | Bug reproduction pack with screenshots, console/logs and steps | Partial computer, screenshot and recording foundations exist; no complete repro-pack workflow or engineering attachment handoff. |
+| 6 | Chief of Staff cross-source briefing and dropped-thread follow-up | Partial connectors, routines and proactive messages exist; no unified cross-source priority/briefing workflow. |
+| 7 | Support escalation learning and knowledge-base feedback loop | Missing as a workflow. |
+| 8 | Invoice/PO matching, exceptions and approved payment lifecycle | Partial invoice records exist; matching, payment execution, expiry/retry and final payment cards are missing. |
+| 9 | Source-grounded quote generation with approval | Missing as a workflow. |
+| 10 | Persistent browser for unconnected sites, Vault forms and user verification handback | Partial: per-Bot browser, user takeover and handback exist; Vault-grade secrets/form flow and cross-Bot reuse of one authenticated browser session are not complete. |
+| 11 | Teach-by-demonstration UI, reviewed draft skill, safe test and routine | Partial backend recording and draft-skill code exists; the complete visible teaching flow is absent. |
+| 12 | Bot-to-Bot continuation in one persistent browser with separate Bot screens | Partial: Bots have separate computer sessions and can hand off tasks; the same live browser session is not transferred between Bots. |
+| 13 | Purchase discovery, cart, checkout approval and order recovery | Missing as an end-to-end workflow. |
+| 14 | Travel/dining search, reservation and booking recovery | Missing as an end-to-end workflow. |
+| 15 | Scheduled routine setup, timezone, sources, run history, edit and pause/resume | Implemented in code for routine controls; runtime behavior remains unverified. |
+| 16 | Provider event-triggered Slack/email/GitHub routines | Partial: generic webhook/event triggers exist; signed provider event subscriptions and readable provider-specific trigger setup are incomplete. |
+| 17 | Routine safety for stale/empty data, expiry, retries, repeated failures and changed sites | Partial: dry-run, source checks, approval boundaries and actionable failure states exist; universal freshness enforcement and repeated-failure auto-pause are incomplete. |
+| 18 | Proactive renewals, attention signals, dropped threads and progress | Partial proactive-message and progress-check-in code exists; broad signal detection and prioritization are not implemented. |
+| 19 | Structured Bot-to-Bot handoff with visible ownership and recovery | Partial handoff/specialist workflows exist; end-to-end lifecycle and stuck-review recovery need validation and gaps. |
+| 20 | Multi-Bot group roles and per-Bot memory/permissions | Partial swarm/group workflows exist; role enforcement and all group-level permission/memory boundaries are not a complete team feature. |
+| 21 | Slack/Teams mentions, threaded replies, approval-aware posting and handoff | Partial connector tools exist; complete signed inbound event/chat bridges are absent. |
+| 22 | Broad file support including video, previews, generated outputs and reopening | Partial: common documents and images are supported; broad video/large-file coverage and consistent artifact preview/reopen flows remain incomplete. |
+| 23 | Editable Pages with live data, charts, maps, sharing, printing and export | Partial basic editable Pages exist; rich/live visualizations and full share/print/export flows are not complete. |
+| 24 | Bot Library for Pages, media, links and pinned artifacts by recency | Partial Library for Pages/files grouped by recency exists; full media/link/pinning coverage is incomplete. |
+
+The requested acceptance checklist is also mixed: approvals, computer takeover/handback, retry/connect/test/run-history/library/pages and message controls have code paths, but not every requested exact action label or purchase/shipment/source-linked result card exists. Duplicate-send, stuck-working, Android rendering and takeover reliability require real APK execution to verify.
+
 | # | Capability | Current code status | Remaining work / dependency |
 |---:|---|---|---|
 | 1 | User-computer execution with Ask / Always / Never policy | Missing | A separately installed, authenticated local companion and per-computer policy are required. The hosted InstaBox shell is not the user's computer. |
