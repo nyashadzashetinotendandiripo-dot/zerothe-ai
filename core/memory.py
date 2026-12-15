@@ -139,32 +139,39 @@ class Memory:
             out += [f"- [{_age(r['updated_at'])}] {r['text']}" for r in work]
         return "\n".join(out)
 
-    # -- shared project context --------------------------------------------
-    def project_list(self) -> list[dict]:
-        return self.db.query("SELECT id, name, updated_by, updated_at, length(content) AS size FROM projects ORDER BY updated_at DESC")
+    # -- shared project context (owner-scoped; legacy '' rows stay visible) ---
+    def _project_visible(self, owner: str) -> tuple[str, list]:
+        if not owner:
+            return "", []
+        return " AND (owner=? OR COALESCE(owner,'')='')", [owner]
 
-    def project_get(self, name: str) -> dict | None:
-        return self.db.one("SELECT * FROM projects WHERE lower(name)=lower(?) OR id=?", (name, name))
+    def project_list(self, owner: str = "") -> list[dict]:
+        clause, params = self._project_visible(owner)
+        return self.db.query("SELECT id, name, updated_by, updated_at, length(content) AS size FROM projects WHERE 1=1" + clause + " ORDER BY updated_at DESC", params)
 
-    def project_write(self, name: str, content: str, by: str = "", append: bool = False) -> dict:
+    def project_get(self, name: str, owner: str = "") -> dict | None:
+        clause, params = self._project_visible(owner)
+        return self.db.one("SELECT * FROM projects WHERE (lower(name)=lower(?) OR id=?) AND 1=1" + clause, [name, name] + params)
+
+    def project_write(self, name: str, content: str, by: str = "", append: bool = False, owner: str = "") -> dict:
         name = name.strip()[:80]
         content = secrets.redact(content)
-        cur = self.project_get(name)
+        cur = self.project_get(name, owner)
         if cur:
             new = (cur["content"].rstrip() + "\n\n" + content) if append else content
             self.db.update("projects", cur["id"], {"content": new[:100000], "updated_by": by, "updated_at": now()})
-            return self.project_get(name)  # type: ignore
+            return self.project_get(name, owner)  # type: ignore
         pid = new_id()
-        self.db.insert("projects", {"id": pid, "name": name, "content": content[:100000], "updated_by": by, "updated_at": now()})
-        return self.project_get(pid)  # type: ignore
+        self.db.insert("projects", {"id": pid, "name": name, "content": content[:100000], "updated_by": by, "owner": owner, "updated_at": now()})
+        return self.project_get(name, owner)  # type: ignore
 
-    def project_delete(self, name: str) -> None:
-        cur = self.project_get(name)
+    def project_delete(self, name: str, owner: str = "") -> None:
+        cur = self.project_get(name, owner)
         if cur:
             self.db.execute("DELETE FROM projects WHERE id=?", (cur["id"],))
 
-    def project_headlines(self) -> str:
-        rows = self.project_list()
+    def project_headlines(self, owner: str = "") -> str:
+        rows = self.project_list(owner)
         if not rows:
             return "(none yet)"
         return "\n".join(f"- {r['name']} ({r['size']} chars, updated {_age(r['updated_at'])}"

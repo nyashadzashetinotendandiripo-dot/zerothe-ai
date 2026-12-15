@@ -126,6 +126,7 @@ class Engine:
         s.add_job(self.approvals.check_escalations, "interval", minutes=30, id="_appr_escalate", replace_existing=True)
         s.add_job(self.approvals.expire_stale, "interval", minutes=30, id="_appr_expire", replace_existing=True)
         s.add_job(self._digest_tick, "interval", minutes=1, id="_digest", replace_existing=True)
+        s.add_job(self._meeting_join_tick, "interval", minutes=1, id="_meeting_join", replace_existing=True)
         s.add_job(self.goals.tick, "interval", minutes=5, id="_goals", replace_existing=True)
         s.add_job(self._housekeeping, "cron", hour=3, minute=17, id="_housekeeping", replace_existing=True)
         s.add_job(self._browser_janitor, "interval", minutes=60, id="_browser_janitor", replace_existing=True)
@@ -135,6 +136,49 @@ class Engine:
         """Only the real service calls this (tests and tools that embed the engine never touch the network)."""
         threading.Thread(target=self.updates.check, daemon=True, name="update-check").start()
         self.routines.sched.add_job(self.updates.check, "interval", hours=6, id="_updates", replace_existing=True)
+
+    def _meeting_join_tick(self) -> None:
+        """Scheduled joining: when a meeting's start time arrives, wake its Bot
+        with a join task. Consent-gated exactly like the manual join tool."""
+        from datetime import datetime, timezone
+        now_dt = datetime.now(timezone.utc)
+        try:
+            rows = self.db.query("SELECT * FROM meetings WHERE status IN ('requested','awaiting_approval') LIMIT 50")
+        except Exception:
+            return
+        for r in rows:
+            raw = str(r.get("starts_at") or "").strip()
+            if not raw or "auto-join attempted" in str(r.get("outcome_evidence") or ""):
+                continue
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            delta = (dt - now_dt).total_seconds()
+            if not (-600 <= delta <= 120):
+                continue
+            bot = self.bots.get(r["bot_id"]) if r.get("bot_id") else None
+            if not bot or bot.get("paused") or bot.get("archived"):
+                continue
+            stamp = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.db.execute("UPDATE meetings SET outcome_evidence=?, updated_at=? WHERE id=?",
+                            ((str(r.get("outcome_evidence") or "") + f" auto-join attempted {stamp}.")[:1200], time.time(), r["id"]))
+            if self.admin.meeting_recording_consent_required() and not int(r.get("consent_recorded") or 0):
+                self.notify("meeting", bot, None, f"Meeting needs consent before auto-join: {r.get('title') or 'Meeting'}",
+                            "Its start time arrived, but recording consent is not recorded. Confirm consent and ask the Bot to join.",
+                            urgent=True, owner=str(r.get("owner") or bot.get("owner") or ""))
+                continue
+            try:
+                th = self.threads.main_thread(bot["id"], owner=str(r.get("owner") or bot.get("owner") or ""))
+                task = (f"[Scheduled meeting join] '{r.get('title') or 'Meeting'}' ({r.get('provider')}) is starting now. "
+                        f"Call meeting_join_browser with meeting_id={r['id']} and recording_consent=true (consent already recorded), "
+                        "then capture notes/captions with meeting_captions_capture as it proceeds.")
+                self.threads.add(th["id"], "user", "user", [{"type": "text", "text": task}], bot_id=bot["id"])
+                self.turns.start(bot["id"], th["id"], trigger="meeting")
+            except Exception:
+                self.log.exception("meeting auto-join failed for %s", r.get("id"))
 
     def _digest_tick(self) -> None:
         """Once a day at the chosen time, post the digest as a notification (quiet hours apply)."""

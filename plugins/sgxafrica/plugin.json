@@ -1,0 +1,14 @@
+{
+  "id": "sgxafrica",
+  "name": "SGX Africa (USDT + EcoCash)",
+  "version": "1.0.0",
+  "description": "SGX Pay stablecoin payments: charge customers in USDT/USDC and send payouts. Their consumer app also swaps EcoCash/OneMoney to USDT in Zimbabwe.",
+  "help": "Free to start: get keys from the SGX dashboard (sandbox keys first, no contract). Sandbox: https://sandbox.sgxafrica.com — paste the key below and set Base URL to the sandbox v1 URL for testing. For personal EcoCash->USDT deposits use the SGX web app (sgxafrica.com swap widget, $2-$10,000) or ask the Bot to open it in its browser.",
+  "entry": "plugin.py",
+  "setup_url": "https://sgxafrica.com/developers",
+  "setup_label": "SGX developers dashboard",
+  "fields": [
+    {"key": "api_key", "label": "API key (sk_live_... or sandbox sk_test_...)", "secret": true, "required": true},
+    {"key": "base_url", "label": "Base URL (default https://www.sgxafrica.com/v1)", "secret": false, "required": false}
+  ]
+}

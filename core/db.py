@@ -450,7 +450,11 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
              ("community_templates", "scope", "TEXT DEFAULT 'public'"),
              ("community_templates", "routines", "TEXT DEFAULT '[]'"),
              ("community_templates", "approval_mode", "TEXT DEFAULT 'ask'"),
-             ("meetings", "mode", "TEXT DEFAULT 'interactive'")]
+             ("meetings", "mode", "TEXT DEFAULT 'interactive'"),
+             ("projects", "owner", "TEXT DEFAULT ''"),
+             ("projects", "description", "TEXT DEFAULT ''"),
+             ("projects", "status", "TEXT DEFAULT ''"),
+             ("projects", "created_at", "REAL DEFAULT 0")]
 
 
 def new_id(n: int = 12) -> str:

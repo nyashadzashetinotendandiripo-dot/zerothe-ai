@@ -1,0 +1,14 @@
+{
+  "id": "linkwa",
+  "name": "Linkwa (Zimbabwe payments)",
+  "version": "1.0.0",
+  "description": "Accept EcoCash, OneMoney, InnBucks, Omari, SmileCash and card payments in Zimbabwe via Linkwa payment links; check status, balances and send payouts.",
+  "help": "Free sandbox with every account: sign up with your Zimbabwean mobile number at linkwa.co.zw/register (no company/bank paperwork), open Dev API, copy the sandbox key (sk_sandbox_...) and test with the documented test numbers/cards. Live keys require the Developer plan.",
+  "entry": "plugin.py",
+  "setup_url": "https://linkwa.co.zw/register",
+  "setup_label": "Linkwa signup (mobile number)",
+  "fields": [
+    {"key": "api_key", "label": "API key (sk_live_... or sk_sandbox_...)", "secret": true, "required": true},
+    {"key": "base_url", "label": "Base URL (auto from key type if blank)", "secret": false, "required": false}
+  ]
+}

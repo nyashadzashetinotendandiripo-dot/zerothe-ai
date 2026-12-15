@@ -758,6 +758,15 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             raise HTTPException(404, "No such Bot.")
         if body.get("confirmed") is not True:
             raise HTTPException(409, "Review the draft and explicitly confirm before sending.")
+        try:
+            daily_limit = max(1, min(10000, int(eng.settings.get("agentmail.daily_send_limit", 100) or 100)))
+        except (TypeError, ValueError):
+            daily_limit = 100
+        sent_today = int(eng.db.scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE owner=? AND action='bot_email_draft_sent' AND created_at>?",
+            (user, time.time() - 86400), 0) or 0)
+        if sent_today >= daily_limit:
+            raise HTTPException(429, f"Daily Bot-email sending limit reached ({daily_limit}/day). Raise it in settings if needed.")
         mailbox = eng.agentmail.mailbox(user, bot_id)
         if not mailbox or mailbox.get("status") != "active":
             raise HTTPException(404, "This Bot has no active inbox.")
@@ -2036,23 +2045,23 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return {"ok": eng.memory.forget(bot_id, mid)}
 
     @app.get("/api/projects", dependencies=[api])
-    def projects_list() -> list[dict]:
-        return eng.memory.project_list()
+    def projects_list(request: Request) -> list[dict]:
+        return eng.memory.project_list(owner=current_user(request))
 
     @app.get("/api/projects/{name}", dependencies=[api])
-    def projects_get(name: str) -> dict:
-        p = eng.memory.project_get(name)
+    def projects_get(request: Request, name: str) -> dict:
+        p = eng.memory.project_get(name, owner=current_user(request))
         if not p:
             raise HTTPException(404)
         return p
 
     @app.put("/api/projects/{name}", dependencies=[api])
-    def projects_put(name: str, body: dict = Body(...)) -> dict:
-        return eng.memory.project_write(name, body.get("content", ""), by="user")
+    def projects_put(request: Request, name: str, body: dict = Body(...)) -> dict:
+        return eng.memory.project_write(name, body.get("content", ""), by="user", owner=current_user(request))
 
     @app.delete("/api/projects/{name}", dependencies=[api])
-    def projects_delete(name: str) -> dict:
-        eng.memory.project_delete(name)
+    def projects_delete(request: Request, name: str) -> dict:
+        eng.memory.project_delete(name, owner=current_user(request))
         return {"ok": True}
 
     # -------------------------------------------------- handoffs / followups

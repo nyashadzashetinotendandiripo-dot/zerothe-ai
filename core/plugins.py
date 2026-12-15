@@ -605,6 +605,22 @@ def build_gdocs(c: Conn) -> list[ToolSpec]:
                json_body={"requests": [{"insertText": {"endOfSegmentLocation": {"segmentId": ""}, "text": text}}]})
         return f"Appended {len(text)} characters to the document."
 
+    def doc_replace(ctx, a):
+        find = str(a.get("find_text") or "")
+        repl = str(a.get("replace_text") or "")
+        if not find:
+            raise RuntimeError("find_text is required for an in-place replace.")
+        r = c.http(ctx, "POST", f"{DOCS}/{a['document_id']}:batchUpdate", headers=H(),
+                   json_body={"requests": [{"replaceAllText": {
+                       "containsText": {"text": find, "matchCase": bool(a.get("match_case"))},
+                       "replaceText": repl}}]})
+        occ = 0
+        try:
+            occ = int((((r or {}).get("replies") or [{}])[0].get("replaceAllText") or {}).get("occurrencesChanged") or 0)
+        except Exception:
+            occ = 0
+        return {"documentId": a["document_id"], "occurrences_changed": occ}
+
     def sheet_read(ctx, a):
         rng = a.get("range") or "A1:Z100"
         r = c.http(ctx, "GET", f"{SHEETS}/{a['spreadsheet_id']}/values/{quote(rng)}", headers=H(),
@@ -668,6 +684,12 @@ def build_gdocs(c: Conn) -> list[ToolSpec]:
           {"document_id": s("Document id"), "text": s("Text to append")}, ["document_id", "text"], doc_append,
           risk=write_risk("write", lambda a: f"Append text to Google Doc {a.get('document_id')}"),
           label=lambda a: "Append to a Google Doc"),
+        T("gdocs_replace", "Edit a Google Doc in place: replace all occurrences of find_text with replace_text.",
+          {"document_id": s("Document id"), "find_text": s("Exact text to find"), "replace_text": s("Replacement text"),
+           "match_case": {"type": "boolean", "description": "Case-sensitive match"}},
+          ["document_id", "find_text", "replace_text"], doc_replace,
+          risk=write_risk("write", lambda a: f"Edit Google Doc {a.get('document_id')} in place"),
+          label=lambda a: "Edit Google Doc in place"),
         T("gsheets_read", "Read cells from a Google Sheet as text.", {"spreadsheet_id": s("Spreadsheet id"),
           "range": s("Range like A1:Z100 or Sheet1!A:D (default A1:Z100)")}, ["spreadsheet_id"], sheet_read, read=True,
           label=lambda a: "Read a Google Sheet"),
@@ -2006,8 +2028,9 @@ def build_slack(c: Conn) -> list[ToolSpec]:
         body = {"channel": channel_id(ctx, a["channel"]), "text": a["text"]}
         if a.get("thread_ts"):
             body["thread_ts"] = a["thread_ts"]
-        r = call(ctx, "chat.postMessage", body, post=True)
-        return f"Posted to {a['channel']} (ts {r.get('ts')})."
+        as_user = bool(a.get("as_user"))
+        r = call(ctx, "chat.postMessage", body, post=True, user=as_user)
+        return f"Posted to {a['channel']} (ts {r.get('ts')})" + (" as the connected user." if as_user else " as the bot.")
 
     def search(ctx, a):
         r = call(ctx, "search.messages", {"query": a["query"], "count": 10}, user=True)
@@ -2018,8 +2041,10 @@ def build_slack(c: Conn) -> list[ToolSpec]:
         T("slack_list_channels", "List Slack channels.", {}, [], list_ch, read=True, untrusted="Slack", label=lambda a: "List Slack channels"),
         T("slack_read_channel", "Read recent messages from a channel (name or id).", {"channel": s("Channel name or id"), "limit": i("Number of messages")},
           ["channel"], read, read=True, untrusted="Slack messages", label=lambda a: f"Read Slack {a.get('channel')}"),
-        T("slack_post_message", "Post a message to a channel. Requires approval.", {"channel": s("Channel name or id"), "text": s("Message text"),
-                                                                                    "thread_ts": s("Reply in thread")}, ["channel", "text"], post,
+        T("slack_post_message", "Post a message to a channel. Requires approval. Set as_user=true to post as the connected user (needs a user token) instead of the bot.",
+                                                                                    {"channel": s("Channel name or id"), "text": s("Message text"),
+                                                                                     "thread_ts": s("Reply in thread"),
+                                                                                     "as_user": {"type": "boolean", "description": "Post as the connected user instead of the bot"}}, ["channel", "text"], post,
           risk=R("send", lambda a: f"Post to Slack {a.get('channel')}: {short(a.get('text', ''), 160)}", lambda a: str(a.get("channel")),
                  detail=lambda a: {"channel": a.get("channel"), "text": a.get("text")}), label=lambda a: f"Post to Slack {a.get('channel')}"),
         T("slack_search", "Search Slack messages (needs a user token).", {"query": s("Search query")}, ["query"], search, read=True,

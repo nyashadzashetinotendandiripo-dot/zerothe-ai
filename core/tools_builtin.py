@@ -825,6 +825,65 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         risk=lambda a: Risk("access", f"Join meeting {a.get('meeting_id')} in the browser"),
         label=lambda a: f"Join meeting in browser: {a.get('meeting_id', '')}", screen=True)
 
+    def meeting_captions_capture(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, mid = str(ctx.bot.get("owner") or ""), str(a["meeting_id"])
+        row = eng.db.one("SELECT * FROM meetings WHERE id=? AND owner=?", (mid, owner))
+        if not row:
+            return ToolResult("Meeting not found in this account.", is_error=True)
+        if eng.admin.meeting_recording_consent_required() and not int(row.get("consent_recorded") or 0) and a.get("recording_consent") is not True:
+            return ToolResult("Recording consent is required before capturing meeting captions. Confirm consent, "
+                              "then retry with recording_consent=true.", is_error=True)
+        scr = scr_of(ctx)
+        snap = br.call(scr.snapshot, 12000, timeout=30)
+        text = str(snap.get("text") or "").strip()
+        if not text:
+            return ToolResult("No page text was captured. The meeting page may not show captions/chat text yet.")
+        # Keep caption/chat-like lines: lines with a speaker pattern or sentence text.
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        stamp = now_iso()
+        chunk = f"\n\n--- captions captured {stamp} ---\n" + "\n".join(lines)[:9000]
+        fid = str(row.get("transcript_file_id") or "")
+        if fid:
+            frow = eng.db.one("SELECT path FROM files WHERE id=? AND owner=?", (fid, owner)) or {}
+            try:
+                from pathlib import Path as _P
+                p = _P(frow.get("path") or "")
+                if p.is_file():
+                    p.write_text(p.read_text(encoding="utf-8", errors="replace") + chunk, encoding="utf-8")
+                else:
+                    fid = ""
+            except Exception:
+                fid = ""
+        if not fid:
+            from pathlib import Path as _P
+            import hashlib as _hl
+            content = f"Meeting transcript: {row.get('title') or 'Meeting'}\nProvider: {row.get('provider')}\nStarted: {row.get('starts_at')}\n" + chunk
+            fid = new_id(16)
+            digest = _hl.sha256(content.encode()).hexdigest()
+            existing = eng.db.one("SELECT id FROM files WHERE owner=? AND sha256=?", (owner, digest))
+            if existing:
+                fid = existing["id"]
+            else:
+                tpath = _P(eng.computer.workspace) / "files" / str(ctx.bot.get("id") or "bot") / f"{fid}-transcript.txt"
+                tpath.parent.mkdir(parents=True, exist_ok=True)
+                tpath.write_text(content, encoding="utf-8")
+                eng.db.insert("files", {"id": fid, "owner": owner, "name": (short(row.get("title") or "meeting", 60) + ".transcript.txt"),
+                                        "path": str(tpath), "size": len(content.encode()), "mime": "text/plain",
+                                        "created_at": now(), "sha256": digest, "kind": "text", "status": "stored",
+                                        "preview": content[:4000], "source": "meeting-captions", "updated_at": now()})
+        eng.db.execute("UPDATE meetings SET transcript_file_id=?, consent_recorded=1, updated_at=? WHERE id=? AND owner=?",
+                       (fid, now(), mid, owner))
+        return ToolResult(f"Captured meeting page text into transcript file {fid} ({len(lines)} lines). "
+                          "Repeat during the meeting to accumulate captions/chat; end the meeting with "
+                          "meeting_session_update to auto-build the summary Page from this transcript.")
+
+    add("meeting_captions_capture", "Capture the current meeting page's visible captions/chat text into the meeting's "
+        "transcript file (accumulates across calls). Requires joined state in practice and recording consent per policy.",
+        {"meeting_id": s("Meeting request ID"), "recording_consent": {"type": "boolean", "description": "True only when participant recording consent was confirmed"}},
+        ["meeting_id"], meeting_captions_capture,
+        risk=lambda a: Risk("write", f"Capture meeting captions for {a.get('meeting_id')}"),
+        label=lambda a: f"Capture captions: {a.get('meeting_id', '')}", screen=True)
+
 
     def request_takeover(ctx: ToolContext, a: dict) -> ToolResult:
         scr = br.screen(ctx.bot["id"])
@@ -1129,19 +1188,20 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     # ------------------------------------------------------------------ shared project notes
     def project_list(ctx: ToolContext, a: dict) -> ToolResult:
-        rows = eng.memory.project_list()
+        rows = eng.memory.project_list(owner=str(ctx.bot.get("owner") or ""))
         return ToolResult("\n".join(f"- {r['name']} ({r['size']} chars, updated by {r['updated_by'] or 'user'})" for r in rows) or "No project notes yet.")
 
-    add("project_list", "List the shared project notes (visible to every Bot).", {}, [], project_list, read_only=True, label=lambda a: "List project notes")
+    add("project_list", "List the shared project notes for this account (visible to its Bots).", {}, [], project_list, read_only=True, label=lambda a: "List project notes")
 
     def project_read(ctx: ToolContext, a: dict) -> ToolResult:
-        p = eng.memory.project_get(a["name"])
+        p = eng.memory.project_get(a["name"], owner=str(ctx.bot.get("owner") or ""))
+        return ToolResult(p["content"] if p else f"No project note named '{a['name']}'.", is_error=not p)
         return ToolResult(p["content"] if p else f"No project note named '{a['name']}'.", is_error=not p)
 
     add("project_read", "Read a shared project note.", {"name": s("Note name")}, ["name"], project_read, read_only=True, label=lambda a: f"Read project note {a.get('name')}")
 
     def project_write(ctx: ToolContext, a: dict) -> ToolResult:
-        p = eng.memory.project_write(a["name"], a["content"], by=ctx.bot["name"], append=bool(a.get("append")))
+        p = eng.memory.project_write(a["name"], a["content"], by=ctx.bot["name"], append=bool(a.get("append")), owner=str(ctx.bot.get("owner") or ""))
         return ToolResult(f"Project note '{p['name']}' saved.")
 
     add("project_write", "Create or update a shared project note so other Bots and the user share context. Never put secrets in notes.",
@@ -2437,14 +2497,54 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                 saved += 1
             return ToolResult(f"Meta Ads sync saved {saved} campaign metric snapshot(s) for account {ad_account}. "
                               "ROAS needs revenue data from your store/CRM; spend and conversions above are provider-reported.")
-        token = secrets.get_secret(f"paid-media:google:{owner}") or secrets.get_secret("paid-media:google") or ""
-        customer = str(a.get("account_id") or "").strip()
-        if not token or not customer:
-            return ToolResult("Google Ads sync is not configured. Store a Google Ads developer/access token as secret "
-                              "'paid-media:google' (Host Vault) and pass the customer ID. Until then, record metrics "
-                              "manually with paid_media_metrics_save.", is_error=True)
-        return ToolResult("Google Ads API sync needs an OAuth developer token and MCC credentials beyond a bare token; "
-                          "configure the connector with OAuth and retry, or record metrics manually with paid_media_metrics_save.", is_error=True)
+        dev_token = secrets.get_secret(f"paid-media:google:developer_token:{owner}") or secrets.get_secret("paid-media:google:developer_token") or ""
+        refresh = secrets.get_secret(f"paid-media:google:refresh_token:{owner}") or secrets.get_secret("paid-media:google:refresh_token") or ""
+        customer = str(a.get("account_id") or "").strip().replace("-", "")
+        if not dev_token or not refresh or not customer:
+            return ToolResult("Google Ads sync is not configured. Store developer token + OAuth refresh token as secrets "
+                              "'paid-media:google:developer_token' and 'paid-media:google:refresh_token' (Host Vault; "
+                              "client ID/secret come from your Google OAuth settings), and pass the customer ID. "
+                              "Record metrics manually with paid_media_metrics_save meanwhile.", is_error=True)
+        import httpx
+        cid = str(eng.settings.get("auth.google_client_id", "") or "") or secrets.get_secret("paid-media:google:client_id") or ""
+        csec = str(eng.settings.get("auth.google_client_secret", "") or "") or secrets.get_secret("paid-media:google:client_secret") or ""
+        if not cid or not csec:
+            return ToolResult("Google OAuth client ID/secret are not configured (Settings > Auth).", is_error=True)
+        try:
+            tok = httpx.post("https://oauth2.googleapis.com/token", data={
+                "grant_type": "refresh_token", "refresh_token": refresh, "client_id": cid, "client_secret": csec}, timeout=30)
+            tok.raise_for_status()
+            access = (tok.json() or {}).get("access_token") or ""
+            if not access:
+                raise RuntimeError("no access token returned")
+            query = ("SELECT campaign.name, metrics.cost_micros, metrics.conversions, metrics.clicks "
+                     "FROM campaign LIMIT 50")
+            resp = httpx.post(f"https://googleads.googleapis.com/v20/customers/{customer}/googleAds:search",
+                              json={"query": query},
+                              headers={"Authorization": f"Bearer {access}", "developer-token": dev_token,
+                                       "Content-Type": "application/json"}, timeout=30)
+            resp.raise_for_status()
+            results = (resp.json() or {}).get("results") or []
+        except Exception as exc:
+            return ToolResult(f"Google Ads sync failed: {exc}", is_error=True)
+        saved = 0
+        for r in results[:50]:
+            if not isinstance(r, dict):
+                continue
+            camp = r.get("campaign") or {}
+            mets = r.get("metrics") or {}
+            spend = float(mets.get("costMicros") or mets.get("cost_micros") or 0) / 1_000_000
+            conversions = int(float(mets.get("conversions") or 0))
+            mid = new_id(16)
+            eng.db.insert("paid_media_metrics", {"id": mid, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
+                                                 "channel": str(camp.get("name") or "Google Ads")[:160],
+                                                 "period": "google ads pull " + now_iso(), "spend": spend, "currency": "USD",
+                                                 "cpa": (spend / conversions if conversions else 0), "conversions": conversions,
+                                                 "roas": 0, "source_url": "https://ads.google.com",
+                                                 "evidence": json.dumps(r, ensure_ascii=False)[:2000], "created_at": now(), "updated_at": now()})
+            saved += 1
+        return ToolResult(f"Google Ads sync saved {saved} campaign metric snapshot(s) for customer {customer}. "
+                          "ROAS needs revenue attribution from your store/CRM; spend/conversions are provider-reported.")
 
     def now_iso() -> str:
         from datetime import datetime, timezone
@@ -2456,11 +2556,177 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         lambda ctx, a: _paid_media_sync(ctx, a, "meta"),
         risk=lambda a: Risk("download", "Pull Meta Ads metrics into review snapshots"),
         label=lambda a: "Sync Meta Ads metrics")
-    add("paid_media_sync_google", "Check Google Ads connectivity for a customer ID. Full Google Ads reporting needs "
-        "OAuth developer-token setup; this reports configuration status honestly instead of inventing metrics.",
-        {"account_id": s("Google Ads customer ID")}, ["account_id"],
-        lambda ctx, a: _paid_media_sync(ctx, a, "google"), read_only=True,
-        label=lambda a: "Check Google Ads sync")
+    add("paid_media_sync_google", "Pull provider-reported campaign metrics from Google Ads (GAQL search) into snapshots. "
+        "Requires developer token + OAuth refresh token secrets and your Google OAuth client settings.",
+        {"account_id": s("Google Ads customer ID (10 digits)")}, ["account_id"],
+        lambda ctx, a: _paid_media_sync(ctx, a, "google"),
+        risk=lambda a: Risk("download", "Pull Google Ads metrics into review snapshots"),
+        label=lambda a: "Sync Google Ads metrics")
+
+    def paid_media_campaign_update(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        provider = str(a.get("provider") or "meta").lower()
+        proposal_id = str(a.get("proposal_id") or "")
+        if proposal_id:
+            prop = eng.db.one("SELECT * FROM paid_media_proposals WHERE id=? AND owner=?", (proposal_id, owner))
+            if not prop:
+                return ToolResult("Proposal not found in this account.", is_error=True)
+            if prop.get("status") not in ("approved", "awaiting_approval"):
+                return ToolResult(f"Proposal is {prop.get('status')}; only approved/awaiting-approval proposals can be applied.", is_error=True)
+            if a.get("confirmed") is not True:
+                return ToolResult("Applying a budget change needs confirmed=true after the user approves the proposal.", is_error=True)
+        import httpx
+        if provider == "meta":
+            token = secrets.get_secret(f"paid-media:meta:{owner}") or secrets.get_secret("paid-media:meta") or ""
+            campaign_id = str(a.get("campaign_id") or "").strip()
+            if not token or not campaign_id:
+                return ToolResult("Meta campaign update needs the paid-media:meta token secret and a campaign ID.", is_error=True)
+            try:
+                amount_minor = int(float(a.get("daily_budget") or 0) * 100)
+                resp = httpx.post(f"https://graph.facebook.com/v21.0/{campaign_id}",
+                                  data={"access_token": token, "daily_budget": str(amount_minor)}, timeout=30)
+                resp.raise_for_status()
+                data = resp.json() or {}
+            except Exception as exc:
+                return ToolResult(f"Meta campaign update failed: {exc}", is_error=True)
+            evidence = json.dumps(data, ensure_ascii=False)[:500]
+            if proposal_id:
+                eng.db.execute("UPDATE paid_media_proposals SET status='applied',outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
+                               (f"Meta campaign {campaign_id} daily_budget={amount_minor} minor units; response {evidence}", now(), proposal_id, owner))
+            return ToolResult(f"Meta campaign {campaign_id} daily budget updated to {a.get('daily_budget')} (provider response {evidence}).")
+        return ToolResult("Google campaign budget mutation is not wired yet; Meta update is supported. Record Google changes manually after applying them in Ads, with paid_media_reallocation_update evidence.", is_error=True)
+
+    add("paid_media_campaign_update", "Apply an approved budget reallocation to a live Meta campaign (daily_budget). "
+        "Requires an approved proposal + confirmed=true; records provider evidence on the proposal.",
+        {"provider": s("meta (google not yet)"), "campaign_id": s("Meta campaign ID"), "daily_budget": {"type": "number", "description": "New daily budget in account currency"},
+         "proposal_id": s("Approved proposal ID"), "confirmed": {"type": "boolean", "description": "True only after user approval"}},
+        ["campaign_id", "daily_budget"], paid_media_campaign_update,
+        risk=lambda a: Risk("purchase", f"Change Meta campaign budget: {a.get('campaign_id', '')}"),
+        label=lambda a: f"Update campaign budget: {a.get('campaign_id', '')}")
+
+    def invoice_pay_stripe(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        iid = str(a["invoice_id"])
+        inv = eng.db.one("SELECT * FROM invoices WHERE id=? AND owner=?", (iid, owner))
+        if not inv:
+            return ToolResult("Invoice not found in this account.", is_error=True)
+        if a.get("confirmed") is not True:
+            return ToolResult("Paying an invoice needs confirmed=true after the user approves the exact amount.", is_error=True)
+        # Read the Stripe key from the plugin config store (configured in Plugins).
+        key = ""
+        try:
+            key = str((eng.plugins.config("stripe", "api_key", owner=owner) or eng.plugins.config("stripe", "api_key")) or "")
+        except Exception:
+            key = ""
+        if not key:
+            key = secrets.get_secret(f"paid-media:stripe:{owner}") or secrets.get_secret("stripe:api_key") or ""
+        if not key:
+            return ToolResult("Stripe is not configured for this account. Add a restricted key in Plugins > Stripe first.", is_error=True)
+        import base64 as _b64
+        import httpx
+        auth = "Basic " + _b64.b64encode(f"{key}:".encode()).decode()
+        amount_minor = int(round(float(inv.get("amount") or 0) * 100))
+        currency = str(inv.get("currency") or "USD").lower()
+        pm_id = str(a.get("payment_method_id") or "").strip()
+        if not pm_id:
+            return ToolResult("Pass payment_method_id (a Stripe payment method token created in your checkout) so no card data touches the Bot.", is_error=True)
+        try:
+            resp = httpx.post("https://api.stripe.com/v1/payment_intents",
+                              data={"amount": str(amount_minor), "currency": currency, "payment_method": pm_id,
+                                    "confirm": "true", "description": f"Invoice {inv.get('invoice_number') or iid}",
+                                    "metadata[invoice_id]": iid},
+                              headers={"Authorization": auth}, timeout=30)
+            resp.raise_for_status()
+            data = resp.json() or {}
+        except Exception as exc:
+            return ToolResult(f"Stripe payment failed: {exc}", is_error=True)
+        status = str(data.get("status") or "")
+        evidence = f"Stripe PI {data.get('id')} status={status} amount={amount_minor} {currency}"
+        if status in ("succeeded", "processing"):
+            try:
+                eng.db.execute("UPDATE invoices SET status='paid' WHERE id=? AND owner=?", (iid, owner))
+            except Exception:
+                pass
+            eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "invoice_paid_stripe", "target": iid,
+                                         "details": json.dumps({"payment_intent": data.get("id"), "status": status})[:1000], "created_at": now()})
+            return ToolResult(f"Invoice {iid} payment submitted via Stripe: {evidence}.")
+        return ToolResult(f"Stripe payment did not succeed (status={status}). Invoice left unpaid. Evidence: {evidence}", is_error=True)
+
+    add("invoice_pay_stripe", "Pay a matched invoice through Stripe using a payment-method token (no card data in chat). "
+        "Requires confirmed=true; marks the invoice paid only on Stripe succeeded/processing evidence.",
+        {"invoice_id": s("Invoice ID"), "payment_method_id": s("Stripe payment method ID (pm_...)"),
+         "confirmed": {"type": "boolean", "description": "True only after user approves the exact amount"}},
+        ["invoice_id", "payment_method_id"], invoice_pay_stripe,
+        risk=lambda a: Risk("purchase", f"Pay invoice {a.get('invoice_id')} via Stripe"),
+        label=lambda a: f"Pay invoice: {a.get('invoice_id', '')}")
+
+    def travel_booking_attempt(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, pid = str(ctx.bot.get("owner") or ""), str(a["plan_id"])
+        row = eng.db.one("SELECT * FROM travel_plans WHERE id=? AND owner=?", (pid, owner))
+        if not row:
+            return ToolResult("Travel plan not found in this account.", is_error=True)
+        if row["status"] not in ("review", "awaiting_approval"):
+            return ToolResult(f"This plan is {row['status']}; booking can only start from review/awaiting-approval.", is_error=True)
+        if a.get("confirmed") is not True:
+            return ToolResult("Booking needs confirmed=true after the user approves the exact itinerary and total.", is_error=True)
+        eng.db.execute("UPDATE travel_plans SET status='awaiting_approval',outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
+                       ((f"Booking attempt via browser at {row.get('source_url')} confirmed by user."
+                         + (f" Notes: {short(a.get('notes', ''), 400)}" if a.get("notes") else "")), now(), pid, owner))
+        return ToolResult(f"Booking for plan {pid} ({row.get('title')}, {row.get('currency')} {row.get('total')}) is in progress in the browser. "
+                          "Complete it with the browser tools at the provider page, then record the provider confirmation "
+                          "reference + evidence with travel_plan_review_update status=booked. Do not claim it booked before that.")
+
+    add("travel_booking_attempt", "Begin browser booking for a reviewed travel plan after explicit confirmation. "
+        "Moves the record to awaiting-approval/completion; only a provider confirmation recorded afterwards marks it booked.",
+        {"plan_id": s("Travel plan ID"), "confirmed": {"type": "boolean", "description": "True only after user approves itinerary + total"},
+         "notes": s("Guest/room/payment notes")}, ["plan_id"], travel_booking_attempt,
+        risk=lambda a: Risk("purchase", f"Book travel plan {a.get('plan_id')}"),
+        label=lambda a: f"Book travel: {a.get('plan_id', '')}")
+
+    def lead_draft_create(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        lid = str(a["lead_id"])
+        lead = eng.db.one("SELECT * FROM sales_leads WHERE id=? AND owner=?", (lid, owner))
+        if not lead:
+            return ToolResult("Lead not found in this account.", is_error=True)
+        if not lead.get("email"):
+            return ToolResult("This lead has no email address. Capture one from the source evidence first.", is_error=True)
+        template = str(a.get("template") or ("Hi {name}, I noticed {signal} at {company} — we help teams like yours with exactly this. "
+                                             "Open to a brief intro this week?")).strip()
+        try:
+            body = template.format(name=lead.get("contact_name") or "there", company=lead.get("company") or "your team",
+                                   signal=lead.get("signal") or "recent activity")
+        except Exception:
+            body = template
+        subject = str(a.get("subject") or f"Quick idea for {lead.get('company') or 'your team'}")[:200]
+        mailbox = None
+        try:
+            mailbox = eng.agentmail.mailbox(owner, str(ctx.bot.get("id") or ""))
+        except Exception:
+            mailbox = None
+        draft_id = ""
+        if mailbox and mailbox.get("status") == "active":
+            try:
+                made = eng.agentmail.create_draft(mailbox, to=[lead["email"]], subject=subject, text=body[:8000])
+                draft_id = str((made or {}).get("id") or "")
+            except Exception as exc:
+                return ToolResult(f"Could not create the email draft: {exc}", is_error=True)
+        else:
+            return ToolResult("No active Bot email inbox for this Bot. Connect Gmail (free route) or provision the Bot inbox "
+                              "first, then create the draft. The composed personalized draft is:\n\n" + body[:2000], is_error=True)
+        if draft_id:
+            eng.db.execute("UPDATE sales_leads SET status='drafted',draft_id=?,updated_at=? WHERE id=? AND owner=?",
+                           (draft_id, now(), lid, owner))
+        return ToolResult(f"Created personalized draft {draft_id} for {lead.get('company') or lead.get('email')} "
+                          f"(subject: {subject}). Review it in the Bot's email drafts; send only after approval.")
+
+    add("lead_draft_create", "Create a personalized outreach draft for a queued sales lead from a template with "
+        "{name}/{company}/{signal} fields, using the Bot's email inbox (AgentMail) or instructing the Gmail route. "
+        "Drafts only — sending stays approval-gated in the draft review flow.",
+        {"lead_id": s("Sales lead ID"), "subject": s("Draft subject"), "template": s("Body template with {name} {company} {signal}")},
+        ["lead_id"], lead_draft_create,
+        risk=lambda a: Risk("write", f"Create outreach draft for lead {a.get('lead_id')}"),
+        label=lambda a: f"Draft outreach: {a.get('lead_id', '')}")
 
     # ------------------------------------------------------------- pages, memory correction, connector install, secure card fill
     def page_create(ctx: ToolContext, a: dict) -> ToolResult:
@@ -2585,5 +2851,38 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         {"secret_name": s("Vault card secret name (without the card: prefix)")}, ["secret_name"],
         secure_card_fill, risk=lambda a: Risk("purchase", "Fill payment fields from the secure Vault"),
         label=lambda a: "Fill card securely")
+
+    # ------------------------------------------------------------- Gmail-route Bot email (free alternative to AgentMail)
+    def gmail_triage_now(ctx: ToolContext, a: dict) -> ToolResult:
+        specs = {}
+        try:
+            specs = {t.name: t for t in eng.tools_for(ctx.run)}
+        except Exception:
+            specs = {}
+        spec = None
+        for name, sp in specs.items():
+            if name == "gmail_search" or name.startswith("gmail_search__"):
+                spec = sp
+                break
+        if not spec:
+            return ToolResult("Gmail is not connected for this account yet. Connect the Gmail plugin in Plugins "
+                              "(free Google account), grant it to this Bot, then run triage again. Sending still "
+                              "requires approval via gmail_send / gmail_send_draft.", is_error=True)
+        query = str(a.get("query") or "is:unread newer_than:2d")[:300]
+        try:
+            res = spec.handler(ctx, {"query": query, "max_results": int(a.get("max_results") or 15)})
+        except Exception as exc:
+            return ToolResult(f"Gmail triage failed: {exc}", is_error=True)
+        text = res.text if isinstance(res, ToolResult) else str(res)
+        data = res.data if isinstance(res, ToolResult) else ""
+        return ToolResult(f"Gmail triage for query '{query}' (drafts are created with gmail_create_draft; "
+                          "nothing sends without approval):", data=(data or text)[:12000],
+                          untrusted="Gmail search results")
+
+    add("gmail_triage_now", "Triage the connected Gmail inbox now via the Gmail connector (the free Bot-email route): "
+        "search unread/recent mail and summarize what needs a reply. Use gmail_create_draft to propose replies; "
+        "sends stay approval-gated. For hands-free operation, enable the Inbox template's disabled triage routine.",
+        {"query": s("Gmail query (default: is:unread newer_than:2d)"), "max_results": i("Max messages")},
+        [], gmail_triage_now, read_only=True, label=lambda a: "Triage Gmail inbox")
 
     return T

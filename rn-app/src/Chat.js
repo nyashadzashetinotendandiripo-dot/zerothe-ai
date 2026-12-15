@@ -1480,6 +1480,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               <Pressable onPress={startBrowserScreen} style={st.artifactBtn}><Text style={st.artifactBtnT}>Open & control</Text></Pressable>
             </View>
           </View>}
+          {!!mcpApp && !appHtml && <View style={st.toolArtifact}><Text style={st.artifactLabel}>Connector app</Text><Text style={st.artifactHint}>{String(mcpApp.uri || 'App')} returned no renderable interface; its text result is shown with this step.</Text></View>}
           {!!mcpApp && !!appHtml && (() => {
             const mode = mcpAppModes[item.call_id] || 'inline';
             const onMode = (next) => setMcpAppModes((old) => ({ ...old, [item.call_id]: next }));

@@ -88,6 +88,46 @@ def dataset_execute_query(ctx, args, api):
     return {"results": out}
 
 
+def report_export_image(ctx, args, api):
+    rid = str(args.get("report_id") or "").strip()
+    gid = str(args.get("workspace_id") or "").strip()
+    if not rid:
+        raise RuntimeError("report_id is required.")
+    base = f"{API}/groups/{gid}/reports/{rid}" if gid else f"{API}/reports/{rid}"
+    body = {"format": "PNG", "powerBIReportConfiguration": {"pages": [], "visualContainer": {}}}
+    started = api.http(ctx, "POST", f"{base}/ExportToFile", headers=_headers(api), json_body=body)
+    export_id = (started or {}).get("id") or ""
+    if not export_id:
+        raise RuntimeError("Power BI did not return an export id.")
+    import httpx
+    import time as _time
+    from pathlib import Path as _P
+    status = (started or {}).get("status") or ""
+    for _ in range(12):
+        if str(status).lower() in ("succeeded", "completed", "success"):
+            break
+        _time.sleep(5)
+        poll = api.http(ctx, "GET", f"{base}/ExportToFile({export_id})", headers=_headers(api))
+        status = (poll or {}).get("status") or ""
+        if str(status).lower() in ("failed", "error"):
+            raise RuntimeError(f"Power BI export failed: {status}")
+    if str(status).lower() not in ("succeeded", "completed", "success", ""):
+        return {"export_id": export_id, "status": status, "note": "Export still running; check again later."}
+    resp = httpx.get(f"{base}/ExportToFile({export_id})/file", headers=_headers(api), timeout=120)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Power BI export download failed (HTTP {resp.status_code}). Export requires Premium capacity for PNG in many tenants.")
+    bot_id = str(getattr(ctx.bot, "get", lambda k, d="": d)("id") or "bot") if isinstance(getattr(ctx, "bot", None), dict) else "bot"
+    try:
+        ws = ctx.engine.computer.workspace
+    except Exception:
+        ws = _P(".")
+    out_dir = _P(ws) / "files" / bot_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / f"powerbi-report-{rid[:12]}.png"
+    target.write_bytes(resp.content)
+    return {"export_id": export_id, "status": status, "file": str(target), "bytes": len(resp.content)}
+
+
 def register(api):
     return [
         {"name": "workspaces_list", "description": "List Power BI workspaces the service principal can access.",
@@ -102,4 +142,7 @@ def register(api):
         {"name": "dataset_execute_query", "description": "Run a read-only DAX EVALUATE query against a dataset. Write verbs are rejected.",
          "input_schema": {"type": "object", "properties": {"dataset_id": {"type": "string"}, "workspace_id": {"type": "string"}, "dax": {"type": "string"}}, "required": ["dataset_id", "dax"]},
          "handler": lambda ctx, a: dataset_execute_query(ctx, a, api)},
+        {"name": "report_export_image", "description": "Export a report as PNG (waits for the export, then saves the image file into the workspace). Requires Premium capacity in many tenants.",
+         "input_schema": {"type": "object", "properties": {"report_id": {"type": "string"}, "workspace_id": {"type": "string"}}, "required": ["report_id"]},
+         "handler": lambda ctx, a: report_export_image(ctx, a, api), "risk": "write"},
     ]

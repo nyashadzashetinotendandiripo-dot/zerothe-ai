@@ -943,7 +943,7 @@ class AgentRun:
             pass
         if follow:
             parts.append("# Follow-ups you scheduled\n" + "\n".join(f"- {f['note']}" for f in follow))
-        parts.append("# Shared project notes (read with project_read)\n" + eng.memory.project_headlines())
+        parts.append("# Shared project notes (read with project_read)\n" + eng.memory.project_headlines(owner=str(bot.get("owner") or "")))
         parts.append("# Skills you can use (read with skill_read)\n" + eng.skills.index_for_bot(bot["name"]))
         if handoffs:
             parts.append("# Open handoffs involving you\n" + "\n".join(f"- {h['id']} [{h['status']}] {h['from_name']} -> {h['to_name']}: {h['title']}" for h in handoffs))
