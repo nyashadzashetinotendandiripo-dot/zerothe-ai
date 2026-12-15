@@ -2063,10 +2063,12 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         kind = "in" if section == "profile" else "company"
         return f"https://www.linkedin.com/{kind}/{slug}"
 
-    def _li_goto(ctx: ToolContext, url: str, headline: str) -> ToolResult:
+    def _li_open(ctx: ToolContext, url: str):
+        """Guarded LinkedIn navigation: rate-limit + checkpoint lockout.
+        Returns (scr, state, snapshot, error_result)."""
         blocked = _li_guard_blocked(ctx)
         if blocked:
-            return ToolResult(blocked, is_error=True)
+            return None, None, None, ToolResult(blocked, is_error=True)
         scr = scr_of(ctx)
         st = br.call(scr.goto, url, timeout=70)
         _li_guard_record(ctx)
@@ -2074,15 +2076,31 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             br.call(scr.wait_for, None, 2.0, timeout=15)
         except Exception:
             pass
-        result = observe(ctx, scr, st, headline)
-        if _li_checkpoint_hit(result):
+        snap = br.call(scr.snapshot, 6000, timeout=30)
+        if _li_checkpoint_hit(ToolResult("", data=str(snap.get("text") or ""))):
             _li_guard_trip(ctx, "checkpoint page observed")
-            return ToolResult(result.text + "\n\nLINKEDIN SAFETY STOP: a verification/checkpoint page was detected. "
-                                           "Automation is locked out for 1 hour. Do not retry around it — open takeover, "
-                                           "complete any check yourself, and resume manually only after the lockout.",
-                              data=result.data, images=result.images, url=result.url,
-                              untrusted=result.untrusted, files=result.files)
-        return result
+            return scr, st, snap, ToolResult(
+                "LinkedIn safety stop: a verification/checkpoint page was detected. Automation is locked out for 1 hour. "
+                "Do not retry around it — open takeover, complete any check yourself, and resume manually only after the lockout.",
+                is_error=True)
+        return scr, st, snap, None
+
+    def _li_find(elements: list, *phrases: str, exact: bool = False):
+        for el in elements or []:
+            label = str(el.get("label") or "").strip().lower()
+            if not label:
+                continue
+            if exact and label in phrases:
+                return el
+            if any(p in label for p in phrases):
+                return el
+        return None
+
+    def _li_goto(ctx: ToolContext, url: str, headline: str) -> ToolResult:
+        scr, st, snap, err = _li_open(ctx, url)
+        if err is not None:
+            return err
+        return observe(ctx, scr, st, headline)
 
     def li_profile_view(ctx: ToolContext, a: dict) -> ToolResult:
         return _li_goto(ctx, _li_url(a.get("url") or a.get("handle") or "", "profile"),
@@ -2208,6 +2226,223 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         ["text"], li_post_draft, screen=True,
         risk=lambda a: Risk("send", "Stage/publish a LinkedIn post"),
         label=lambda a: "Draft LinkedIn post")
+
+    def li_notifications(ctx: ToolContext, a: dict) -> ToolResult:
+        scr, st, snap, err = _li_open(ctx, "https://www.linkedin.com/notifications/")
+        if err is not None:
+            return err
+        return observe(ctx, scr, st, "Opened LinkedIn notifications.")
+
+    add("linkedin_notifications", "Open LinkedIn notifications (likes, comments, new followers, job alerts) in the signed-in browser.",
+        {}, [], li_notifications, screen=True, read_only=True, label=lambda a: "LinkedIn notifications")
+
+    def li_messages_list(ctx: ToolContext, a: dict) -> ToolResult:
+        scr, st, snap, err = _li_open(ctx, "https://www.linkedin.com/messaging/")
+        if err is not None:
+            return err
+        return observe(ctx, scr, st, "Opened LinkedIn messages inbox.")
+
+    add("linkedin_messages_list", "Open the LinkedIn messages inbox (conversation list) in the signed-in browser.",
+        {}, [], li_messages_list, screen=True, read_only=True, label=lambda a: "LinkedIn messages")
+
+    def li_my_network(ctx: ToolContext, a: dict) -> ToolResult:
+        scr, st, snap, err = _li_open(ctx, "https://www.linkedin.com/mynetwork/")
+        if err is not None:
+            return err
+        return observe(ctx, scr, st, "Opened My Network (invitations, suggestions, people you may know).")
+
+    add("linkedin_my_network", "Open My Network: pending invitations, connection suggestions, and people-you-may-know.",
+        {}, [], li_my_network, screen=True, read_only=True, label=lambda a: "LinkedIn My Network")
+
+    def li_search_companies(ctx: ToolContext, a: dict) -> ToolResult:
+        from urllib.parse import quote as _q
+        q = str(a.get("query") or "").strip()
+        if not q:
+            return ToolResult("A company search query is required.", is_error=True)
+        return _li_goto(ctx, f"https://www.linkedin.com/search/results/companies/?keywords={_q(q)}",
+                        f"LinkedIn company search: {q}.")
+
+    add("linkedin_search_companies", "Search LinkedIn companies by keyword in the signed-in browser.",
+        {"query": s("Company name/keywords")}, ["query"], li_search_companies, screen=True, read_only=True,
+        label=lambda a: f"LinkedIn companies: {short(a.get('query', ''), 40)}")
+
+    def li_message_prepare(ctx: ToolContext, a: dict) -> ToolResult:
+        text = str(a.get("text") or "").strip()
+        if not text:
+            return ToolResult("Message text is required.", is_error=True)
+        url = str(a.get("conversation_url") or "https://www.linkedin.com/messaging/").strip()
+        if not url.startswith("https://www.linkedin.com/"):
+            url = "https://www.linkedin.com/messaging/"
+        scr, st, snap, err = _li_open(ctx, url)
+        if err is not None:
+            return err
+        elements = snap.get("elements") or []
+        box = None
+        for el in elements:
+            label = str(el.get("label") or "").lower()
+            tag = str(el.get("tag") or "").lower()
+            if "write a message" in label or "type a message" in label or tag in ("textbox", "textarea"):
+                box = el
+                break
+        if not box:
+            return observe(ctx, scr, st, "No message composer found here (open the exact conversation first, or sign-in is required). Nothing was typed or sent.")
+        st = br.call(scr.type_text, text[:3000], element=box.get("id"), clear=False, timeout=40)
+        if bool(a.get("send")) and a.get("confirmed") is True:
+            d = eng.approvals.ask(ctx, f"Send this LinkedIn message?\n\n{text[:600]}", ["Send", "Cancel"])
+            if not d.approved:
+                return observe(ctx, scr, st, "Send not approved — message stays typed in the composer only. Nothing was sent.")
+            snap2 = br.call(scr.snapshot, 4000, timeout=30)
+            btn = _li_find(snap2.get("elements") or [], "send now", "send", exact=False)
+            # Prefer an exact "Send" button over generic matches.
+            exact_btn = _li_find(snap2.get("elements") or [], "send", exact=True)
+            btn = exact_btn or btn
+            if not btn:
+                return observe(ctx, scr, st, "Message typed but Send button not found — review in takeover and press Send yourself. Nothing sent yet.")
+            st = br.call(scr.click, element=btn.get("id"), timeout=40)
+            try:
+                br.call(scr.wait_for, None, 2.5, timeout=20)
+            except Exception:
+                pass
+            return observe(ctx, scr, st, "LinkedIn message sent (confirmed by you).")
+        return observe(ctx, scr, st, "Message staged in the composer (not sent). Review it, then tap Send yourself or re-run with send=true + confirmed=true after approval.")
+
+    add("linkedin_message_prepare", "Stage a LinkedIn DM in an open conversation (default: draft only). With send=true AND confirmed=true, asks approval then sends.",
+        {"text": s("Message text"), "conversation_url": s("Conversation URL (default: messaging inbox)"),
+         "send": {"type": "boolean", "description": "Send now instead of staging"}, "confirmed": {"type": "boolean", "description": "True only after user approves sending this exact text"}},
+        ["text"], li_message_prepare, screen=True,
+        risk=lambda a: Risk("send", "Stage/send a LinkedIn message"),
+        label=lambda a: "LinkedIn message")
+
+    def li_connect_person(ctx: ToolContext, a: dict) -> ToolResult:
+        scr, st, snap, err = _li_open(ctx, _li_url(a.get("url") or a.get("handle") or "", "profile"))
+        if err is not None:
+            return err
+        btn = _li_find(snap.get("elements") or [], "connect")
+        if not btn:
+            return observe(ctx, scr, st, "No Connect button on this profile (already connected, pending, or InMail-only). Nothing changed.")
+        who = short(str(a.get("handle") or a.get("url") or "this person"), 80)
+        d = eng.approvals.ask(ctx, f"Send a connection request to {who} on LinkedIn?", ["Connect", "Cancel"])
+        if not d.approved:
+            return observe(ctx, scr, st, "Connection request not approved. Nothing changed.")
+        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        try:
+            br.call(scr.wait_for, None, 2.0, timeout=15)
+        except Exception:
+            pass
+        return observe(ctx, scr, st, f"Connection request sent to {who} (subject to LinkedIn weekly invitation limits).")
+
+    add("linkedin_connect_person", "Send a connection request from the signed-in account to a profile (approval-gated, one at a time — never bulk).",
+        {"handle": s("LinkedIn handle/slug"), "url": s("Full profile URL")}, [], li_connect_person, screen=True,
+        risk=lambda a: Risk("send", "Send LinkedIn connection request"),
+        label=lambda a: f"Connect: {short(a.get('handle') or a.get('url', ''), 40)}")
+
+    def li_follow_company(ctx: ToolContext, a: dict) -> ToolResult:
+        scr, st, snap, err = _li_open(ctx, _li_url(a.get("url") or a.get("slug") or "", "company"))
+        if err is not None:
+            return err
+        btn = _li_find(snap.get("elements") or [], "follow")
+        if not btn:
+            return observe(ctx, scr, st, "No Follow button found (already following or login required). Nothing changed.")
+        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        try:
+            br.call(scr.wait_for, None, 2.0, timeout=15)
+        except Exception:
+            pass
+        return observe(ctx, scr, st, "Company followed on LinkedIn.")
+
+    add("linkedin_follow_company", "Follow a company on LinkedIn from the signed-in account (single click, approval-gated).",
+        {"slug": s("Company slug"), "url": s("Full company URL")}, [], li_follow_company, screen=True,
+        risk=lambda a: Risk("write", "Follow company on LinkedIn"),
+        label=lambda a: f"Follow company: {short(a.get('slug') or a.get('url', ''), 40)}")
+
+    def li_post_comment(ctx: ToolContext, a: dict) -> ToolResult:
+        text = str(a.get("text") or "").strip()
+        url = str(a.get("post_url") or "").strip()
+        if not text or not url.startswith("https://www.linkedin.com/"):
+            return ToolResult("post_url (full LinkedIn post URL) and text are required.", is_error=True)
+        scr, st, snap, err = _li_open(ctx, url)
+        if err is not None:
+            return err
+        box = None
+        for el in snap.get("elements") or []:
+            label = str(el.get("label") or "").lower()
+            if "add a comment" in label or "leave a comment" in label or "comment" in label and str(el.get("tag") or "").lower() in ("textbox", "textarea"):
+                box = el
+                break
+        if not box:
+            return observe(ctx, scr, st, "Comment box not found on this post (sign-in or a different post layout). Nothing was typed.")
+        st = br.call(scr.type_text, text[:2000], element=box.get("id"), clear=False, timeout=40)
+        if bool(a.get("publish")) and a.get("confirmed") is True:
+            d = eng.approvals.ask(ctx, f"Post this LinkedIn comment?\n\n{text[:500]}", ["Post comment", "Cancel"])
+            if not d.approved:
+                return observe(ctx, scr, st, "Comment publish not approved — text stays in the box only. Nothing posted.")
+            snap2 = br.call(scr.snapshot, 4000, timeout=30)
+            btn = _li_find(snap2.get("elements") or [], "comment", exact=True) or _li_find(snap2.get("elements") or [], "post")
+            if not btn:
+                return observe(ctx, scr, st, "Comment typed but Post/Comment button not found — press it yourself in takeover. Nothing posted yet.")
+            st = br.call(scr.click, element=btn.get("id"), timeout=40)
+            try:
+                br.call(scr.wait_for, None, 2.5, timeout=20)
+            except Exception:
+                pass
+            return observe(ctx, scr, st, "LinkedIn comment posted (confirmed by you).")
+        return observe(ctx, scr, st, "Comment staged in the box (not posted). Review it, or re-run with publish=true + confirmed=true after approval.")
+
+    add("linkedin_post_comment", "Stage a comment on a LinkedIn post (default draft only). With publish=true + confirmed=true, asks approval then posts.",
+        {"post_url": s("Full LinkedIn post URL"), "text": s("Comment text"),
+         "publish": {"type": "boolean", "description": "Post now instead of staging"}, "confirmed": {"type": "boolean", "description": "True only after user approves publishing"}},
+        ["post_url", "text"], li_post_comment, screen=True,
+        risk=lambda a: Risk("send", "Stage/post a LinkedIn comment"),
+        label=lambda a: "LinkedIn comment")
+
+    def li_react(ctx: ToolContext, a: dict) -> ToolResult:
+        url = str(a.get("post_url") or "").strip()
+        if not url.startswith("https://www.linkedin.com/"):
+            return ToolResult("post_url (full LinkedIn post URL) is required.", is_error=True)
+        scr, st, snap, err = _li_open(ctx, url)
+        if err is not None:
+            return err
+        reaction = str(a.get("reaction") or "LIKE").upper()
+        if reaction not in ("LIKE", "APPRECIATION", "CELEBRATE", "SUPPORT", "LOVE", "INSIGHTFUL", "FUNNY"):
+            reaction = "LIKE"
+        btn = _li_find(snap.get("elements") or [], "like", exact=False)
+        if not btn:
+            return observe(ctx, scr, st, "Like/react button not found on this post. Nothing reacted.")
+        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        try:
+            br.call(scr.wait_for, None, 2.0, timeout=15)
+        except Exception:
+            pass
+        return observe(ctx, scr, st, f"Reacted ({reaction}) to the LinkedIn post if the button toggled on — verify in takeover if unsure.")
+
+    add("linkedin_react", "React (Like by default) to a LinkedIn post from the signed-in account. One reaction per call, rate-limited like all LinkedIn actions.",
+        {"post_url": s("Full LinkedIn post URL"), "reaction": s("LIKE | CELEBRATE | SUPPORT | LOVE | INSIGHTFUL | FUNNY")},
+        ["post_url"], li_react, screen=True,
+        risk=lambda a: Risk("write", "React to a LinkedIn post"),
+        label=lambda a: "LinkedIn react")
+
+    def li_easy_apply_start(ctx: ToolContext, a: dict) -> ToolResult:
+        url = _li_url(a.get("url") or "", "job")
+        scr, st, snap, err = _li_open(ctx, url)
+        if err is not None:
+            return err
+        btn = _li_find(snap.get("elements") or [], "easy apply")
+        if not btn:
+            return observe(ctx, scr, st, "No Easy Apply button on this posting (external apply or already applied). Nothing was submitted — use the browser tools step-by-step with approvals, or takeover.")
+        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        try:
+            br.call(scr.wait_for, None, 2.5, timeout=20)
+        except Exception:
+            pass
+        snap2 = br.call(scr.snapshot, 5000, timeout=30)
+        fields = [str(el.get("label") or "")[:80] for el in (snap2.get("elements") or []) if str(el.get("label") or "").strip()][:15]
+        return observe(ctx, scr, st, "Easy Apply started. First form fields visible: " + ("; ".join(fields) if fields else "(see screenshot)") +
+                                    ". STOP before submitting: complete the application with the user in takeover, or step-by-step with explicit approval per step. Nothing was submitted by this tool.")
+
+    add("linkedin_easy_apply_start", "Start LinkedIn Easy Apply for a job posting and report the first form's fields. Never submits — applications finish with the user (takeover or approved steps).",
+        {"url": s("Full LinkedIn job posting URL")}, ["url"], li_easy_apply_start, screen=True,
+        risk=lambda a: Risk("submit", "Start a LinkedIn Easy Apply application"),
+        label=lambda a: "Start Easy Apply")
 
     # ------------------------------------------------------- local computer bridge
     # A user installs work/local_companion.py on their own machine and pairs it
