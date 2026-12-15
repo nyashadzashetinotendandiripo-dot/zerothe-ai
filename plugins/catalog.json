@@ -16,6 +16,8 @@
     {"id": "teams", "name": "Microsoft Teams", "description": "Chats, channel posts and online meetings. Pairs with a browser code, no Azure dance for you.", "kind": "python", "source": "bundled:plugins/teams"},
     {"id": "stripe", "name": "Stripe", "description": "Balance, charges, customers, payment intents and payouts. Paste a restricted API key; refunds ask approval.", "kind": "python", "source": "bundled:plugins/stripe"},
     {"id": "powerbi", "name": "Microsoft Power BI", "description": "Workspaces, datasets and reports read-only, plus DAX queries. Service-principal sign-in.", "kind": "python", "source": "bundled:plugins/powerbi"},
+    {"id": "nowpayments", "name": "NOWPayments (crypto)", "description": "Crypto invoices with a free account (small % per payment). Sandbox keys are free for testing.", "kind": "python", "source": "bundled:plugins/nowpayments"},
+    {"id": "paynow", "name": "PayNow (EcoCash / OneMoney / card)", "description": "Zimbabwe payments via PayNow: initiate EcoCash/OneMoney/card payments and poll status.", "kind": "python", "source": "bundled:plugins/paynow"},
     {"id": "onshape", "name": "Onshape", "description": "CAD documents, parts and assemblies. Needs an API Access Key + Secret Key.", "kind": "python", "source": "bundled:plugins/onshape"},
     {"id": "fusion", "name": "Autodesk Fusion", "description": "Browse hubs, projects, files and versions. One Connect click.", "kind": "python", "source": "bundled:plugins/fusion"},
     {"id": "digikey", "name": "DigiKey Electronics", "description": "Search live component stock, unit pricing and datasheets on DigiKey. Free developer app credentials.", "kind": "python", "source": "bundled:plugins/digikey"},

@@ -7,6 +7,7 @@ import {
   ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { WebView } from 'react-native-webview';
 import { api, conf, pluginsList, pluginInstall, pluginConnect, pluginDisconnect, pluginConfig, pluginTest, mcpList, mcpSave, mcpDelete, mcpRestart, mcpAuthStart, mcpRegistrySearch, connectorLive, connectorConnect, connectorConnectAll, connectorVerify, imageUnderstand, imageGenerate } from './session';
 import { DeviceBridge } from './Connect';
 import * as androidControl from './androidControl';
@@ -1953,36 +1954,28 @@ export function ScreenView({ bot, onClose, onHandback }) {
   const id = bot.id;
   const [url, setUrl] = useState('');
   const [typeText, setTypeText] = useState('');
-  const [frame, setFrame] = useState(Date.now());
-  const [failed, setFailed] = useState(0);
-  const [dims, setDims] = useState({ w: 0, h: 0 });
-  const timer = useRef(null);
+  const [desktopUrl, setDesktopUrl] = useState('');
+  const [desktopErr, setDesktopErr] = useState('');
   const post = async (body) => {
     try { await api('/api/bots/' + id + '/screen/input', { method: 'POST', body: JSON.stringify(body) }); }
     catch (e) { /* ignore */ }
   };
   useEffect(() => {
+    let alive = true;
     api('/api/bots/' + id + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'start' }) }).catch(() => {});
-    return () => { if (timer.current) clearTimeout(timer.current); };
+    api('/api/bots/' + encodeURIComponent(id) + '/computer', { method: 'POST', body: JSON.stringify({ action: 'open', takeover: true, viewOnly: false, ttl: 3600 }) })
+      .then((d) => { if (!alive) return; if (d && d.url) setDesktopUrl(d.url); else setDesktopErr('The computer did not return a live desktop stream.'); })
+      .catch((e) => { if (alive) setDesktopErr(String(e.message || e)); });
+    return () => { alive = false; };
   }, [id]);
-  const nextFrame = (ms) => {
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setFrame(Date.now()), ms);
-  };
-  const tap = (evt) => {
-    const { w, h } = dims || {};
-    if (!w || !h) return;
-    const { locationX, locationY } = evt.nativeEvent;
-    const x = Math.round((locationX / w) * 1280);
-    const y = Math.round((locationY / h) * 800);
-    post({ type: 'click', x, y });
-    nextFrame(350);
+  const hostType = async (text, enter) => {
+    try { await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text, enter: !!enter, bot_id: id }) }); } catch (e) { /* ignore */ }
   };
   return (
     <View style={W.screen}>
       <View style={W.screenBar}>
         <Pressable onPress={onClose} style={W.pillBtn}><Text style={W.pillBtnT}>‹ Back</Text></Pressable>
-        <Pressable onPress={() => { post({ type: 'reload' }); nextFrame(600); }} style={W.pillBtn}><Text style={W.pillBtnT}>⟳</Text></Pressable>
+        <Pressable onPress={() => post({ type: 'reload' })} style={W.pillBtn}><Text style={W.pillBtnT}>⟳</Text></Pressable>
         <TextInput
           style={W.pillInput}
           value={url}
@@ -1991,39 +1984,31 @@ export function ScreenView({ bot, onClose, onHandback }) {
           placeholderTextColor={C.muted}
           autoCapitalize="none"
           autoCorrect={false}
-          onSubmitEditing={() => { post({ type: 'navigate', url }); nextFrame(800); }}
+          onSubmitEditing={() => post({ type: 'navigate', url })}
         />
-        <Pressable onPress={() => { post({ type: 'navigate', url }); nextFrame(800); }} style={W.pillBtn}><Text style={W.pillBtnT}>Go</Text></Pressable>
+        <Pressable onPress={() => post({ type: 'navigate', url })} style={W.pillBtn}><Text style={W.pillBtnT}>Go</Text></Pressable>
       </View>
       <View style={W.screenWrap}>
-        <Pressable onPress={tap} onLayout={(e) => {
-          const { width, height } = e.nativeEvent.layout;
-          setDims({ w: width, h: height });
-        }} style={{ width: '100%', aspectRatio: 1.6 }}>
-          <Image
-            source={{ uri: imgUrl('/api/bots/' + id + '/screen.jpg?q=55&t=' + frame), cache: 'reload' }}
-            style={{ width: '100%', height: '100%', aspectRatio: 1.6 }}
-            resizeMode="contain"
-            onLoad={() => nextFrame(700)}
-            onError={() => { setFailed((f) => f + 1); nextFrame(2500); }}
-          />
-        </Pressable>
-        {failed > 2 ? null : null}
+        {desktopUrl ? (
+          <WebView source={{ uri: desktopUrl }} style={{ width: '100%', flex: 1, backgroundColor: '#0b1020' }} javaScriptEnabled domStorageEnabled />
+        ) : (
+          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+            <Text style={W.mutedC}>{desktopErr || 'Opening the live desktop…'}</Text>
+          </View>
+        )}
       </View>
       <View style={W.screenBar}>
         <TextInput
           style={W.pillInput}
           value={typeText}
           onChangeText={setTypeText}
-          placeholder="Type into the page…"
+          placeholder="Type into the desktop…"
           placeholderTextColor={C.muted}
           autoCapitalize="none"
           autoCorrect={false}
         />
-        <Pressable onPress={() => { post({ type: 'text', text: typeText }); setTypeText(''); nextFrame(400); }} style={W.pillBtn}><Text style={W.pillBtnT}>Type</Text></Pressable>
-        <Pressable onPress={() => { post({ type: 'key', key: 'Enter' }); nextFrame(400); }} style={W.pillBtn}><Text style={W.pillBtnT}>⏎</Text></Pressable>
-        <Pressable onPress={() => { post({ type: 'scroll', dy: -500 }); nextFrame(400); }} style={W.pillBtn}><Text style={W.pillBtnT}>▲</Text></Pressable>
-        <Pressable onPress={() => { post({ type: 'scroll', dy: 500 }); nextFrame(400); }} style={W.pillBtn}><Text style={W.pillBtnT}>▼</Text></Pressable>
+        <Pressable onPress={() => { hostType(typeText, false); setTypeText(''); }} style={W.pillBtn}><Text style={W.pillBtnT}>Type</Text></Pressable>
+        <Pressable onPress={() => hostType('', true)} style={W.pillBtn}><Text style={W.pillBtnT}>⏎</Text></Pressable>
       </View>
       <Pressable onPress={async () => {
         try { await api('/api/bots/' + id + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'handback' }) }); } catch (e) { /* ignore */ }
