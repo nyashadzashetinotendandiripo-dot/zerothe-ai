@@ -324,11 +324,14 @@ _KEYS = {
 }
 
 
-def _xdotool(args: list[str], timeout: float = 20.0) -> None:
+def _xdotool(args: list[str], timeout: float = 20.0, display: str | None = None) -> None:
     if not shutil.which("xdotool"):
         raise HostError("xdotool is not installed on this machine, so remote typing is unavailable.")
     env = dict(os.environ)
-    env.setdefault("DISPLAY", ":1")
+    if display:
+        env["DISPLAY"] = str(display)
+    else:
+        env.setdefault("DISPLAY", ":1")
     try:
         r = subprocess.run(["xdotool", *args], capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as e:
@@ -337,7 +340,7 @@ def _xdotool(args: list[str], timeout: float = 20.0) -> None:
         raise HostError((r.stderr or r.stdout or "xdotool failed").strip()[:300])
 
 
-def desktop_type(text: str, enter: bool = False, delay_ms: int = 18) -> dict:
+def desktop_type(text: str, enter: bool = False, delay_ms: int = 18, display: str | None = None) -> dict:
     """Type text into the focused desktop window, optionally pressing Enter."""
     text = str(text or "")
     if not text and not enter:
@@ -345,18 +348,18 @@ def desktop_type(text: str, enter: bool = False, delay_ms: int = 18) -> dict:
     if text:
         if len(text) > 4000:
             raise HostError("That is too much text for one call (max 4000 characters).")
-        _xdotool(["type", "--clearmodifiers", "--delay", str(max(0, min(int(delay_ms), 200))), "--", text])
+        _xdotool(["type", "--clearmodifiers", "--delay", str(max(0, min(int(delay_ms), 200))), "--", text], display=display)
     if enter:
-        _xdotool(["key", "--clearmodifiers", "Return"])
+        _xdotool(["key", "--clearmodifiers", "Return"], display=display)
     return {"ok": True, "typed": len(text), "enter": bool(enter)}
 
 
-def desktop_key(key: str) -> dict:
+def desktop_key(key: str, display: str | None = None) -> dict:
     """Press one key (Return, Tab, Escape, ctrl+a, ...) in the focused window."""
     k = _KEYS.get(str(key or "").strip().lower())
     if not k:
         raise HostError("Unsupported key. Use one of: " + ", ".join(sorted(_KEYS)))
-    _xdotool(["key", "--clearmodifiers", k])
+    _xdotool(["key", "--clearmodifiers", k], display=display)
     return {"ok": True, "key": k}
 
 

@@ -100,7 +100,7 @@ export function imgUrl(path) {
 function dotColor(s) {
   if (s === 'ok' || s === 'running' || s === 'done') return C.ok;
   if (s === 'error') return C.bad;
-  if (s === 'denied' || s === 'blocked' || s === 'waiting_approval') return C.warn;
+  if (s === 'denied' || s === 'blocked' || s === 'waiting_approval' || s === 'pending') return C.warn;
   return C.muted;
 }
 export function stateOf(busy, id) {
@@ -848,6 +848,25 @@ function shortNum(v) {
 // ---------------------------------------------------------------- inbox
 export function InboxView({ bots, apps: appsProp, decide, onScreen, onGoView, onOpenThread, conn, account, onAvatar }) {
   const [tab, setTab] = useState('pend');
+  const [snoozedInbox, setSnoozedInbox] = useState({});
+  const [rules, setRules] = useState([]);
+  const [ruleBot, setRuleBot] = useState('');
+  const [ruleCat, setRuleCat] = useState('write');
+  const [rulePattern, setRulePattern] = useState('*');
+  const loadRules = useCallback(async () => {
+    try { const d = await api('/api/rules'); setRules(Array.isArray(d) ? d : (d.rules || [])); if (d && d[0] && !ruleBot) setRuleBot(d[0].bot_id || ''); } catch (e) { setRules([]); }
+  }, []);
+  const addRule = async () => {
+    const bid = ruleBot || ((bots || [])[0] || {}).id;
+    if (!bid || !ruleCat) { Alert.alert('Choose a Bot and a category first.'); return; }
+    try { await api('/api/rules', { method: 'POST', body: JSON.stringify({ bot_id: bid, category: ruleCat, pattern: rulePattern || '*' }) }); await loadRules(); }
+    catch (e) { Alert.alert('Could not add rule', String(e.message || e)); }
+  };
+  const removeRule = async (rid) => {
+    try { await api('/api/rules/' + encodeURIComponent(rid), { method: 'DELETE' }); await loadRules(); }
+    catch (e) { Alert.alert('Could not remove rule', String(e.message || e)); }
+  };
+  useEffect(() => { loadRules(); }, [loadRules]);
   const [rows, setRows] = useState(appsProp ? appsProp.slice() : null);
   const [handoffs, setHandoffs] = useState(null);
   const [appsAll, setAppsAll] = useState(null);
@@ -873,7 +892,7 @@ export function InboxView({ bots, apps: appsProp, decide, onScreen, onGoView, on
   useEffect(() => { load(); }, [load]);
   useEffect(() => { if (appsProp) setRows(appsProp.slice()); }, [appsProp]);
   const botName = (id) => ((bots || []).find((b) => b.id === id) || {}).name || 'Bot';
-  const pend = (appsAll || []).filter((a) => a.status === 'waiting_approval');
+  const pend = (appsAll || []).filter((a) => a.status === 'pending' && !snoozedInbox[a.id]);
   const hist = (appsAll || []).slice(0, 60);
   const taskAction = async (task, action) => {
     if (!task || task.kind !== 'turn') return;
@@ -926,8 +945,10 @@ export function InboxView({ bots, apps: appsProp, decide, onScreen, onGoView, on
         {tab === 'pend' ? (
           pend === null ? <Text style={W.mutedC}>Loading…</Text> : !pend.length ? (
             <Text style={W.mutedC}>Nothing waiting — all clear.</Text>
-          ) : pend.map((a) => (
-            <View key={a.id} style={W.appCard}>
+          ) : pend.slice().sort((x, y) => (botName(x.bot_id) + (x.category || '')).localeCompare(botName(y.bot_id) + (y.category || ''))).map((a, i, arr) => (
+            <React.Fragment key={a.id}>
+              {(i === 0 || botName(arr[i - 1].bot_id) !== botName(a.bot_id)) ? <Text style={[W.gName, { marginTop: i ? 14 : 2, marginBottom: 6 }]}>{botName(a.bot_id)} · {arr.filter((x) => x.bot_id === a.bot_id).length} waiting</Text> : null}
+            <View style={W.appCard}>
               <Text style={W.appSummary}>{a.summary || a.title}</Text>
               <Text style={W.appMeta}>{botName(a.bot_id)} · {a.category || a.tool || 'approval'}</Text>
               <View style={{ flexDirection: 'row', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
@@ -942,8 +963,18 @@ export function InboxView({ bots, apps: appsProp, decide, onScreen, onGoView, on
                     <Text style={W.abtnT}>Browser</Text>
                   </Pressable>
                 )}
+                {!!(a.bot_id && a.category) && (
+                  <Pressable onPress={async () => { try { await api('/api/rules', { method: 'POST', body: JSON.stringify({ bot_id: a.bot_id, category: a.category, pattern: '*' }) }); await loadRules(); decide(a, true); } catch (e) { Alert.alert('Could not save rule', String(e.message || e)); } }} style={W.abtn}>
+                    <Text style={W.abtnT}>Always allow category</Text>
+                  </Pressable>
+                )}
+                <Pressable onPress={() => setSnoozedInbox((cur) => ({ ...cur, [a.id]: true }))} style={W.abtn}>
+                  <Text style={W.abtnT}>Not now</Text>
+                </Pressable>
               </View>
+              {!!a.expires_at && <Text style={[W.feedWhen, { marginTop: 6 }]}>Expires in {Math.max(1, Math.round((Number(a.expires_at) - Date.now() / 1000) / 60))}m</Text>}
             </View>
+            </React.Fragment>
           ))
         ) : null}
         {tab === 'hist' ? (
@@ -996,6 +1027,29 @@ export function InboxView({ bots, apps: appsProp, decide, onScreen, onGoView, on
             </View>
           ))
         ) : null}
+        <View style={[W.card, { marginTop: 14 }]}>
+          <Text style={W.gName}>Auto-approve rules</Text>
+          <Text style={[W.muted, { marginTop: 4, marginBottom: 8 }]}>Standing allow rules per Bot and action category. Protected actions (purchases, logins, deploys) always ask regardless.</Text>
+          {!rules.length ? <Text style={W.muted}>No rules yet. “Always” on an approval card creates one.</Text> : rules.map((r) => (
+            <View key={'rule:' + r.id} style={[W.grow, { paddingHorizontal: 0 }]}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={W.gName} numberOfLines={1}>{botName(r.bot_id)} · {(r.category || '').toUpperCase()}</Text>
+                <Text style={W.gSub} numberOfLines={1}>pattern {r.pattern || '*'}</Text>
+              </View>
+              <Pressable onPress={() => removeRule(r.id)} style={W.abtn}><Text style={W.abtnT}>Remove</Text></Pressable>
+            </View>
+          ))}
+          {!!(bots || []).length && <View style={{ marginTop: 10, gap: 8 }}>
+            <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
+              {(bots || []).slice(0, 8).map((b) => <Pressable key={b.id} onPress={() => setRuleBot(b.id)} style={[W.tlChip, (ruleBot || (bots || [])[0]?.id) === b.id && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, (ruleBot || (bots || [])[0]?.id) === b.id && { color: C.onSolid }]}>{b.name}</Text></Pressable>)}
+            </View>
+            <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
+              {['write', 'send', 'command', 'download', 'schedule', 'access'].map((c) => <Pressable key={c} onPress={() => setRuleCat(c)} style={[W.tlChip, ruleCat === c && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, ruleCat === c && { color: C.onSolid }]}>{c}</Text></Pressable>)}
+            </View>
+            <TextInput value={rulePattern} onChangeText={setRulePattern} placeholder="Pattern (* = any)" placeholderTextColor={C.muted} style={W.input} />
+            <Pressable onPress={addRule} style={[W.tlChip, { alignSelf: 'flex-start' }]}><Text style={W.tlChipT}>Add rule</Text></Pressable>
+          </View>}
+        </View>
       </ScrollView>
     </View>
   );
@@ -2210,6 +2264,25 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
     catch (e) { Alert.alert('Could not update Page access', String(e.message || e)); }
     finally { setBusy(false); }
   };
+  const sharePageLink = async () => {
+    if (!page) return;
+    try {
+      const r = await api('/api/pages/' + encodeURIComponent(page.id) + '/share', { method: 'POST', body: '{}' });
+      const { base } = conf();
+      const url = base + (r.url_path || ('/api/pages/shared/' + r.token));
+      Alert.alert('Read-only share link created', url + '\n\nAnyone with this link can read the Page. Revoke it from the Page menu.', [
+        { text: 'Copy link', onPress: () => { try { require('react-native').Clipboard?.setString?.(url); } catch (e) {} } },
+        { text: 'Revoke link', style: 'destructive', onPress: async () => { try { await api('/api/pages/' + encodeURIComponent(page.id) + '/share', { method: 'DELETE' }); } catch (e) {} } },
+        { text: 'Done', style: 'cancel' },
+      ]);
+    } catch (e) { Alert.alert('Could not create share link', String(e.message || e)); }
+  };
+  const printPage = async () => {
+    if (!page) return;
+    const { base, token } = conf();
+    const url = base + '/api/pages/' + encodeURIComponent(page.id) + '/print?token=' + encodeURIComponent(token || '');
+    Linking.openURL(url).catch(() => Alert.alert('Print view', 'Open the Page URL in a browser to print: ' + url));
+  };
   const createPage = async () => {
     try {
       const d = await api('/api/pages', { method: 'POST', body: JSON.stringify({ title: 'Untitled Page', content: '', bot_id: botId }) });
@@ -2248,6 +2321,8 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
         <Pressable onPress={() => setPagePreview(!pagePreview)} style={W.pillBtn}><Text style={W.pillBtnT}>{pagePreview ? 'Edit' : 'Preview'}</Text></Pressable>
         <Pressable onPress={exportPage} style={W.pillBtn}><Text style={W.pillBtnT}>Export .md</Text></Pressable>
+        <Pressable onPress={sharePageLink} style={W.pillBtn}><Text style={W.pillBtnT}>Share link</Text></Pressable>
+        <Pressable onPress={printPage} style={W.pillBtn}><Text style={W.pillBtnT}>Print</Text></Pressable>
         <Pressable onPress={() => setSharePageOpen(true)} style={W.pillBtn}><Text style={W.pillBtnT}>Share</Text></Pressable>
         <Pressable onPress={savePage} disabled={busy} style={[W.wideBlack, { flex: 1 }]}><Text style={{ color: '#fff', fontWeight: '800' }}>{busy ? 'Saving…' : 'Save Page'}</Text></Pressable>
         <Pressable onPress={() => setPage({ ...page, pinned: !page.pinned })} style={W.pillBtn}><Text style={W.pillBtnT}>{page.pinned ? 'Unpin' : 'Pin'}</Text></Pressable>
@@ -2317,6 +2392,20 @@ export function UsageView({ conn, account, onAvatar }) {
   const makePairCode = async () => {
     try { const r = await api('/api/local-computers/pair-code', { method: 'POST', body: JSON.stringify({ name: 'My computer' }) }); setPairCode(r.code || ''); }
     catch (e) { setPairCode(readableError(e, 'Could not create a pairing code.')); }
+  };
+  const setComputerPermission = async (cid, permission) => {
+    try {
+      await api('/api/local-computers/' + encodeURIComponent(cid) + '/permission', { method: 'PUT', body: JSON.stringify({ permission }) });
+      const lc = await api('/api/local-computers').catch(() => null);
+      if (lc) setTeam((t) => ({ ...t, computers: lc.computers || [] }));
+    } catch (e) { Alert.alert('Could not update permission', String(e.message || e)); }
+  };
+  const removeComputer = async (cid) => {
+    try {
+      await api('/api/local-computers/' + encodeURIComponent(cid), { method: 'DELETE' });
+      const lc = await api('/api/local-computers').catch(() => null);
+      if (lc) setTeam((t) => ({ ...t, computers: lc.computers || [] }));
+    } catch (e) { Alert.alert('Could not remove computer', String(e.message || e)); }
   };
   const models = us && us.cost_estimate && Array.isArray(us.cost_estimate.per_model) ? us.cost_estimate.per_model : [];
   const agents = us && Array.isArray(us.per_bot) ? us.per_bot : [];
@@ -2452,7 +2541,7 @@ export function UsageView({ conn, account, onAvatar }) {
               {!team.members.length ? <Text style={[W.muted, { marginTop: 6 }]}>No teammates yet. Ask a Bot to add a manager or collaborator by email, or use the API.</Text> : team.members.slice(0, 8).map((m) => <View key={'member:' + m.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{m.member}</Text><Text style={W.gSub} numberOfLines={1}>{m.role} · {m.status} · Bots are shared individually</Text></View></View>)}
               {!!team.chats.length && <Text style={[W.muted, { marginTop: 8 }]}>Private teammate conversations: {team.chats.length}. They are visible only to the two participants.</Text>}
               <Text style={{ color: C.text, fontWeight: '800', marginTop: 14, marginBottom: 6 }}>Local computers</Text>
-              {!team.computers.length ? <Text style={W.muted}>Pair your own computer with the companion script to let a Bot run commands there. The hosted desktop is separate.</Text> : team.computers.slice(0, 6).map((c) => <View key={'computer:' + c.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{c.name} · {c.online ? 'online' : 'offline'}</Text><Text style={W.gSub} numberOfLines={1}>{c.platform || 'platform unknown'} · permission {c.permission}</Text></View></View>)}
+              {!team.computers.length ? <Text style={W.muted}>Pair your own computer with the companion script to let a Bot run commands there. The hosted desktop is separate.</Text> : team.computers.slice(0, 6).map((c) => <View key={'computer:' + c.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{c.name} · {c.online ? 'online' : 'offline'}</Text><Text style={W.gSub} numberOfLines={1}>{c.platform || 'platform unknown'} · permission {c.permission}</Text><View style={{ flexDirection: 'row', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>{['ask', 'always', 'never'].map((p) => <Pressable key={p} onPress={() => setComputerPermission(c.id, p)} style={[W.tlChip, c.permission === p && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, c.permission === p && { color: C.onSolid }]}>{p === 'ask' ? 'Ask every time' : p === 'always' ? 'Always allow' : 'Never allow'}</Text></Pressable>)}<Pressable onPress={() => removeComputer(c.id)} style={W.tlChip}><Text style={W.tlChipT}>Remove</Text></Pressable></View></View></View>)}
               <Pressable onPress={makePairCode} style={[W.tlChip, { alignSelf: 'flex-start', marginTop: 10 }]}><Text style={W.tlChipT}>Create pairing code</Text></Pressable>
               {!!pairCode && <Text style={{ color: C.primary, fontWeight: '800', marginTop: 8 }}>{pairCode.length === 8 ? 'Pairing code ' + pairCode + ' · expires in 10 minutes' : pairCode}</Text>}
               <Text style={[W.muted, { marginTop: 8 }]}>Run: python work/local_companion.py --server &lt;backend&gt; --api-token &lt;token&gt; --pair &lt;code&gt;</Text>

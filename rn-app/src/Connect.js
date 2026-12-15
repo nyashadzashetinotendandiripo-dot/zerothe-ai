@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { api, API_BASE } from './session';
 import { C } from './theme';
+import * as androidControl from './androidControl';
 
 const MCP_PRESETS_PUBLIC = [
   { name: 'learn', label: 'Microsoft Learn', url: 'https://learn.microsoft.com/api/mcp', transport: 'http' },
@@ -267,6 +268,47 @@ function Connectors() {
 // ------------------------------------------------------- device bridge (phone)
 // Lets Bots act on this phone (open apps, tap, type) through the AccessibilityService
 // that ships inside the APK. The user must switch it on once in system settings.
+
+// Polls queued Bot jobs while the app is signed in and executes them with the
+// on-device AccessibilityService. Jobs are only pulled when the service is
+// enabled, so nothing is claimed that cannot run. Ping keeps status honest.
+export function useDeviceBridgePoller(active) {
+  const busyRef = useRef(false);
+  useEffect(() => {
+    if (!active) return undefined;
+    let stopped = false;
+    const tick = async () => {
+      if (stopped || busyRef.current) return;
+      busyRef.current = true;
+      try {
+        const ready = await androidControl.isAccessibilityAvailable().catch(() => false);
+        await api('/api/device/ping', { method: 'POST', body: JSON.stringify({ device: 'phone', info: { accessibility: !!ready, poller: 'js' } }), timeout: 10000 }).catch(() => null);
+        if (!ready) return;
+        const pulled = await api('/api/device/pull?device=phone', { timeout: 10000 }).catch(() => null);
+        const job = pulled && pulled.job;
+        if (!job || !job.id) return;
+        const args = job.args || {};
+        let result = '';
+        try {
+          if (job.cmd === 'open_app') result = String(await androidControl.openApp(String(args.app || args.package_name || '')));
+          else if (job.cmd === 'tap') result = String(await androidControl.tapAt(Number(args.x || 0), Number(args.y || 0)));
+          else if (job.cmd === 'tap_text') result = String(await androidControl.tapText(String(args.text || '')));
+          else if (job.cmd === 'ui') result = JSON.stringify(await androidControl.ui()).slice(0, 7000);
+          else if (job.cmd === 'text') result = String(await androidControl.typeText(String(args.text || '')));
+          else if (job.cmd === 'key') result = String(await androidControl.key(String(args.key || '')));
+          else throw new Error('Unknown device command: ' + job.cmd);
+          await api('/api/device/done', { method: 'POST', body: JSON.stringify({ id: job.id, ok: true, result: String(result || 'done').slice(0, 7000) }), timeout: 15000 });
+        } catch (e) {
+          await api('/api/device/done', { method: 'POST', body: JSON.stringify({ id: job.id, ok: false, error: String(e.message || e).slice(0, 1000) }), timeout: 15000 }).catch(() => null);
+        }
+      } catch (e) { /* transient network errors: try again next tick */ }
+      finally { busyRef.current = false; }
+    };
+    tick();
+    const t = setInterval(tick, 3000);
+    return () => { stopped = true; clearInterval(t); };
+  }, [active]);
+}
 export function DeviceBridge({ onMsg }) {
   const [stt, setStt] = useState(null);
   const [busy, setBusy] = useState('');

@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS push_tokens(
 CREATE TABLE IF NOT EXISTS community_templates(
   id TEXT PRIMARY KEY, owner TEXT, name TEXT, emoji TEXT DEFAULT '🤖', job TEXT DEFAULT '',
   instructions TEXT DEFAULT '', grants TEXT DEFAULT '[]', model TEXT DEFAULT '', profile TEXT DEFAULT '',
+  scope TEXT DEFAULT 'public', routines TEXT DEFAULT '[]', approval_mode TEXT DEFAULT 'ask',
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS swarms(
@@ -291,7 +292,7 @@ CREATE TABLE IF NOT EXISTS meetings(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', provider TEXT DEFAULT '', title TEXT DEFAULT '',
   join_url TEXT DEFAULT '', starts_at TEXT DEFAULT '', status TEXT DEFAULT 'requested', approval_id TEXT DEFAULT '',
   transcript_file_id TEXT DEFAULT '', summary_page_id TEXT DEFAULT '', notes TEXT DEFAULT '',
-  outcome_evidence TEXT DEFAULT '', consent_recorded INTEGER DEFAULT 0, created_at REAL, updated_at REAL
+  outcome_evidence TEXT DEFAULT '', consent_recorded INTEGER DEFAULT 0, mode TEXT DEFAULT 'interactive', created_at REAL, updated_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_owner_time ON meetings(owner, created_at);
 CREATE TABLE IF NOT EXISTS local_computers(
@@ -445,7 +446,11 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("bots", "net_proxy", "TEXT DEFAULT ''"),
              ("routines", "needs_retest", "INTEGER DEFAULT 0"),
              ("pages", "share_token_hash", "TEXT DEFAULT ''"),
-             ("meetings", "consent_recorded", "INTEGER DEFAULT 0")]
+             ("meetings", "consent_recorded", "INTEGER DEFAULT 0"),
+             ("community_templates", "scope", "TEXT DEFAULT 'public'"),
+             ("community_templates", "routines", "TEXT DEFAULT '[]'"),
+             ("community_templates", "approval_mode", "TEXT DEFAULT 'ask'"),
+             ("meetings", "mode", "TEXT DEFAULT 'interactive'")]
 
 
 def new_id(n: int = 12) -> str:

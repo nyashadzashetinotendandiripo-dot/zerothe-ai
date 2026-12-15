@@ -8,7 +8,7 @@ import { checkUpdate, installUpdate, openInstallPermissionSettings, applyOta, ot
 import { lastError, send as reportNow, resend as resendLast, hydrate, note, noteOnce, breadcrumb } from './src/diag';
 import { registerPush } from './src/pushReg';
 import { BUILD_STAMP, OTA_CREATED, OTA_ID } from './src/build';
-import { AuthModal } from './src/Connect';
+import { AuthModal, useDeviceBridgePoller } from './src/Connect';
 import Chat from './src/Chat';
 import ServerScreen from './src/ServerScreen';
 import { TopBar, DashboardScreen, MarketplaceScreen, ApprovalsScreen, RoutinesScreen, FilesScreen, WalletScreen, PluginItemsScreen } from './src/Screens';
@@ -64,6 +64,7 @@ function ZbRoot() {
 
   const [ready, setReady] = useState(false);
   const [signed, setSigned] = useState(false);
+  useDeviceBridgePoller(signed);
   const [screen, setScreen] = useState('home');            // home chat inbox marketplace computer files skills routines plugins usage actionlog set
   const [fileStartPath, setFileStartPath] = useState('.');
   const [screenHistory, setScreenHistory] = useState([]);  // back-stack for hardware back button
@@ -356,6 +357,27 @@ function ZbRoot() {
     setChat({ bot, threadId: tid, threads: [] });
     pushScreen('chat');
   };
+  // OAuth return: server deep-links zerothebot://plugins/go?pid=...&bot=...&thread=...
+  // when sign-in started from a Bot chat (Connect card). Land back in that chat.
+  useEffect(() => {
+    const handle = ({ url }) => {
+      const s = String(url || '');
+      if (!s.startsWith('zerothebot://plugins/go')) return;
+      let botId = '', threadId = '';
+      try {
+        const q = s.slice(s.indexOf('?') + 1);
+        const params = new URLSearchParams(q);
+        botId = params.get('bot') || '';
+        threadId = params.get('thread') || '';
+      } catch (e) { /* ignore malformed link */ }
+      if (threadId && botId) openThreadBy(threadId, 'Bot chat', botId);
+      else if (botId) { const b = (bots || []).find((x) => x.id === botId); if (b) openBot(b); }
+    };
+    let sub = { remove: () => {} };
+    try { sub = Linking.addEventListener('url', handle); } catch (e) { /* older RN */ }
+    Linking.getInitialURL().then((u) => { if (u) handle({ url: u }); }).catch(() => {});
+    return () => { try { sub.remove && sub.remove(); } catch (e) {} };
+  }, [bots]);
   // Start a brand-new chat with a Bot: create the thread server-side, then
   // point the chat screen at it with a fresh threads list.
   const newChatFor = useCallback(async (bot) => {

@@ -679,15 +679,19 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         if not title:
             return ToolResult("Give the meeting a title.", is_error=True)
         mid = new_id(16)
+        mode = str(a.get("mode") or "interactive").lower()
+        if mode not in ("interactive", "listen_only", "no_interactivity"):
+            mode = "interactive"
         eng.db.insert("meetings", {"id": mid, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
                                     "provider": provider, "title": title, "join_url": url[:2048],
-                                    "starts_at": str(a.get("starts_at") or "")[:80], "status": "requested",
+                                    "starts_at": str(a.get("starts_at") or "")[:80], "status": "requested", "mode": mode,
                                     "notes": short(a.get("notes", ""), 4000), "created_at": now(), "updated_at": now()})
         return ToolResult(f"Recorded meeting join request {mid} for {title} on {provider}. The Bot still has to join through the visible browser and cannot claim attendance or a transcript until it is verified.")
 
     add("meeting_request_join", "Record a user-requested meeting join. Include the https meeting link, provider and start time. This creates a join request only; the Bot must join visibly and verify attendance before reporting it.",
         {"provider": s("meet | zoom | teams | other"), "title": s("Meeting title"), "join_url": s("HTTPS meeting link"),
-         "starts_at": s("Scheduled start with timezone"), "notes": s("What to capture or prepare")}, ["provider", "title", "join_url"], meeting_request_join,
+         "starts_at": s("Scheduled start with timezone"), "notes": s("What to capture or prepare"),
+         "mode": s("interactive | listen_only | no_interactivity")}, ["provider", "title", "join_url"], meeting_request_join,
         risk=Risk("access", "Request to join a meeting with this Bot", {"status": "requested; attendance not yet verified"}),
         label=lambda a: f"Join meeting: {short(a.get('title', ''), 50)}")
 
@@ -712,10 +716,13 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                                   "with a transcript. Confirm participant consent, then retry with recording_consent=true.", is_error=True)
         if status == "ended" and not (transcript or page or evidence or a.get("notes")):
             return ToolResult("Ending a meeting requires captured notes, a transcript file, a summary Page or evidence.", is_error=True)
-        eng.db.execute("UPDATE meetings SET status=?,approval_id=?,transcript_file_id=?,summary_page_id=?,notes=?,outcome_evidence=?,consent_recorded=?,updated_at=? WHERE id=? AND owner=?",
+        mode = str(a.get("mode") or row.get("mode") or "interactive").lower()
+        if mode not in ("interactive", "listen_only", "no_interactivity"):
+            return ToolResult("Meeting mode must be interactive, listen_only or no_interactivity.", is_error=True)
+        eng.db.execute("UPDATE meetings SET status=?,approval_id=?,transcript_file_id=?,summary_page_id=?,notes=?,outcome_evidence=?,consent_recorded=?,mode=?,updated_at=? WHERE id=? AND owner=?",
                         (status, short(a.get("approval_id", ""), 120) or str(row.get("approval_id") or ""), transcript, page,
                          short(a.get("notes", ""), 4000) or str(row.get("notes") or ""), evidence,
-                         1 if (a.get("recording_consent") is True or int(row.get("consent_recorded") or 0)) else 0, now(), mid, owner))
+                         1 if (a.get("recording_consent") is True or int(row.get("consent_recorded") or 0)) else 0, mode, now(), mid, owner))
         created_page = ""
         if status == "ended" and transcript and not page:
             # Build the report from the attached transcript instead of asking
@@ -746,7 +753,8 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         {"meeting_id": s("Meeting request ID"), "status": s("requested | awaiting_approval | joined | ended | failed | cancelled"),
          "approval_id": s("User approval ID"), "notes": s("Live notes or decisions"), "transcript_file_id": s("Owner-scoped transcript file ID"),
          "summary_page_id": s("Owner-scoped summary Page ID"), "outcome_evidence": s("Visible attendance/recording evidence"),
-         "recording_consent": {"type": "boolean", "description": "True only when participant recording consent was confirmed"}}, ["meeting_id", "status"], meeting_session_update,
+         "recording_consent": {"type": "boolean", "description": "True only when participant recording consent was confirmed"},
+         "mode": s("interactive | listen_only | no_interactivity")}, ["meeting_id", "status"], meeting_session_update,
         risk=lambda a: Risk("write", f"Update meeting {a.get('meeting_id')} to {a.get('status')}", {"evidence": short(a.get("outcome_evidence", ""), 300)}),
         label=lambda a: f"Update meeting: {a.get('status')}")
 
@@ -1659,6 +1667,41 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         {"title": s("Short issue title"), "expected_vs_actual": s("Expected behavior and observed result"), "recording_id": s("Optional saved recording ID; defaults to this Bot's active recording")}, [], b_repro_pack,
         screen=True, label=lambda a: "Build bug repro pack")
 
+    def bug_pack_submit_engineering(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        pack_id = str(a.get("pack_file_id") or "")
+        pack = eng.db.one("SELECT id,name,path FROM files WHERE id=? AND owner=?", (pack_id, owner)) if pack_id else None
+        if pack_id and not pack:
+            return ToolResult("Repro pack file not found in this account. Run browser_repro_pack first, then pass its file.", is_error=True)
+        ebot = None
+        try:
+            ebot = eng.engineering.bot_for(owner)
+        except Exception:
+            ebot = None
+        if not ebot:
+            return ToolResult("No engineering Bot is registered for this account yet. The admin can create one from "
+                              "Admin > Engineering; the repro pack itself is ready to download from this chat.")
+        title = short(a.get("title") or "Bug fix", 120)
+        brief = (f"Fix the bug described in the attached repro pack"
+                 + (f" ({pack.get('name')}, file {pack.get('id')})" if pack else " (pack file to be attached)")
+                 + f".\n\n{short(a.get('brief') or '', 2000)}\n\n"
+                 "Reproduce from steps.md/console.log/current-state.jpg in the pack, fix in your isolated workspace, "
+                 "run checks, and hand the result back with changed files and test output.")
+        try:
+            h = eng.messaging.create_handoff(ctx.bot["id"], ebot["name"], title, brief, ctx.thread_id)
+        except Exception as exc:
+            return ToolResult(f"Could not hand off to the engineering Bot: {exc}", is_error=True)
+        return ToolResult(f"Repro pack handed to {ebot['name']} as handoff {h['id']} ('{title}'). "
+                          "The engineering Bot works in its isolated workspace and returns changed files + test results here.")
+
+    add("bug_pack_submit_engineering", "Attach a browser_repro_pack ZIP to the account's engineering Bot via a "
+        "structured handoff with reproduction instructions. The engineering Bot fixes it in isolation and returns "
+        "changed files and test results. Fails clearly when no engineering Bot is registered.",
+        {"pack_file_id": s("Repro pack file ID from browser_repro_pack"), "title": s("Short issue title"),
+         "brief": s("Extra context for the fix")}, ["pack_file_id", "title"], bug_pack_submit_engineering,
+        risk=lambda a: Risk("write", f"Submit repro pack to engineering: {short(a.get('title', ''), 60)}"),
+        label=lambda a: f"Submit bug pack: {short(a.get('title', ''), 40)}")
+
     def share_browser_session(ctx: ToolContext, a: dict) -> ToolResult:
         owner = str(ctx.bot.get("owner") or "").strip().lower()
         target_id = str(a.get("target_bot_id") or "").strip()
@@ -1888,6 +1931,45 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         ["computer_id", "command"], local_computer_run,
         risk=local_computer_run_risk, label=lambda a: "Run a local command")
 
+    def local_computer_file(ctx: ToolContext, a: dict) -> ToolResult:
+        import base64 as _b64
+        action = str(a.get("action") or "read").lower()
+        path = str(a.get("path") or "").strip()
+        if action not in ("read", "write") or not path:
+            return ToolResult("action (read|write) and a path are required.", is_error=True)
+        if action == "read":
+            encoded = "ZT_FILE_READ:" + path
+        else:
+            content = str(a.get("content") or "")
+            encoded = "ZT_FILE_WRITE:" + path + ":" + _b64.b64encode(content.encode()).decode()
+        res = local_computer_run(ctx, {"computer_id": a.get("computer_id"), "command": encoded,
+                                       "cwd": a.get("cwd") or "", "timeout_seconds": a.get("timeout_seconds") or 60})
+        if res.is_error:
+            return res
+        if action == "write":
+            return ToolResult(f"Wrote {path} on the local computer. {res.text[:500]}")
+        # res.text contains "STDOUT:\n<base64>"
+        marker = "STDOUT:\n"
+        idx = res.text.find(marker)
+        if idx < 0:
+            return ToolResult("Local read returned no content.", is_error=True)
+        b64 = res.text[idx + len(marker):].split("\n\nSTDERR:")[0].strip()
+        try:
+            data = _b64.b64decode(b64)
+            text = data.decode("utf-8", "replace")
+        except Exception as exc:
+            return ToolResult(f"Could not decode the local file content: {exc}", is_error=True)
+        return ToolResult(f"Local file {path} ({len(data)} bytes):\n\n{text[:8000]}")
+
+    add("local_computer_file", "Read or write one text file on a paired local computer (structured companion "
+        "operation, same Ask/Always/Never permission as local commands). Paths are relative to cwd unless absolute.",
+        {"computer_id": s("Computer ID from local_computers_list"), "action": s("read | write"),
+         "path": s("File path on the local computer"), "content": s("Content to write (write only)"),
+         "cwd": s("Optional working directory"), "timeout_seconds": i("Timeout in seconds")},
+        ["computer_id", "action", "path"], local_computer_file,
+        risk=lambda a: Risk("command", f"{a.get('action')} a file on the paired computer: {short(a.get('path', ''), 120)}"),
+        label=lambda a: f"Local file {a.get('action')}: {short(a.get('path', ''), 40)}")
+
     # ------------------------------------------------------------- team roles and chats
     def _actor(ctx: ToolContext) -> str:
         return str(ctx.run.actor or ctx.bot.get("owner") or "").strip().lower()
@@ -1963,11 +2045,12 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         bot = eng.bots.get(str(a.get("bot_id") or ""), owner=actor)
         if not bot:
             return ToolResult("No such Bot belongs to you.", is_error=True)
-        if (bot.get("owner") or "") != actor:
-            return ToolResult("Only the Bot's owner can share it.", is_error=True)
+        if eng.bots.role_for(bot["id"], actor) not in ("owner", "manager"):
+            return ToolResult("Only the Bot's owner or a manager can share it.", is_error=True)
+        true_owner = str(bot.get("owner") or actor)
         member = str(a.get("member") or "").strip().lower()
         m = eng.db.one("SELECT role, status FROM teammate_members WHERE owner=? AND lower(member)=lower(?)",
-                       (actor, member))
+                       (true_owner, member))
         if not m or m.get("status") != "active":
             return ToolResult("Add that person to the team first with team_member_add.", is_error=True)
         try:
@@ -2311,5 +2394,129 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         {"account_id": s("Google Ads customer ID")}, ["account_id"],
         lambda ctx, a: _paid_media_sync(ctx, a, "google"), read_only=True,
         label=lambda a: "Check Google Ads sync")
+
+    # ------------------------------------------------------------- pages, memory correction, connector install, secure card fill
+    def page_create(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        title = short(a.get("title") or "Untitled Page", 200)
+        content = str(a.get("content") or "")[:200_000]
+        if not content.strip():
+            return ToolResult("Page content is required.", is_error=True)
+        pid = new_id(16)
+        eng.db.insert("pages", {"id": pid, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
+                                "title": title, "content": content,
+                                "content_type": str(a.get("content_type") or "markdown")[:30],
+                                "pinned": 1 if a.get("pinned") else 0, "created_at": now(), "updated_at": now()})
+        return ToolResult(f"Created Page {pid} ({title}). It is editable in the Library and can be shared/printed from there.")
+
+    add("page_create", "Create an editable Page in this Bot's Library (summary, report, table/chart Markdown). "
+        "Pages can be reopened, shared and printed by the user.",
+        {"title": s("Page title"), "content": s("Markdown/text content"), "content_type": s("markdown | text"),
+         "pinned": {"type": "boolean", "description": "Pin to the top of the Library"}},
+        ["title", "content"], page_create,
+        risk=lambda a: Risk("write", f"Create Page: {short(a.get('title', ''), 60)}"),
+        label=lambda a: f"Create Page: {short(a.get('title', ''), 40)}")
+
+    def spreadsheet_create(ctx: ToolContext, a: dict) -> ToolResult:
+        rows = a.get("rows")
+        if not isinstance(rows, list) or not rows:
+            return ToolResult("rows must be a non-empty list of row lists.", is_error=True)
+        try:
+            from openpyxl import Workbook
+        except Exception:
+            return ToolResult("Spreadsheet creation needs openpyxl on the server (it is in requirements; "
+                              "restart/reinstall dependencies).", is_error=True)
+        from pathlib import Path as _P
+        name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(a.get("title") or "spreadsheet")).strip("-._")[:60] or "spreadsheet"
+        if not name.lower().endswith(".xlsx"):
+            name += ".xlsx"
+        out_dir = _P(eng.computer.workspace) / "files" / str(ctx.bot.get("id") or "bot")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / f"{name[:-5]}-{new_id(6)}.xlsx"
+        wb = Workbook()
+        ws = wb.active
+        ws.title = str(a.get("sheet") or "Sheet1")[:31] or "Sheet1"
+        for row in rows[:500]:
+            if isinstance(row, list):
+                ws.append([short(str(c), 500)[:500] if c is not None else None for c in row[:50]])
+        wb.save(target)
+        relative = eng.computer.rel(target)
+        return ToolResult(f"Created spreadsheet {target.name} ({len(rows)} rows).",
+                          files=[{"path": relative, "name": target.name, "size": target.stat().st_size,
+                                  "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}],
+                          path=relative)
+
+    add("spreadsheet_create", "Create a real .xlsx spreadsheet from rows (list of row lists; first row is usually "
+        "headers) and attach it to the chat. Use for budgets, comparisons and data exports.",
+        {"title": s("File title"), "sheet": s("Sheet name"), "rows": {"type": "array", "items": {"type": "array", "items": {}}, "description": "Rows of cell values"}},
+        ["rows"], spreadsheet_create,
+        risk=lambda a: Risk("write", "Create a spreadsheet file"),
+        label=lambda a: f"Spreadsheet: {short(a.get('title', ''), 40)}")
+
+    def memory_update_tool(ctx: ToolContext, a: dict) -> ToolResult:
+        try:
+            mid = int(a.get("memory_id") or 0)
+        except (TypeError, ValueError):
+            return ToolResult("A numeric memory_id is required. Use the memory list first.", is_error=True)
+        text = str(a.get("text") or "").strip()
+        if not text:
+            return ToolResult("Replacement text is required.", is_error=True)
+        try:
+            ok = eng.memory.update(ctx.bot["id"], mid, text[:4000])
+        except Exception as exc:
+            return ToolResult(str(exc), is_error=True)
+        if not ok:
+            return ToolResult("No memory with that ID exists for this Bot.", is_error=True)
+        return ToolResult(f"Memory {mid} corrected for {ctx.bot.get('name')}.")
+
+    add("memory_update", "Correct one of this Bot's memories by ID (from the memory list) instead of deleting and "
+        "re-saving. Memory stays per-Bot and is not treated as truth for changing values.",
+        {"memory_id": i("Memory ID to correct"), "text": s("Corrected memory text")}, ["memory_id", "text"],
+        memory_update_tool, risk=lambda a: Risk("write", "Correct a Bot memory"),
+        label=lambda a: "Correct memory")
+
+    def connector_install(ctx: ToolContext, a: dict) -> ToolResult:
+        source = str(a.get("source") or "").strip()
+        if not source:
+            return ToolResult("Give the connector catalog ID or source to install.", is_error=True)
+        try:
+            result = eng.plugins.install(source)
+        except Exception as exc:
+            return ToolResult(f"Install failed: {exc}", is_error=True)
+        return ToolResult(f"Installed connector {source}. Result: {short(str(result), 500)}. "
+                          "If sign-in is needed, the app will show a Connect card; return here after connecting.")
+
+    add("connector_install", "Install a connector from the catalog by its ID/source from inside chat, after user "
+        "approval. Authentication still happens through the Connect flow afterwards.",
+        {"source": s("Connector catalog ID or source")}, ["source"], connector_install,
+        risk=lambda a: Risk("install", f"Install connector {a.get('source', '')}"),
+        label=lambda a: f"Install connector: {a.get('source', '')}")
+
+    def secure_card_fill(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        name = str(a.get("secret_name") or "").strip()
+        if not name:
+            return ToolResult("Name the Vault card secret to use (stored by the user in Host Vault secrets).", is_error=True)
+        raw = secrets.get_secret(f"card:{owner}:{name}") or secrets.get_secret(f"card:{name}") or ""
+        if not raw:
+            return ToolResult(f"No Vault card secret named '{name}' exists for this account. The user must save it "
+                              "in Settings > Secrets first; card numbers are never typed by the model.", is_error=True)
+        try:
+            card = json.loads(raw)
+        except Exception:
+            return ToolResult("That Vault secret is not a card object (expected JSON with number/exp/cvc/name).", is_error=True)
+        scr = scr_of(ctx)
+        try:
+            st = br.call(scr.fill_card, card, timeout=40)
+        except Exception as exc:
+            return ToolResult(f"Could not fill the payment form: {exc}", is_error=True)
+        return ToolResult(f"Filled the payment fields from Vault card '{name}' ({st.get('filled', 0)} field(s)) without "
+                          "exposing the number to the conversation. Verify the form total before submitting anything.")
+
+    add("secure_card_fill", "Fill payment fields on the current page from a Vault-stored card secret without the card "
+        "number ever entering model text. Requires approval; the Bot still must not submit/pay without confirmation.",
+        {"secret_name": s("Vault card secret name (without the card: prefix)")}, ["secret_name"],
+        secure_card_fill, risk=lambda a: Risk("purchase", "Fill payment fields from the secure Vault"),
+        label=lambda a: "Fill card securely")
 
     return T

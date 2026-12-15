@@ -48,6 +48,7 @@ class ComputerError(RuntimeError):
 class Computer:
     def __init__(self, db: Database, settings: Settings, net: NetworkPolicy, events: EventBus):
         self.db, self.settings, self.net, self.events = db, settings, net, events
+        self.admin = None  # wired by Engine after construction (sudo policy)
         self.browser = BrowserHost(settings, net, events)
         self.browser.on_event = lambda t, d: self.events.publish(t, **d)
         self.workspace = paths.workspace_dir()
@@ -150,6 +151,8 @@ class Computer:
                 return Risk("delete", f"Delete via command: {seg[:300]}", {"command": command, "pattern": "*"})
             if prog in DANGEROUS:
                 return Risk("command", f"System-level command: {seg[:300]}", {"command": command, "pattern": prog}, never_auto=True)
+            if prog == "sudo" and self.admin is not None and not self.admin.sudo_allowed():
+                return Risk("command", f"sudo is disabled by administrator policy: {seg[:300]}", {"command": command, "pattern": "sudo"}, never_auto=True)
             if prog in INSTALLERS or (prog in ("pip", "pip3") and "install" in args) or (prog == "npm" and re.search(r"\b(i|install|add)\b", args)) \
                     or (prog in ("python", "py", "python3") and "-m pip" in args and "install" in args):
                 return Risk("install", f"Install software: {seg[:300]}", {"command": command, "pattern": prog})
@@ -182,6 +185,8 @@ class Computer:
 
     def run_command(self, command: str, cwd: str | None = None, timeout: int = 60, shell: str = "default",
                     stop: threading.Event | None = None, who: str = "") -> dict:
+        if self.admin is not None and not self.admin.sudo_allowed() and re.search(r"(^|[\s;&|])sudo\s", command or ""):
+            raise ComputerError("sudo is disabled by administrator policy on this machine.")
         d, _ = self.resolve(cwd or ".")
         d.mkdir(parents=True, exist_ok=True)
         timeout = max(1, min(int(timeout or 60), 900))
@@ -263,7 +268,23 @@ class Computer:
             url = "https://" + url
         headers = {"User-Agent": "Mozilla/5.0 (compatible; ZerotheBot/1.0)", "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5"}
         cur = url
-        with httpx.Client(timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=False, headers=headers) as client:
+        proxy_url = ""
+        try:
+            if bot_id and getattr(self.browser, "proxy_for_bot", None):
+                proxy_url = str(self.browser.proxy_for_bot(bot_id) or "").strip()
+        except Exception:
+            proxy_url = ""
+        client_kw: dict = {"timeout": httpx.Timeout(20.0, connect=10.0), "follow_redirects": False, "headers": headers}
+        if proxy_url:
+            client_kw["proxy"] = proxy_url
+        try:
+            client = httpx.Client(**client_kw)
+        except TypeError:
+            client_kw.pop("proxy", None)
+            if proxy_url:
+                client_kw["proxies"] = proxy_url
+            client = httpx.Client(**client_kw)
+        with client:
             for _ in range(6):
                 ok, why = self.net.check(bot_id, cur, resolve=True)
                 if not ok:

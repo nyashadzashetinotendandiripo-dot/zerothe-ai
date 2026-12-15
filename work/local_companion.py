@@ -65,6 +65,29 @@ def request(server: str, api_token: str, path: str, body: dict | None = None,
 
 
 def run_command(command: str, cwd: str, timeout_s: int) -> dict:
+    # Structured file operations ride the same queued-command channel with a
+    # ZT_FILE_ prefix so the server-side permission/approval flow still applies.
+    if command.startswith("ZT_FILE_READ:"):
+        import base64 as _b64
+        rel = command[len("ZT_FILE_READ:"):]
+        try:
+            target = (Path(cwd) / rel) if cwd and not os.path.isabs(rel) else Path(rel)
+            data = target.read_bytes()[:200_000]
+            return {"exit_code": 0, "stdout": _b64.b64encode(data).decode(), "stderr": ""}
+        except Exception as exc:  # noqa: BLE001
+            return {"exit_code": -1, "stdout": "", "stderr": str(exc)}
+    if command.startswith("ZT_FILE_WRITE:"):
+        import base64 as _b64
+        rest = command[len("ZT_FILE_WRITE:"):]
+        rel, _, payload = rest.partition(":")
+        try:
+            target = (Path(cwd) / rel) if cwd and not os.path.isabs(rel) else Path(rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = _b64.b64decode(payload)
+            target.write_bytes(data)
+            return {"exit_code": 0, "stdout": f"wrote {len(data)} bytes to {target}", "stderr": ""}
+        except Exception as exc:  # noqa: BLE001
+            return {"exit_code": -1, "stdout": "", "stderr": str(exc)}
     cmd = command if os.name == "nt" else ["/bin/sh", "-c", command]
     try:
         proc = subprocess.run(cmd, shell=(os.name == "nt"), cwd=cwd or None,

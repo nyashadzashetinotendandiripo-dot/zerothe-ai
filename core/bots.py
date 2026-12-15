@@ -187,8 +187,11 @@ class Bots:
         bot = self.get(bot_id, owner)
         if not bot:
             raise BotError("No such Bot.")
-        if (bot.get("owner") or "") != owner:
-            raise BotError("Only the Bot owner can share it.")
+        actor_role = self.role_for(bot_id, owner)
+        if actor_role == "manager" and role == "manager":
+            raise BotError("Managers can share this Bot as collaborator; only the owner can grant manager access.")
+        if actor_role not in ("owner", "manager"):
+            raise BotError("Only the Bot owner or a manager can share it.")
         member = (member or "").strip().lower()
         if not member or "@" not in member:
             raise BotError("A team member email is required.")
@@ -210,8 +213,8 @@ class Bots:
 
     def unshare(self, bot_id: str, owner: str, member: str) -> None:
         bot = self.get(bot_id, owner)
-        if not bot or (bot.get("owner") or "") != owner:
-            raise BotError("Only the Bot owner can stop sharing it.")
+        if not bot or self.role_for(bot_id, owner) not in ("owner", "manager"):
+            raise BotError("Only the Bot owner or a manager can stop sharing it.")
         self.db.execute("DELETE FROM bot_shares WHERE bot_id=? AND lower(member)=lower(?)", (bot_id, member))
         self.events.publish("bots", change="shared", bot_id=bot_id)
 

@@ -41,7 +41,7 @@ TEXT_EXTS = {
     ".tsx", ".jsx", ".html", ".htm", ".css", ".xml", ".yaml", ".yml", ".toml", ".ini",
     ".cfg", ".sh", ".bat", ".ps1", ".sql", ".rst", ".tex", ".env", ".env.example",
 }
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg", ".ico", ".avif"}
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"}
 
 
@@ -81,6 +81,8 @@ def classify(raw: bytes, name: str, declared: str = "") -> tuple[str, str]:
         return "image", "image/gif"
     if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
         return "image", "image/webp"
+    if ext == ".svg" or mime == "image/svg+xml":
+        return "image", "image/svg+xml"
     if ext in IMAGE_EXTS or mime.startswith("image/"):
         return "image", mime if mime.startswith("image/") else "application/octet-stream"
     if ext in VIDEO_EXTS or mime.startswith("video/"):

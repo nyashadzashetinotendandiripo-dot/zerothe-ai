@@ -136,13 +136,13 @@ class GoogleOAuth:
 
     def auth_url(self, plugin_id: str, client_id: str, scopes: list[str], redirect_uri: str, *, auth_url: str = AUTH,
                  token_url: str = TOKEN, secret_style: str = "body", extra: dict | None = None,
-                 mobile: bool = False, owner: str = "") -> str:
+                 mobile: bool = False, owner: str = "", return_to: dict | None = None) -> str:
         state = pysecrets.token_urlsafe(24)
         verifier = pysecrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         self.pending[state] = {"plugin": plugin_id, "verifier": verifier, "redirect": redirect_uri, "ts": time.time(),
                                "token_url": token_url, "secret_style": secret_style, "mobile": bool(mobile),
-                               "owner": owner or ""}
+                               "owner": owner or "", "return_to": return_to or {}}
         q = {"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code", "scope": " ".join(scopes),
              "access_type": "offline", "prompt": "consent", "state": state, "code_challenge": challenge, "code_challenge_method": "S256"}
         q.update(extra or {})
@@ -2863,7 +2863,7 @@ class PluginManager:
         """In-flight sign-in requests (state -> request), used by the callbacks."""
         return self.google.pending
 
-    def begin_oauth(self, pid: str, redirect_uri: str, mobile: bool = False, owner: str = "") -> str:
+    def begin_oauth(self, pid: str, redirect_uri: str, mobile: bool = False, owner: str = "", return_to: dict | None = None) -> str:
         d = self.defs.get(pid)
         if not d or not d.oauth:
             raise ValueError("This plugin does not use sign-in.")
@@ -2902,7 +2902,7 @@ class PluginManager:
         token_url = c.cfg("token_url") or token_url
         return self.google.auth_url(pid, cid, o["scopes"], redirect_uri, auth_url=auth_url, token_url=token_url,
                                     secret_style=o.get("secret_style", "body"), extra=o.get("extra_auth"),
-                                    mobile=mobile, owner=owner)
+                                    mobile=mobile, owner=owner, return_to=return_to)
 
     def finish_oauth(self, state: str, code: str) -> str:
         p = self.google.pending.get(state)

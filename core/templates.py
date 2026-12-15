@@ -213,6 +213,23 @@ TEMPLATES: list[dict] = [
 
 TEAM_PRESET = ["chief_of_staff", "inbox", "expenses", "recruiting", "bug_fixer", "operations"]
 
+# Routines shipped with templates. They are created DISABLED for a new Bot so
+# the user reviews/tests them before anything runs unattended.
+TEMPLATE_ROUTINES: dict[str, list[dict]] = {
+    "chief_of_staff": [
+        {"name": "Morning briefing", "cron": "0 8 * * *", "prompt": "Build the daily briefing: pending approvals, due follow-ups, stalled handoffs and recent failures, ranked with links. Then check connected sources named in your instructions."},
+    ],
+    "inbox": [
+        {"name": "Inbox triage", "cron": "0 9,13,17 * * *", "prompt": "Triage new inbox messages: summarize what needs a reply, draft replies for review, and flag urgent items. Never send without approval."},
+    ],
+    "expenses": [
+        {"name": "Weekly expense review", "cron": "0 18 * * 5", "prompt": "Run the weekly expense review: totals by currency, missing receipts and pending-review items."},
+    ],
+}
+
 
 def template(tid: str) -> dict | None:
-    return next((t for t in TEMPLATES if t["id"] == tid), None)
+    t = next((x for x in TEMPLATES if x["id"] == tid), None)
+    if t is not None and "routines" not in t:
+        t = {**t, "routines": TEMPLATE_ROUTINES.get(tid, [])}
+    return t

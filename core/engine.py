@@ -82,6 +82,7 @@ class Engine:
         self.computer.browser.owner_for_bot = lambda bid: str((self.bots.get(bid) or {}).get("owner") or "").strip().lower()
         self.computer.browser.profile_key_for_owner = lambda owner: "" if owner and owner.strip().lower() == legacy_owner else owner
         self.computer.browser.proxy_for_bot = lambda bid: str((self.bots.get(bid) or {}).get("net_proxy") or "").strip()
+        self.computer.admin = self.admin
         self.files = Files(self.computer.workspace)
         self.threads = Threads(self.db, self.events, self.bots.names, self.describe_tool)
         self.search = Search(self.db, self.bots.names)
@@ -507,6 +508,12 @@ class Engine:
                                emoji=t["emoji"], approval_mode=t["approval_mode"], template=tid, owner=owner)
         for g in t["grants"]:
             pass   # access is requested by the Bot and approved by the user; nothing is pre-granted
+        for r in (t.get("routines") or []):
+            try:
+                self.routines.create(bot["id"], str(r.get("name") or "Template routine"), str(r.get("cron") or "0 9 * * *"),
+                                     prompt=str(r.get("prompt") or ""), enabled=False)
+            except Exception:
+                pass
         self.threads.main_thread(bot["id"], owner=owner)
         return bot
 

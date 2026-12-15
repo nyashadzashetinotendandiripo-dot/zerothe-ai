@@ -99,6 +99,10 @@ function Governance() {
       ...(policy.team_policy ? { team_policy: policy.team_policy } : {}),
       ...(policy.meeting_policy ? { meeting_policy: policy.meeting_policy } : {}),
       ...(policy.local_policy ? { local_policy: policy.local_policy } : {}),
+      ...(policy.email_policy ? { email_policy: policy.email_policy } : {}),
+      ...(policy.sharing_policy ? { sharing_policy: policy.sharing_policy } : {}),
+      ...(policy.engineering_policy ? { engineering_policy: policy.engineering_policy } : {}),
+      ...(policy.sudo_policy ? { sudo_policy: policy.sudo_policy } : {}),
     };
     try { await api('/api/admin/policy', { method: 'PUT', body: JSON.stringify(payload) }); setMsg('Policy saved and enforced.'); await load(); }
     catch (e) { setErr(String(e.message || e)); }
@@ -110,6 +114,12 @@ function Governance() {
   const restrictToggle = (value, setter, label) => <Pressable onPress={() => setter(!value)} style={[S.btn, value && S.btnOk]}>
     <Text style={[S.btnT, value && S.btnOkT]}>{label}: {value ? 'Restricted' : 'All allowed'}</Text>
   </Pressable>;
+  const polToggle = (section, flag, label) => {
+    const on = (((policy[section] || {})[flag]) !== false);
+    return <Pressable key={section + flag} onPress={() => setPolicy((p) => ({ ...p, [section]: { ...(p[section] || {}), [flag]: !on } }))} style={[S.btn, on && S.btnOk]}>
+      <Text style={[S.btnT, on && S.btnOkT]}>{label}: {on ? 'On' : 'Off'}</Text>
+    </Pressable>;
+  };
   const field = (label, value, onChangeText, placeholder, multiline = false) => <View style={{ gap: 5 }} key={label}>
     <Text style={S.s}>{label}</Text><TextInput style={[S.inp, multiline && { minHeight: 68, textAlignVertical: 'top' }]} value={value} onChangeText={onChangeText}
       placeholder={placeholder} placeholderTextColor={C.muted} autoCapitalize="none" multiline={multiline} />
@@ -130,6 +140,20 @@ function Governance() {
       {restrictMcps && field('Allowed MCP server names (comma separated)', mcps, setMcps, 'GitHub, Linear')}
       {restrictProviders && field('Allowed AI provider IDs (comma separated)', providers, setProviders, 'openai, anthropic')}
       <Text style={S.s}>Leaving a restriction disabled removes its app-level allowlist. An empty restricted list blocks all items in that category.</Text>
+    </View>
+    <View style={S.card}>
+      <Text style={S.h}>Email, sharing, agents and sudo</Text>
+      <Text style={S.s}>Feature-level switches. Turning one off blocks new use immediately; existing records stay readable.</Text>
+      <View style={{ flexDirection: 'row', gap: 7, flexWrap: 'wrap' }}>
+        {polToggle('email_policy', 'enabled', 'Agent email')}
+        {polToggle('sharing_policy', 'page_sharing_enabled', 'Page sharing')}
+        {polToggle('sharing_policy', 'template_sharing_enabled', 'Template sharing')}
+        {polToggle('engineering_policy', 'cloud_agent_enabled', 'Cloud Agents')}
+        {polToggle('sudo_policy', 'allowed', 'sudo in commands')}
+        {polToggle('team_policy', 'sharing_enabled', 'Team sharing')}
+        {polToggle('meeting_policy', 'join_enabled', 'Meeting joins')}
+        {polToggle('local_policy', 'enabled', 'Local computers')}
+      </View>
     </View>
     <View style={S.card}>
       <Text style={S.h}>Network, approvals and budgets</Text>

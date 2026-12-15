@@ -248,6 +248,18 @@ class Admin:
                 base_max = base.get("max_timeout_seconds")
                 out["max_timeout_seconds"] = min(localp["max_timeout_seconds"], base_max) if isinstance(base_max, int) and base_max > 0 else int(localp["max_timeout_seconds"])
             self.data["local_policy"] = out
+        for section, flags in (("email_policy", ("enabled",)),
+                               ("sharing_policy", ("page_sharing_enabled", "template_sharing_enabled")),
+                               ("engineering_policy", ("cloud_agent_enabled",)),
+                               ("sudo_policy", ("allowed",))):
+            value = override.get(section)
+            if isinstance(value, dict):
+                base = self.data.get(section) or {}
+                out = dict(base)
+                for flag in flags:
+                    if flag in value:
+                        out[flag] = bool(base.get(flag, True)) and bool(value[flag])
+                self.data[section] = out
 
     @property
     def active(self) -> bool:
@@ -319,6 +331,21 @@ class Admin:
     def local_max_timeout(self) -> int | None:
         v = self.local_policy().get("max_timeout_seconds")
         return int(v) if isinstance(v, int) and v > 0 else None
+
+    def agent_email_enabled(self) -> bool:
+        return bool((self.data.get("email_policy") or {}).get("enabled", True))
+
+    def page_sharing_enabled(self) -> bool:
+        return bool((self.data.get("sharing_policy") or {}).get("page_sharing_enabled", True))
+
+    def template_sharing_enabled(self) -> bool:
+        return bool((self.data.get("sharing_policy") or {}).get("template_sharing_enabled", True))
+
+    def cloud_agent_enabled(self) -> bool:
+        return bool((self.data.get("engineering_policy") or {}).get("cloud_agent_enabled", True))
+
+    def sudo_allowed(self) -> bool:
+        return bool((self.data.get("sudo_policy") or {}).get("allowed", True))
 
     def proxy_enabled(self) -> bool:
         net = self.network() or {}

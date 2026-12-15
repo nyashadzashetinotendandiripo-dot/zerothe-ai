@@ -31,13 +31,12 @@ fi
 log "expo prebuild"
 npx expo prebuild -p android --no-install --clean
 
-# 3b. Device Bridge — REMOVED.
-# The AccessibilityService that let Bots drive the user's phone has been removed.
-# Bots now drive Android on InstaBox Android Boxes (Redroid container, adb + desktop API),
-# not on the user's phone. This eliminates the Play Store AccessibilityService
-# restricted-permission declaration and simplifies the APK.
-# The android-bridge/ directory and ZbDeviceService.kt are kept for reference
-# but are no longer injected into the build.
+# 3b. Device Bridge: Bots act on the user's phone through the AccessibilityService
+# already injected in step 4a plus a JS poller (useDeviceBridgePoller in
+# src/Connect.js, mounted in App.js) that pulls /api/device/pull jobs and
+# executes them via the ZerotheBotAccessibility native module. The old native
+# ZbDeviceService.kt poller in android-bridge/ is superseded by the JS poller
+# (it referenced a missing ZbDeviceConfig class and never shipped).
 export ZB_API_BASE="${ZB_API_BASE:-https://8765-agquljzsz7k42vgoenj7qr6fim.instabox.tech}"
 
 # 4a. Inject Smart Android Control native code into the Expo-generated android/.

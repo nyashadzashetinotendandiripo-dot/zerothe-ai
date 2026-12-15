@@ -156,13 +156,12 @@ export function MarketplaceScreen({ onMenu, onRefresh, onHired }) {
     } catch (e) { setMsg('Could not hire: ' + (e.message || e)); }
     setBusyId('');
   };
-  // Community templates carry the job/instructions inline; hire creates the Bot directly.
+  // Community hire uses the server endpoint so scope, approval mode and the
+  // template's (disabled) routines carry over to the new Bot.
   const addCommunity = async (t) => {
     setBusyId(t.id); setMsg('');
     try {
-      const b = await api('/api/bots', { method: 'POST', body: JSON.stringify({
-        name: t.name, job: t.job || '', emoji: t.emoji || '🤖', instructions: t.instructions || '',
-      }) });
+      const b = await api('/api/templates/community/' + encodeURIComponent(t.id) + '/hire', { method: 'POST', body: '{}' });
       setMsg((b && b.name ? b.name : 'Bot') + ' joined your team — opening its chat…');
       onRefresh && onRefresh();
       if (b && b.id && onHired) onHired(b);

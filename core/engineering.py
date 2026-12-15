@@ -183,6 +183,8 @@ class Engineering:
         return row, root
 
     def create_task(self, owner: str, bot_id: str, title: str, thread_id: str = "") -> dict:
+        if not self.engine.admin.cloud_agent_enabled():
+            raise EngineeringError("Cloud Agent delegation is disabled by the administrator.")
         if not self.is_bot(bot_id, owner):
             raise EngineeringError("Engineering workspaces are available only to the registered admin engineering bot.")
         root = source_root()

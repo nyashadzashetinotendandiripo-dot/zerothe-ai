@@ -515,6 +515,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         approvals = [a for a in eng.approvals.list("pending") if str(a.get("bot_id", "")) in owned]
         try:
             timeout = float(eng.settings.get("approval.timeout_seconds", 0) or 0)
+            if timeout <= 0:
+                timeout = float(eng.settings.get("approval.timeout_min", 30) or 30) * 60
         except Exception:
             timeout = 0.0
         if timeout > 0:
@@ -686,6 +688,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     @app.post("/api/bots/{bot_id}/mailbox", dependencies=[api])
     def bot_mailbox_create(request: Request, bot_id: str) -> dict:
         user = current_user(request)
+        if not eng.admin.agent_email_enabled():
+            raise HTTPException(403, "Bot email is disabled by the administrator.")
         bot = eng.bots.get(bot_id, owner=user)
         if not bot:
             raise HTTPException(404, "No such Bot.")
@@ -1367,9 +1371,20 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     @app.get("/api/templates/community", dependencies=[api])
     def templates_community(request: Request) -> dict:
         user = current_user(request)
-        rows = eng.db.query("SELECT id, owner, name, emoji, job, instructions, grants, model, profile, created_at "
+        rows = eng.db.query("SELECT id, owner, name, emoji, job, instructions, grants, model, profile, scope, routines, approval_mode, created_at "
                             "FROM community_templates ORDER BY created_at DESC LIMIT 100")
-        return {"community": [r for r in rows if r["owner"] != user], "mine": [r for r in rows if r["owner"] == user]}
+        def _visible(r: dict) -> bool:
+            if r.get("owner") == user or auth_mod.is_admin(user):
+                return True
+            scope = str(r.get("scope") or "public")
+            if scope == "public":
+                return True
+            if scope == "team":
+                return bool(eng.db.one("SELECT id FROM teammate_members WHERE owner=? AND lower(member)=lower(?) AND status='active'",
+                                       (r.get("owner") or "", user)))
+            return False
+        visible = [r for r in rows if _visible(r)]
+        return {"community": [r for r in visible if r["owner"] != user], "mine": [r for r in visible if r["owner"] == user]}
 
     @app.post("/api/templates/publish", dependencies=[api])
     def templates_publish(request: Request, body: dict = Body(...)) -> dict:
@@ -1378,12 +1393,77 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if not bot:
             raise HTTPException(404, "No such Bot.")
         name = str(body.get("name") or bot["name"]).strip()[:60] or bot["name"]
+        scope = str(body.get("scope") or "private").lower()
+        if scope not in ("private", "team", "public"):
+            raise HTTPException(400, "Template scope must be private, team, or public.")
+        if scope != "private" and not eng.admin.template_sharing_enabled():
+            raise HTTPException(403, "Template sharing is disabled by the administrator.")
+        routines = []
+        for r in eng.db.query("SELECT name,cron,prompt,timezone,approval_boundary,no_data_policy,stale_after_minutes,source_connectors "
+                              "FROM routines WHERE bot_id=?", (bot["id"],)):
+            try:
+                srcs = json.loads(r.get("source_connectors") or "[]")
+            except Exception:
+                srcs = []
+            routines.append({"name": r.get("name") or "Routine", "cron": r.get("cron") or "0 9 * * *",
+                             "prompt": (r.get("prompt") or "")[:2000], "timezone": r.get("timezone") or "",
+                             "approval_boundary": r.get("approval_boundary") or "ask_for_writes",
+                             "no_data_policy": r.get("no_data_policy") or "report",
+                             "stale_after_minutes": int(r.get("stale_after_minutes") or 0),
+                             "source_connectors": srcs[:24]})
         row = {"id": new_id(), "owner": user, "name": name, "emoji": bot.get("emoji") or "🤖",
                "job": (bot.get("job") or "")[:500], "instructions": (bot.get("instructions") or "")[:4000],
                "grants": jdump(bot.get("grants") or []), "model": bot.get("model") or "",
-               "profile": bot.get("profile") or "", "created_at": now()}
+               "profile": bot.get("profile") or "", "scope": scope,
+               "routines": json.dumps(routines, ensure_ascii=False)[:20000],
+               "approval_mode": bot.get("approval_mode") or "ask", "created_at": now()}
         eng.db.insert("community_templates", row)
-        return {"ok": True, "id": row["id"]}
+        return {"ok": True, "id": row["id"], "scope": scope}
+
+    @app.post("/api/templates/community/{tid}/hire", dependencies=[api])
+    def templates_hire(request: Request, tid: str, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT * FROM community_templates WHERE id=?", (tid,))
+        if not row:
+            raise HTTPException(404, "No such template.")
+        scope = str(row.get("scope") or "public")
+        if row.get("owner") != user and not auth_mod.is_admin(user) and scope != "public":
+            team_ok = scope == "team" and bool(eng.db.one(
+                "SELECT id FROM teammate_members WHERE owner=? AND lower(member)=lower(?) AND status='active'",
+                (row.get("owner") or "", user)))
+            if not team_ok:
+                raise HTTPException(404, "No such template.")
+        base_name = str(body.get("name") or row.get("name") or "Bot").strip()[:36] or "Bot"
+        name, n = base_name, 1
+        while eng.bots.get_by_name(name, owner=user):
+            n += 1
+            name = f"{base_name} {n}"[:40]
+        bot = eng.bots.create(name, job=row.get("job") or "", instructions=row.get("instructions") or "",
+                              emoji=row.get("emoji") or "🤖", owner=user,
+                              approval_mode=str(row.get("approval_mode") or "ask"),
+                              model=row.get("model") or "", profile=row.get("profile") or "",
+                              template=tid)
+        try:
+            routines = json.loads(row.get("routines") or "[]")
+        except Exception:
+            routines = []
+        created_routines = 0
+        for r in routines if isinstance(routines, list) else []:
+            if not isinstance(r, dict):
+                continue
+            try:
+                eng.routines.create(bot["id"], str(r.get("name") or "Template routine"), str(r.get("cron") or "0 9 * * *"),
+                                    prompt=str(r.get("prompt") or ""), enabled=False,
+                                    timezone=str(r.get("timezone") or ""),
+                                    source_connectors=r.get("source_connectors") if isinstance(r.get("source_connectors"), list) else None,
+                                    approval_boundary=str(r.get("approval_boundary") or "ask_for_writes"),
+                                    no_data_policy=str(r.get("no_data_policy") or "report"),
+                                    stale_after_minutes=int(r.get("stale_after_minutes") or 0))
+                created_routines += 1
+            except Exception:
+                continue
+        eng.threads.main_thread(bot["id"], owner=user)
+        return {**bot, "routines_created": created_routines}
 
     @app.delete("/api/templates/community/{tid}", dependencies=[api])
     def templates_delete(request: Request, tid: str) -> dict:
@@ -1472,6 +1552,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                 if str(a.get("bot_id", "")) in owned]
         try:
             timeout = float(eng.settings.get("approval.timeout_seconds", 0) or 0)
+            if timeout <= 0:
+                timeout = float(eng.settings.get("approval.timeout_min", 30) or 30) * 60
         except Exception:
             timeout = 0.0
         if timeout > 0:
@@ -1906,7 +1988,11 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if not eng.admin.team_sharing_enabled():
             raise HTTPException(403, "Team sharing is disabled by the administrator.")
         member = str(body.get("member") or "").strip().lower()
-        m = _team_member(user, member)
+        bot = eng.bots.get(bot_id, owner=user)
+        if not bot:
+            raise HTTPException(404, "No such Bot.")
+        true_owner = str(bot.get("owner") or user)
+        m = _team_member(true_owner, member)
         if not m or m.get("status") != "active":
             raise HTTPException(400, "Add that person to the team before sharing a Bot.")
         try:
@@ -2640,16 +2726,18 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         return {"message": eng.plugins.test(pid, owner=current_user(request))}
 
     @app.post("/api/plugins/{pid}/connect", dependencies=[api])
-    def plugins_connect(pid: str, request: Request, mobile: int = 0) -> dict:
+    def plugins_connect(pid: str, request: Request, mobile: int = 0, bot_id: str = "", thread_id: str = "") -> dict:
         # Vendors must be able to reach the callback: use the public tunnel URL when
         # this request came through one, not the loopback address.
         d = eng.plugins.defs.get(pid)
         provider = ((d.oauth if d else None) or {}).get("provider")
-        # Google plugins sign in with the server's Google app (the same client as
-        # "Continue with Google"), whose only registered redirect URI is
-        # /auth/google-app/cb. One callback, one console entry, no extra setup.
         path = "/auth/google-app/cb" if provider == "google" else "/oauth/callback"
-        return {"url": eng.plugins.begin_oauth(pid, _pub_origin(request) + path, mobile=bool(mobile), owner=current_user(request))}
+        return_to = None
+        if bot_id:
+            if not eng.bots.get(bot_id, owner=current_user(request)):
+                raise HTTPException(404, "No such Bot.")
+            return_to = {"bot": bot_id, "thread": thread_id}
+        return {"url": eng.plugins.begin_oauth(pid, _pub_origin(request) + path, mobile=bool(mobile), owner=current_user(request), return_to=return_to)}
 
     @app.post("/api/plugins/{pid}/accounts/start", dependencies=[api])
     def plugins_account_start(pid: str, request: Request, body: dict = Body(...), mobile: int = 0) -> dict:
@@ -2868,12 +2956,24 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def oauth_callback(code: str = "", state: str = "", error: str = "") -> str:
         if error or not code:
             return f"<h3>Sign-in failed</h3><p>{error or 'No code returned.'}</p>"
-        mobile = bool((eng.plugins.pending.get(state) or {}).get("mobile"))
+        pend = eng.plugins.pending.get(state) or {}
+        mobile = bool(pend.get("mobile"))
+        return_to = pend.get("return_to") or {}
         try:
             pid = eng.plugins.finish_oauth(state, code)
             eng.events.publish("plugins", change="connected", plugin_id=pid)
+            if return_to.get("thread"):
+                try:
+                    eng.threads.notice(str(return_to["thread"]),
+                                       f"Connector {pid} connected. You can continue with what you asked for — the Bot now has access.")
+                except Exception:
+                    pass
             if mobile:
                 deep = f"zerothebot://plugins/go?pid={pid}"
+                if return_to.get("bot"):
+                    deep += f"&bot={return_to['bot']}"
+                if return_to.get("thread"):
+                    deep += f"&thread={return_to['thread']}"
                 return (f"<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                         f"<body style='font-family:-apple-system,sans-serif;background:#111;color:#eee;padding:40px;text-align:center'>"
                         f"<h2>Connected ✔</h2><p style='opacity:.8'>Taking you back to {APP_NAME}…</p>"
@@ -4746,7 +4846,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         eng.admin.reload()
         policy = eng.settings.get("admin.policy_override", {}) or {}
         return {"configured": policy, "effective": eng.admin.summary(),
-                "managed_sections": ["connectors", "providers", "network", "approvals", "limits", "teams", "meetings", "local_computers"],
+                "managed_sections": ["connectors", "providers", "network", "approvals", "limits", "teams", "meetings", "local_computers", "email", "sharing", "engineering", "sudo"],
                 "deployment_file_is_hard_ceiling": bool(eng.admin.path), "owner": owner}
 
     @app.put("/api/admin/policy", dependencies=[api])
@@ -4760,7 +4860,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         allowed_fields = {"allowed_plugins", "allowed_mcp_servers", "allowed_providers",
                           "allow_plugin_install", "allow_remote_mode", "approval_defaults",
                           "max_steps", "weekly_token_limit", "network_policy",
-                          "team_policy", "meeting_policy", "local_policy"}
+                          "team_policy", "meeting_policy", "local_policy",
+                          "email_policy", "sharing_policy", "engineering_policy", "sudo_policy"}
         unknown = sorted(set(body) - allowed_fields)
         if unknown:
             raise HTTPException(400, "Unsupported governance field(s): " + ", ".join(unknown[:8]))
@@ -4850,6 +4951,18 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             if "max_timeout_seconds" in value and (not isinstance(value["max_timeout_seconds"], int) or isinstance(value["max_timeout_seconds"], bool) or not 1 <= value["max_timeout_seconds"] <= 86400):
                 raise HTTPException(400, "local_policy.max_timeout_seconds must be an integer between 1 and 86400.")
             cleaned["local_policy"] = dict(value)
+        for section, flags in (("email_policy", ("enabled",)),
+                               ("sharing_policy", ("page_sharing_enabled", "template_sharing_enabled")),
+                               ("engineering_policy", ("cloud_agent_enabled",)),
+                               ("sudo_policy", ("allowed",))):
+            if section in body:
+                value = body[section]
+                if not isinstance(value, dict) or set(value) - set(flags):
+                    raise HTTPException(400, f"{section} supports {', '.join(flags)}.")
+                for k in flags:
+                    if k in value and not isinstance(value[k], bool):
+                        raise HTTPException(400, f"{section}.{k} must be true or false.")
+                cleaned[section] = dict(value)
         eng.settings.set("admin.policy_override", cleaned)
         eng.admin.reload()
         eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "admin_governance_changed",
@@ -6130,6 +6243,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     @app.post("/api/pages/{pid}/share", dependencies=[api])
     def pages_share(request: Request, pid: str) -> dict:
         user = current_user(request)
+        if not eng.admin.page_sharing_enabled():
+            raise HTTPException(403, "Page sharing is disabled by the administrator.")
         if not eng.db.one("SELECT id FROM pages WHERE id=? AND owner=?", (pid, user)):
             raise HTTPException(404, "No such page.")
         raw = __import__("base64").urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
@@ -6177,7 +6292,11 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             pages = eng.db.query("SELECT id,title,content_type,pinned,bot_id,updated_at,'page' AS kind FROM pages WHERE owner=? AND (bot_id=? OR COALESCE(bot_id,'')='') ORDER BY pinned DESC, updated_at DESC LIMIT 100", (user, bot_id))
         else:
             pages = eng.db.query("SELECT id,title,content_type,pinned,bot_id,updated_at,'page' AS kind FROM pages WHERE owner=? ORDER BY pinned DESC, updated_at DESC LIMIT 100", (user,))
-        files = eng.db.query("SELECT id,name,path,size,mime,pinned,bot_id,COALESCE(updated_at,created_at) AS updated_at,'file' AS kind FROM files WHERE owner=? ORDER BY pinned DESC,updated_at DESC LIMIT 100", (user,))
+        files = eng.db.query("SELECT id,name,path,size,mime,pinned,bot_id,COALESCE(updated_at,created_at) AS updated_at,"
+                             "CASE WHEN mime LIKE 'image/%' THEN 'image' WHEN mime LIKE 'video/%' THEN 'video' "
+                             "WHEN mime LIKE 'audio/%' THEN 'audio' ELSE 'file' END AS kind FROM files WHERE owner=?"
+                             + (" AND (bot_id=? OR COALESCE(bot_id,'')='')" if bot_id else "")
+                             + " ORDER BY pinned DESC,updated_at DESC LIMIT 100", (user, bot_id) if bot_id else (user,))
         page_rows = eng.db.query("SELECT id,title,content,pinned,bot_id,updated_at FROM pages WHERE owner=?" + (" AND (bot_id=? OR COALESCE(bot_id,'')='')" if bot_id else "") + " ORDER BY pinned DESC,updated_at DESC LIMIT 100", (user, bot_id) if bot_id else (user,))
         links = []
         seen_links = set()
@@ -6386,7 +6505,19 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             raise HTTPException(400, "Unknown meeting status.")
         rows = eng.db.query("SELECT * FROM meetings WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
                             (user, status) if status != "all" else (user,))
-        return {"meetings": rows}
+        from datetime import datetime, timezone
+        def _countdown(r):
+            raw = str(r.get("starts_at") or "").strip()
+            if not raw:
+                return None
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return int((dt - datetime.now(timezone.utc)).total_seconds())
+            except Exception:
+                return None
+        return {"meetings": [dict(r, starts_in_seconds=_countdown(r)) for r in rows]}
 
     # ------------------------------------------------------------- bulk imports (ATS / CRM / helpdesk sync)
     # Authenticated account-scoped imports used by external systems (and by
@@ -6845,20 +6976,31 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         except host_mod.HostError as e:
             raise HTTPException(400, str(e))
 
+    def _bot_display(request: Request, body: dict) -> str | None:
+        bot_id = str(body.get("bot_id") or "")
+        if not bot_id:
+            return None
+        if not eng.bots.get(bot_id, owner=current_user(request)):
+            raise HTTPException(404, "No such Bot.")
+        try:
+            return f":{eng.computer.browser.displays.display_for(bot_id)}"
+        except Exception:
+            return None
+
     @app.post("/api/host/type", dependencies=[api])
-    def host_type(body: dict = Body(default={})) -> dict:
+    def host_type(request: Request, body: dict = Body(default={})) -> dict:
         """Type into the focused desktop window (phone live view fallback)."""
         try:
             return host_mod.desktop_type(str(body.get("text") or ""), bool(body.get("enter")),
-                                         int(body.get("delayMs") or 18))
+                                         int(body.get("delayMs") or 18), display=_bot_display(request, body))
         except host_mod.HostError as e:
             raise HTTPException(400, str(e))
 
     @app.post("/api/host/key", dependencies=[api])
-    def host_key(body: dict = Body(default={})) -> dict:
+    def host_key(request: Request, body: dict = Body(default={})) -> dict:
         """Press one key (Return, Tab, Escape, ctrl+a...) on the desktop."""
         try:
-            return host_mod.desktop_key(str(body.get("key") or ""))
+            return host_mod.desktop_key(str(body.get("key") or ""), display=_bot_display(request, body))
         except host_mod.HostError as e:
             raise HTTPException(400, str(e))
 

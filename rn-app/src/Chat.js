@@ -475,6 +475,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [busy, setBusy] = useState(null);            // {status, steps}
   const [replyTo, setReplyTo] = useState(null);
   const [pick, setPick] = useState(null);            // bubble long-pressed for react/reply
+  const [expandedMsgs, setExpandedMsgs] = useState({}); // long-message Show more state
   const [quickActions, setQuickActions] = useState(null);  // {item, x, y} for quick-action menu
   const [text, setText] = useState('');
   const composerRef = useRef(null);
@@ -1089,6 +1090,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     const mime = (f && f.mime) || 'application/octet-stream';
     const isImage = mime.startsWith('image/');
     const kind = isImage ? 'image'
+      : mime.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv|avi)$/.test((f && f.name || '').toLowerCase()) ? 'video'
+      : mime.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|flac)$/.test((f && f.name || '').toLowerCase()) ? 'audio'
       : /\.pdf$/.test((f && f.name || '').toLowerCase()) ? 'pdf'
       : /\.docx$/.test((f && f.name || '').toLowerCase()) ? 'docx'
       : /\.(xlsx|xlsm)$/.test((f && f.name || '').toLowerCase()) ? 'spreadsheet'
@@ -1222,7 +1225,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     try { await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'handback' }) }); } catch (e) { /* best effort */ }
     setControlling(false); setBrowserErr(''); setBrowserText('');
     setBrowserDesktopUrl('');
-    api('/api/bots/' + encodeURIComponent(activeBotId) + '/computer', { method: 'POST', body: JSON.stringify({ action: 'close' }) }).catch(() => {});
+    // Handback keeps the browser session alive: the Bot resumes on the same
+    // tab with its logins intact. Closing happens only from Computer settings.
   };
   // The takeover surface is a real Playwright Chromium tab on the server. A
   // native TextInput is deliberately kept outside the screenshot so Android's
@@ -1233,14 +1237,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     if ((!value.trim() && !submit) || browserTextBusy) return;
     setBrowserTextBusy(true);
     try {
-      await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text: value, enter: !!submit }) });
+      await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text: value, enter: !!submit, bot_id: activeBotId }) });
       setBrowserText('');
     } catch (e) { setBrowserErr(String(e.message || e)); }
     finally { setBrowserTextBusy(false); }
   };
   const browserKey = async (key) => {
     try {
-      await api('/api/host/key', { method: 'POST', body: JSON.stringify({ key: String(key || '').toLowerCase() }) });
+      await api('/api/host/key', { method: 'POST', body: JSON.stringify({ key: String(key || '').toLowerCase(), bot_id: activeBotId }) });
     } catch (e) { setBrowserErr(String(e.message || e)); }
   };
 
@@ -1300,13 +1304,13 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     if (!t && !enter) return;
     setTypeBusy(true);
     try {
-      await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text: t, enter: !!enter }) });
+      await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text: t, enter: !!enter, bot_id: activeBotId }) });
       setTypeText('');
     } catch (e) { setLiveErr(String(e.message || e)); }
     setTypeBusy(false);
   };
   const desktopKey = async (key) => {
-    try { await api('/api/host/key', { method: 'POST', body: JSON.stringify({ key }) }); }
+    try { await api('/api/host/key', { method: 'POST', body: JSON.stringify({ key, bot_id: activeBotId }) }); }
     catch (e) { setLiveErr(String(e.message || e)); }
   };
   // Fit the whole desktop on the phone screen (the machine's display is 1280x800).
@@ -1331,6 +1335,12 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     try { await api('/api/approvals/' + a.id + '/decide', { method: 'POST', body: JSON.stringify(body) }); }
     catch (e) { setApps(previous); Alert.alert('Approval was not saved', String(e.message || e)); }
     loadWithConn();
+  };
+  const [snoozedApps, setSnoozedApps] = useState({});
+  const snoozeApproval = async (a) => {
+    // "Not now": hide the card without deciding. The request stays pending in
+    // the Inbox and still expires on schedule; nothing is approved or denied.
+    setSnoozedApps((cur) => ({ ...cur, [a.id]: true }));
   };
   const toggleAccessResource = (approvalId, resource, selected) => {
     setAccessSelection((prev) => {
@@ -1392,7 +1402,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       </View>
     );
     if (item.type === 'assistant') {
-      const text = asText(item.text);
+      const rawText = asText(item.text);
+      const isLong = rawText.length > 1400;
+      const text = isLong && !expandedMsgs[item.id] ? rawText.slice(0, 1400) : rawText;
       // Special-case bodies keep their plain presentation; everything else is a
       // proper bubble with markdown rendering + files. All paths share one
       // returned wrapper so long-press, footer timestamps and quick actions work.
@@ -1424,6 +1436,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             {special || (
               <View style={st.bubbleIn}>
                 {aiBody(text, (t) => md(plainText(t), st.answerT), (r) => { send(r); }, String(item.id || 'message'), saveSpace)}
+                {isLong ? <Pressable onPress={() => setExpandedMsgs((cur) => ({ ...cur, [item.id]: !cur[item.id] }))} hitSlop={8}><Text style={{ color: ACCENT, fontSize: 12.5, fontWeight: '700', marginTop: 6 }}>{expandedMsgs[item.id] ? 'Show less' : 'Show more'}</Text></Pressable> : null}
                 {!!suggestions.length && <View style={{ marginTop: 8 }}><Text style={{ color: MUTED, fontSize: 11, fontWeight: '700', marginBottom: 5 }}>Suggested replies</Text><View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{suggestions.map((s, i) => <Pressable key={i} accessibilityRole="button" onPress={() => send(s.reply)} style={{ borderRadius: 999, paddingVertical: 7, paddingHorizontal: 11, backgroundColor: '#EAF0FF', borderWidth: 1, borderColor: '#C9D8FF' }}><Text style={{ color: ACCENT, fontSize: 12, fontWeight: '700' }} numberOfLines={2}>{s.label}</Text></Pressable>)}</View></View>}
                 {(item.files || []).length ? (
                   <View style={{ marginTop: 6 }}>
@@ -1531,8 +1544,13 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const disp = [];
   { let lastDay = '';
     items.forEach((it, idx) => {
-      // Tool events are summarized by the Bot status beside its name.
-      if (it.type === 'tool') return;
+      // Tool events are summarized by the Bot status beside its name, except
+      // artifact-bearing ones (browser screenshots, MCP Apps) which must render.
+      if (it.type === 'tool') {
+        const hasArtifact = (Array.isArray(it.images) && it.images.length)
+          || (it.mcp_app && typeof it.mcp_app.html === 'string' && it.mcp_app.html);
+        if (!hasArtifact) return;
+      }
       // feature 7: search within chat â€” hide items that don't match
       if (cs && it.type !== 'day') {
         const haystack = (asText(it.text || '') + ' ' + (it.tool || '') + ' ' + (it.label || '')).toLowerCase();
@@ -1661,9 +1679,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         </View>;
       })()}
 
-      {!!apps.length && (
+      {!!apps.filter((x) => !snoozedApps[x.id]).length && (
         <View style={st.appCard}>
-          {apps.map((a, i) => {
+          {apps.filter((x) => !snoozedApps[x.id]).map((a, i) => {
             const isSecureForm = a.tool === 'login_fill';
             const isAsk = a.category === 'question' || a.tool === 'ask_code' || isSecureForm;
             const isAccess = a.category === 'access';
@@ -1674,7 +1692,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               <View key={a.id || i} style={st.appRow}>
                 <View style={st.appHead}>
                   <View style={st.appDot} />
-                  <Text style={st.appKind}>{asText(a.category).toUpperCase()}{a.tool ? ' Â· ' + asText(a.tool) : ''}</Text>
+                  <Text style={st.appKind}>{asText(a.category).toUpperCase()}{a.tool ? ' Â· ' + asText(a.tool) : ''}{a.expires_at ? ' Â· expires in ' + Math.max(1, Math.round((Number(a.expires_at) - Date.now() / 1000) / 60)) + 'm' : ''}</Text>
                 </View>
                 {!!a.summary && <Text style={st.appT}>{asText(a.summary)}</Text>}
                 {!!accessItems.length && <View style={{ gap: 6, marginTop: 8, marginBottom: 4 }}>
@@ -1708,6 +1726,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
                     </>
                   )}
                   <Pressable onPress={() => decide(a, false, false)} style={st.appBtnNo}><Text style={st.appNo}>{isAsk ? "Can't do it" : 'Reject'}</Text></Pressable>
+                  <Pressable onPress={() => snoozeApproval(a)} style={st.appBtn}><Text style={st.appOkSoft}>Not now</Text></Pressable>
                 </View>
               </View>
             );

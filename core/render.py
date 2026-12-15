@@ -124,7 +124,7 @@ def inspect(path: Path) -> dict:
             return {"kind": "pdf", "pages": pdf_page_count(path)}
         except RenderError:
             return {"kind": "pdf", "pages": None}
-    if suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
+    if suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif", ".tif", ".tiff"):
         return {"kind": "image"}
     if suffix in (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"):
         return {"kind": "video"}

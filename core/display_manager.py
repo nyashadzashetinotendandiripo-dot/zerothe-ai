@@ -79,6 +79,14 @@ class DisplayManager:
         return (all(p.poll() is None for p in runtime.processes)
                 and cls._port_open(runtime.vnc_port) and cls._port_open(runtime.web_port))
 
+    def display_for(self, bot_id: str) -> int:
+        """X display number for a Bot's desktop (running runtime or hash-derived)."""
+        with self._lock:
+            run = self._runs.get(str(bot_id or ""))
+            if run:
+                return run.display
+        return self._ports(str(bot_id or ""))[0]
+
     def ensure(self, bot_id: str, public_base: str = "") -> DisplayRuntime:
         bot_id = str(bot_id or "").strip()
         if not bot_id:

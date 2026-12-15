@@ -322,6 +322,12 @@ class Screen:
         rec = self.recording
         if rec is None or rec.get("paused"):
             return
+        if rec.get("started") and time.time() - float(rec["started"]) > 600 and not rec.get("limit_hit"):
+            rec["limit_hit"] = True
+            rec["paused"] = True
+            rec["steps"].append({"action": "note", "text": "Recording reached the 10-minute limit and stopped automatically.", "ts": time.time()})
+            self.host._emit("recording_limit", bot_id=self.bot_id, recording_id=rec.get("id"))
+            return
         step = dict(step)
         for key in ("pageUrl", "url", "href", "formAction"):
             value = step.get(key)
@@ -664,6 +670,38 @@ class Screen:
         self._invalidate_snapshot()
         return {"filled": ok_pass, "username_filled": ok_user, "password_required": not ok_pass,
                 "password_fields_filled": filled_passwords}
+
+    async def fill_card(self, card: dict) -> dict:
+        """Fill payment fields from a Vault card dict. Values go straight into
+        the page, are never logged, and never returned to the model."""
+        page = await self.ensure_page()
+        filled = 0
+        fields = [
+            ("number", ('input[autocomplete="cc-number"]:visible', 'input[name*="card" i]:visible',
+                        'input[id*="card" i]:visible', 'input[name*="number" i]:visible')),
+            ("exp", ('input[autocomplete="cc-exp"]:visible', 'input[autocomplete="cc-exp-month"]:visible',
+                     'input[name*="exp" i]:visible', 'input[id*="exp" i]:visible')),
+            ("cvc", ('input[autocomplete="cc-csc"]:visible', 'input[name*="cvc" i]:visible',
+                     'input[name*="cvv" i]:visible', 'input[id*="cvc" i]:visible')),
+            ("name", ('input[autocomplete="cc-name"]:visible', 'input[name*="cardholder" i]:visible',
+                      'input[name*="name"]')),
+        ]
+        for key, selectors in ((k, v) for k, v in fields):
+            value = str(card.get(key) or "").strip()
+            if not value:
+                continue
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.count() and await loc.is_visible(timeout=500) and await loc.is_editable(timeout=500):
+                        await loc.fill(value, timeout=2500)
+                        filled += 1
+                        break
+                except Exception:
+                    continue
+        await self._settle(0.2)
+        self._invalidate_snapshot()
+        return {"filled": filled}
 
     async def otp_fill(self, code: str, press_enter: bool = True) -> dict:
         """Type a one-time code the user sent in chat. The value goes straight into the page,
