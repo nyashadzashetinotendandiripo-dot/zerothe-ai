@@ -2994,7 +2994,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         wallet_payment_create, risk=lambda a: Risk("write", "Create a wallet payment expectation"),
         label=lambda a: f"USDT payment: {a.get('amount', '')}")
 
-    def _check_tron_usdt(address: str, since_ts: float) -> list[dict]:
+    def _check_tron_usdt(address: str, since_ts: float, direction: str = "in", counterparty: str = "") -> list[dict]:
         import httpx
         headers = {"Accept": "application/json"}
         tkey = secrets.get_secret("wallet:trongrid_key") or ""
@@ -3010,13 +3010,20 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                 ts = float(tx.get("block_timestamp") or 0) / 1000
                 if ts < since_ts:
                     continue
+                if direction == "in" and str(tx.get("to") or "") != address:
+                    continue
+                if direction == "out":
+                    if str(tx.get("from") or "") != address:
+                        continue
+                    if counterparty and str(tx.get("to") or "") != counterparty:
+                        continue
                 value = float(tx.get("value") or 0) / 1_000_000
-                out.append({"amount": value, "from": tx.get("from"), "tx": tx.get("transaction_id"), "ts": ts})
+                out.append({"amount": value, "from": tx.get("from"), "to": tx.get("to"), "tx": tx.get("transaction_id"), "ts": ts})
             except Exception:
                 continue
         return out
 
-    def _check_bsc_usdt(address: str, since_ts: float) -> list[dict]:
+    def _check_bsc_usdt(address: str, since_ts: float, direction: str = "in", counterparty: str = "") -> list[dict]:
         import httpx
         key = secrets.get_secret("wallet:etherscan_key") or ""
         if not key:
@@ -3031,8 +3038,15 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                 ts = int(tx.get("timeStamp") or 0)
                 if ts < since_ts:
                     continue
+                if direction == "in" and str(tx.get("to") or "").lower() != address.lower():
+                    continue
+                if direction == "out":
+                    if str(tx.get("from") or "").lower() != address.lower():
+                        continue
+                    if counterparty and str(tx.get("to") or "").lower() != counterparty.lower():
+                        continue
                 value = float(tx.get("value") or 0) / 1e18
-                out.append({"amount": value, "from": tx.get("from"), "tx": tx.get("hash"), "ts": ts})
+                out.append({"amount": value, "from": tx.get("from"), "to": tx.get("to"), "tx": tx.get("hash"), "ts": ts})
             except Exception:
                 continue
         return out
@@ -3045,9 +3059,19 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             return ToolResult("Wallet payment not found in this account.", is_error=True)
         if row["status"] in ("paid", "overpaid"):
             return ToolResult(f"Payment {pid} already verified {row['status']} (tx {row.get('tx_hash')}).")
+        direction = str(row.get("direction") or "in")
+        counterparty = str(row.get("address") or "")
+        # For outgoing payments WE are the sender: scan from our saved address.
+        from_address = counterparty
+        if direction == "out":
+            book = _wallet_addresses(owner)
+            from_address = str(book.get(row["network"]) or "")
+            if not from_address:
+                return ToolResult("No saved sender wallet address for this network. Finish paying from that wallet in Trust Wallet, "
+                                  "then save its address with wallet_address_set so I can verify the outbound transfer.", is_error=True)
         try:
-            incoming = _check_tron_usdt(row["address"], float(row.get("created_at") or 0)) if row["network"] == "TRON" \
-                else _check_bsc_usdt(row["address"], float(row.get("created_at") or 0))
+            incoming = _check_tron_usdt(from_address, float(row.get("created_at") or 0), direction, counterparty) if row["network"] == "TRON" \
+                else _check_bsc_usdt(from_address, float(row.get("created_at") or 0), direction, counterparty)
         except Exception as exc:
             return ToolResult(f"On-chain check failed: {exc}", is_error=True)
         total = sum(float(x["amount"]) for x in incoming)
@@ -3057,13 +3081,265 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             eng.db.execute("UPDATE wallet_payments SET status=?,tx_hash=?,updated_at=? WHERE id=? AND owner=?",
                            (status, str(incoming[0].get("tx") or "")[:200], now(), pid, owner))
             eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "wallet_payment_verified",
-                                         "target": pid, "details": json.dumps({"status": status, "received": total, "expected": expected})[:1000], "created_at": now()})
-            return ToolResult(f"Verified on-chain: received {total} USDT (expected {expected}) on {row['network']}. Status: {status}. Tx: {incoming[0].get('tx')}.")
-        return ToolResult(f"Not yet paid on-chain: received {total} USDT so far, expected {expected} USDT on {row['network']} to {row['address']}.")
+                                         "target": pid, "details": json.dumps({"status": status, "received": total, "expected": expected, "direction": direction})[:1000], "created_at": now()})
+            verb = "sent" if direction == "out" else "received"
+            return ToolResult(f"Verified on-chain: {verb} {total} USDT (expected {expected}) on {row['network']}. Status: {status}. Tx: {incoming[0].get('tx')}.")
+        verb = "sent" if direction == "out" else "received"
+        return ToolResult(f"Not yet {verb} on-chain: {total} USDT so far, expected {expected} USDT on {row['network']} to {row['address']}.")
 
     add("wallet_payment_check", "Verify a wallet payment on-chain (TRON USDT via TronGrid, BSC USDT via Etherscan). "
         "Marks paid/overpaid only from confirmed incoming transfers at/after creation.",
         {"payment_id": s("Wallet payment expectation ID")}, ["payment_id"], wallet_payment_check,
         read_only=True, label=lambda a: f"Check wallet payment: {a.get('payment_id', '')}")
+
+    def wallet_pay_prepare(ctx: ToolContext, a: dict) -> ToolResult:
+        """Outgoing: prepare a USDT payment for the OWNER to send from their
+        own wallet (Trust Wallet etc.). The Bot never holds keys here; it
+        records the expectation and produces pay instructions + an EIP-681
+        payment URI (BSC/ETH) the phone wallet can open."""
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        try:
+            amount = float(a.get("amount") or 0)
+        except (TypeError, ValueError):
+            return ToolResult("amount must be a number.", is_error=True)
+        if amount <= 0:
+            return ToolResult("amount must be greater than zero.", is_error=True)
+        network = str(a.get("network") or "TRON").upper()
+        if network not in ("TRON", "BSC", "ETH"):
+            return ToolResult("network must be TRON, BSC or ETH.", is_error=True)
+        to_addr = str(a.get("to_address") or a.get("address") or "").strip()
+        if len(to_addr) < 26:
+            return ToolResult("Pass the merchant's to_address (full wallet address to pay).", is_error=True)
+        pid = new_id(16)
+        reference = str(a.get("reference") or new_id(8)).strip()[:100]
+        eng.db.insert("wallet_payments", {"id": pid, "owner": owner, "asset": "USDT", "network": network,
+                                          "address": to_addr, "expected_amount": amount, "reference": reference,
+                                          "direction": "out", "status": "awaiting", "tx_hash": "", "created_at": now(), "updated_at": now()})
+        lines = [f"Pay **{amount} USDT** on **{network}** to:", f"`{to_addr}`", f"Reference/memo: {reference}"]
+        if network in ("BSC", "ETH"):
+            contract = _USDT_BSC_CONTRACT if network == "BSC" else "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+            minor = int(round(amount * 1_000_000))
+            lines.append(f"Wallet payment link (open in Trust Wallet/MetaMask): ethereum:{to_addr}/transfer?address={contract}&uint256={minor}")
+        else:
+            contract = _USDT_TRON_CONTRACT
+            lines.append(f"USDT (TRC20) contract: {contract}")
+            lines.append("In Trust Wallet: choose the TRON network USDT, paste the address, enter the exact amount and this reference.")
+        lines.append("After sending, tell me 'paid' and I will verify it on-chain with wallet_payment_check. "
+                     "Double-check the address and network before sending — crypto payments cannot be reversed.")
+        return ToolResult(f"Outgoing USDT payment prepared ({pid}).\n\n" + "\n".join(lines))
+
+    add("wallet_pay_prepare", "Prepare an OUTGOING USDT payment for the owner to send from their own wallet (Trust Wallet etc.): "
+        "records the expectation, returns exact address/amount/network instructions + an EIP-681 pay link for BSC/ETH. "
+        "The Bot never signs or sends from the owner's wallet; verify afterwards with wallet_payment_check.",
+        {"amount": {"type": "number", "description": "USDT amount to pay"}, "to_address": s("Merchant/recipient wallet address"),
+         "network": s("TRON | BSC | ETH"), "reference": s("Payment reference/memo")}, ["amount", "to_address"],
+        wallet_pay_prepare, risk=lambda a: Risk("purchase", f"Prepare USDT payment of {a.get('amount')} to {short(a.get('to_address', ''), 40)}"),
+        label=lambda a: f"Prepare USDT payment: {a.get('amount', '')}")
+
+    # -- guarded hot wallet (Bot-executed USDT pays from a small float wallet) --
+    def _hot_owner(ctx: ToolContext) -> str:
+        return str(ctx.run.actor or ctx.bot.get("owner") or "")
+
+    def _hot_key(owner: str) -> str:
+        return str(secrets.get_secret(f"wallet:hot:{owner}:key") or "")
+
+    def _to_tron_address(eth_addr: str) -> str:
+        import hashlib as _hl
+        raw = bytes.fromhex(eth_addr[2:] if eth_addr.startswith("0x") else eth_addr)
+        payload = b"\x41" + raw
+        chk = _hl.sha256(_hl.sha256(payload).digest()).digest()[:4]
+        data = payload + chk
+        alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        n = int.from_bytes(data, "big")
+        out = ""
+        while n:
+            n, r = divmod(n, 58)
+            out = alphabet[r] + out
+        pad = len(data) - len(data.lstrip(b"\x00"))
+        return ("1" * pad) + out
+
+    def wallet_hot_setup(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = _hot_owner(ctx)
+        if a.get("confirmed") is not True:
+            return ToolResult("Creating a Bot hot wallet needs confirmed=true: it generates a NEW wallet whose key lives in the "
+                              "encrypted vault so Bots can pay small amounts from its float. Your main wallet stays untouched.", is_error=True)
+        existing = _hot_key(owner)
+        if existing:
+            try:
+                from eth_account import Account
+                acct = Account.from_key(existing)
+                return ToolResult(f"Hot wallet already exists. BSC/ETH: {acct.address} · TRON: {_to_tron_address(acct.address)}. "
+                                  "Fund it with a small float (e.g. $20-50 USDT + a little BNB/TRX for fees).")
+            except Exception as exc:
+                return ToolResult(f"Stored hot key is unreadable: {exc}", is_error=True)
+        try:
+            from eth_account import Account
+        except Exception:
+            return ToolResult("Server is missing eth-account (run: pip install eth-account in the service venv).", is_error=True)
+        acct = Account.create()
+        secrets.set_secret(f"wallet:hot:{owner}:key", bytes(acct.key).hex())
+        eng.settings.set(f"hotwallet.{owner}.enabled", True)
+        eng.settings.set(f"hotwallet.{owner}.daily_cap", float(a.get("daily_cap") or 100))
+        eng.settings.set(f"hotwallet.{owner}.ask_above", float(a.get("ask_above") or 25))
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "hot_wallet_created",
+                                     "target": acct.address, "details": "{}", "created_at": now()})
+        return ToolResult(f"Hot wallet created and enabled. BSC/ETH address: {acct.address} · TRON address: {_to_tron_address(acct.address)}. "
+                          f"Fund it small (daily cap ${a.get('daily_cap') or 100}, approval required above ${a.get('ask_above') or 25}). "
+                          "The private key stays in the encrypted vault and is never shown in chat. Sweep profits to your own wallet regularly.")
+
+    add("wallet_hot_setup", "Create (once) a guarded Bot hot wallet for paying online in USDT: generates BSC/ETH + TRON addresses "
+        "from one key held in the encrypted vault, with daily cap and approval-above-threshold settings. Fund it with a small float.",
+        {"confirmed": {"type": "boolean", "description": "True only when the owner explicitly wants the Bot hot wallet created"},
+         "daily_cap": {"type": "number", "description": "Daily USDT spend cap (default 100)"},
+         "ask_above": {"type": "number", "description": "Approval required above this USDT amount (default 25)"}},
+        [], wallet_hot_setup, risk=lambda a: Risk("purchase", "Create the Bot hot wallet"),
+        label=lambda a: "Set up Bot hot wallet")
+
+    def _bsc_rpc(method: str, params: list):
+        import httpx
+        r = httpx.post("https://bsc-dataseed.binance.org/", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=30)
+        r.raise_for_status()
+        body = r.json()
+        if "error" in body:
+            raise RuntimeError(f"BSC RPC error: {body['error']}")
+        return body.get("result")
+
+    def wallet_hot_balance(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = _hot_owner(ctx)
+        key = _hot_key(owner)
+        if not key:
+            return ToolResult("No hot wallet yet. Use wallet_hot_setup first.", is_error=True)
+        from eth_account import Account
+        acct = Account.from_key(key)
+        addr = acct.address
+        try:
+            bal_hex = _bsc_rpc("eth_call", [{"to": _USDT_BSC_CONTRACT, "data": "0x70a08231" + addr[2:].lower().rjust(64, "0")}, "latest"])
+            usdt = int(bal_hex, 16) / 1e18
+            bnb_hex = _bsc_rpc("eth_getBalance", [addr, "latest"])
+            bnb = int(bnb_hex, 16) / 1e18
+        except Exception as exc:
+            return ToolResult(f"BSC balance check failed: {exc}", is_error=True)
+        tron_addr = _to_tron_address(addr)
+        tron_txt = ""
+        try:
+            import httpx
+            headers = {"Accept": "application/json"}
+            tkey = secrets.get_secret("wallet:trongrid_key") or ""
+            if tkey:
+                headers["TRON-PRO-API-KEY"] = tkey
+            r = httpx.post("https://api.trongrid.io/wallet/getaccount", json={"address": tron_addr}, headers=headers, timeout=30)
+            acc = r.json() or {}
+            trx = float(acc.get("balance") or 0) / 1_000_000
+            r2 = httpx.get(f"https://api.trongrid.io/v1/accounts/{tron_addr}/tokens?limit=50", headers=headers, timeout=30)
+            tusdt = 0.0
+            for t in (r2.json() or {}).get("data") or []:
+                tok = t.get("tokenInfo") or {}
+                if tok.get("address") == _USDT_TRON_CONTRACT:
+                    tusdt = float(t.get("balance") or 0) / (10 ** int(tok.get("decimals") or 6))
+            tron_txt = f"TRON: {tusdt} USDT, {trx} TRX"
+        except Exception as exc:
+            tron_txt = f"TRON check failed ({exc})"
+        return ToolResult(f"Hot wallet {addr} (TRON {tron_addr}): BSC {usdt} USDT + {bnb} BNB · {tron_txt}")
+
+    add("wallet_hot_balance", "Check the Bot hot wallet balances (BSC USDT/BNB and TRON USDT/TRX).",
+        {}, [], wallet_hot_balance, read_only=True, label=lambda a: "Hot wallet balance")
+
+    def wallet_hot_pay(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = _hot_owner(ctx)
+        if not eng.settings.get(f"hotwallet.{owner}.enabled"):
+            return ToolResult("Hot wallet is not enabled. Run wallet_hot_setup with confirmed=true first.", is_error=True)
+        key = _hot_key(owner)
+        if not key:
+            return ToolResult("No hot wallet key stored. Run wallet_hot_setup.", is_error=True)
+        try:
+            amount = float(a.get("amount") or 0)
+        except (TypeError, ValueError):
+            return ToolResult("amount must be a number.", is_error=True)
+        if amount <= 0:
+            return ToolResult("amount must be greater than zero.", is_error=True)
+        to_addr = str(a.get("to_address") or "").strip()
+        network = str(a.get("network") or "BSC").upper()
+        reference = str(a.get("reference") or new_id(8))[:100]
+        try:
+            daily_cap = float(eng.settings.get(f"hotwallet.{owner}.daily_cap", 100) or 100)
+            ask_above = float(eng.settings.get(f"hotwallet.{owner}.ask_above", 25) or 25)
+        except (TypeError, ValueError):
+            daily_cap, ask_above = 100.0, 25.0
+        spent_today = float(eng.db.scalar(
+            "SELECT COALESCE(SUM(expected_amount),0) FROM wallet_payments WHERE owner=? AND direction='out' AND status IN ('paid','overpaid') AND created_at>?",
+            (owner, time.time() - 86400), 0) or 0)
+        if spent_today + amount > daily_cap:
+            return ToolResult(f"Daily hot-wallet cap reached (${spent_today:.2f} of ${daily_cap} used). Raise it only deliberately in settings.", is_error=True)
+        if amount > ask_above:
+            d = eng.approvals.ask(ctx, f"Pay {amount} USDT on {network} to {to_addr} from the Bot hot wallet? (ref {reference})",
+                                  ["Approve", "Deny"])
+            if not d.approved:
+                return ToolResult("The user did not approve this hot-wallet payment (" + (d.reason or "declined") + ").")
+        from eth_account import Account
+        acct = Account.from_key(key)
+        pid = new_id(16)
+        eng.db.insert("wallet_payments", {"id": pid, "owner": owner, "asset": "USDT", "network": network,
+                                          "address": to_addr, "expected_amount": amount, "reference": reference,
+                                          "direction": "out", "status": "awaiting", "tx_hash": "", "created_at": now(), "updated_at": now()})
+        try:
+            if network in ("BSC", "ETH"):
+                if network == "ETH":
+                    return ToolResult("ETH mainnet hot pays are disabled (gas cost); use BSC or TRON.", is_error=True)
+                if not re.fullmatch(r"0x[0-9a-fA-F]{40}", to_addr):
+                    return ToolResult("BSC recipient must be a 0x address.", is_error=True)
+                nonce = int(_bsc_rpc("eth_getTransactionCount", [acct.address, "pending"]), 16)
+                gas_price = int(_bsc_rpc("eth_gasPrice", []), 16)
+                data = "0xa9059cbb" + to_addr[2:].lower().rjust(64, "0") + f"{int(round(amount * 1e18)):064x}"
+                tx = {"to": _USDT_BSC_CONTRACT, "value": 0, "gas": 120000, "gasPrice": gas_price,
+                      "nonce": nonce, "chainId": 56, "data": data}
+                signed = Account.sign_transaction(tx, key)
+                raw = signed.raw_transaction.hex()
+                if not raw.startswith("0x"):
+                    raw = "0x" + raw
+                tx_hash = _bsc_rpc("eth_sendRawTransaction", [raw])
+            elif network == "TRON":
+                import hashlib as _hl
+                import httpx
+                from eth_keys import keys as _ekeys
+                tron_from = _to_tron_address(acct.address)
+                create = httpx.post("https://api.trongrid.io/wallet/createtransaction", json={
+                    "owner_address": tron_from, "to_address": to_addr,
+                    "contract_address": "41a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+                    "amount": int(round(amount * 1_000_000)),
+                }, headers={"Accept": "application/json"}, timeout=30)
+                create.raise_for_status()
+                txj = (create.json() or {}).get("transaction") or {}
+                if not txj.get("txID"):
+                    return ToolResult(f"TRON could not build the transaction: {create.text[:300]}", is_error=True)
+                digest = _hl.sha256(bytes.fromhex(txj["raw_data_hex"])).digest()
+                sig = _ekeys.PrivateKey(bytes.fromhex(key[2:] if key.startswith("0x") else key)).sign_msg_hash(digest)
+                sig_bytes = sig.to_bytes()
+                if sig_bytes[-1] < 27:
+                    sig_bytes = sig_bytes[:-1] + bytes([sig_bytes[-1] + 27])
+                txj["signature"] = [sig_bytes.hex()]
+                bcast = httpx.post("https://api.trongrid.io/wallet/broadcasttransaction", json=txj,
+                                   headers={"Accept": "application/json"}, timeout=30)
+                bcast.raise_for_status()
+                bdata = bcast.json() or {}
+                if not bdata.get("result"):
+                    return ToolResult(f"TRON broadcast rejected: {bdata.get('code') or ''} {bdata.get('message') or bcast.text[:200]}", is_error=True)
+                tx_hash = bdata.get("txid") or txj.get("txID")
+            else:
+                return ToolResult("network must be BSC or TRON for hot pays.", is_error=True)
+        except Exception as exc:
+            eng.db.execute("UPDATE wallet_payments SET status='failed',updated_at=? WHERE id=? AND owner=?", (now(), pid, owner))
+            return ToolResult(f"Hot-wallet payment failed: {exc}", is_error=True)
+        eng.db.execute("UPDATE wallet_payments SET status='paid',tx_hash=?,updated_at=? WHERE id=? AND owner=?",
+                       (str(tx_hash)[:200], now(), pid, owner))
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "hot_wallet_paid",
+                                     "target": pid, "details": json.dumps({"amount": amount, "network": network, "to": to_addr, "tx": str(tx_hash)[:120]})[:1000], "created_at": now()})
+        return ToolResult(f"Paid {amount} USDT on {network} to {to_addr} from the Bot hot wallet. Tx: {tx_hash} (record {pid}).")
+
+    add("wallet_hot_pay", "Pay USDT online from the guarded Bot hot wallet (BSC or TRON). Enforces daily cap and asks approval "
+        "above the configured threshold. The hot wallet only ever holds a small float — sweep earnings to your own wallet.",
+        {"amount": {"type": "number", "description": "USDT amount to pay"}, "to_address": s("Recipient wallet address"),
+         "network": s("BSC | TRON"), "reference": s("Payment reference")}, ["amount", "to_address"],
+        wallet_hot_pay, risk=lambda a: Risk("purchase", f"Pay {a.get('amount')} USDT from hot wallet to {short(a.get('to_address', ''), 40)}"),
+        label=lambda a: f"Hot pay: {a.get('amount', '')} USDT")
 
     return T

@@ -171,7 +171,7 @@ CREATE TABLE IF NOT EXISTS push_tokens(
 );
 CREATE TABLE IF NOT EXISTS wallet_payments(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', asset TEXT DEFAULT 'USDT', network TEXT DEFAULT '',
-  address TEXT DEFAULT '', expected_amount REAL DEFAULT 0, reference TEXT DEFAULT '',
+  address TEXT DEFAULT '', expected_amount REAL DEFAULT 0, reference TEXT DEFAULT '', direction TEXT DEFAULT 'in',
   status TEXT DEFAULT 'awaiting', tx_hash TEXT DEFAULT '', created_at REAL, updated_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_wallet_payments_owner_status ON wallet_payments(owner, status);
@@ -470,6 +470,7 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
              ("projects", "description", "TEXT DEFAULT ''"),
              ("projects", "status", "TEXT DEFAULT ''"),
              ("projects", "created_at", "REAL DEFAULT 0"),
+             ("wallet_payments", "direction", "TEXT DEFAULT 'in'"),
              ("pages", "version", "INTEGER DEFAULT 1")]
 
 
