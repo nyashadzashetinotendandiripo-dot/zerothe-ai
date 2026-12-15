@@ -442,7 +442,9 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("routines", "approval_boundary", "TEXT DEFAULT 'ask_for_writes'"),
               ("routines", "no_data_policy", "TEXT DEFAULT 'report'"),
               ("routines", "stale_after_minutes", "INTEGER DEFAULT 0"),
-              ("bots", "net_proxy", "TEXT DEFAULT ''")]
+              ("bots", "net_proxy", "TEXT DEFAULT ''"),
+             ("routines", "needs_retest", "INTEGER DEFAULT 0"),
+             ("pages", "share_token_hash", "TEXT DEFAULT ''")]
 
 
 def new_id(n: int = 12) -> str:

@@ -2563,9 +2563,24 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         eng.triggers.delete(tid)
         return {"ok": True}
 
+    @app.get("/api/hooks/{token}")
+    def hooks_crc(token: str, request: Request) -> dict:
+        """X webhook CRC challenge (GET) for x-provider triggers."""
+        crc_token = (request.query_params.get("crc_token") or "").strip()
+        if not crc_token:
+            raise HTTPException(404, "Unknown trigger.")
+        try:
+            return {"response_token": eng.triggers.crc_response(token, crc_token)}
+        except TriggerError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
     @app.post("/api/hooks/{token}")
-    async def hooks_fire(token: str, request: Request) -> dict:
+    async def hooks_fire(token: str, request: Request):
         """Public webhook: a secret URL for generic triggers, provider HMAC for signed triggers."""
+        # Microsoft Graph subscription validation: echo the token back as plain text.
+        validation_token = (request.query_params.get("validationToken") or "").strip()
+        if validation_token:
+            return PlainTextResponse(validation_token[:2000], media_type="text/plain")
         payload: dict = {}
         raw = await request.body()
         if len(raw) > 2_000_000:
@@ -6112,6 +6127,45 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         eng.db.execute("DELETE FROM pages WHERE id=? AND owner=?", (pid, user))
         return {"ok": True}
 
+    @app.post("/api/pages/{pid}/share", dependencies=[api])
+    def pages_share(request: Request, pid: str) -> dict:
+        user = current_user(request)
+        if not eng.db.one("SELECT id FROM pages WHERE id=? AND owner=?", (pid, user)):
+            raise HTTPException(404, "No such page.")
+        raw = __import__("base64").urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
+        token_hash = hashlib.sha256(("zt-page-share:" + raw).encode()).hexdigest()
+        eng.db.execute("UPDATE pages SET share_token_hash=? WHERE id=? AND owner=?", (token_hash, pid, user))
+        return {"ok": True, "token": raw, "url_path": f"/api/pages/shared/{raw}"}
+
+    @app.delete("/api/pages/{pid}/share", dependencies=[api])
+    def pages_unshare(request: Request, pid: str) -> dict:
+        user = current_user(request)
+        eng.db.execute("UPDATE pages SET share_token_hash='' WHERE id=? AND owner=?", (pid, user))
+        return {"ok": True}
+
+    @app.get("/api/pages/shared/{token}")
+    def pages_shared(token: str) -> dict:
+        token_hash = hashlib.sha256(("zt-page-share:" + (token or "")).encode()).hexdigest()
+        row = eng.db.one("SELECT id,title,content,content_type,updated_at FROM pages WHERE share_token_hash=?", (token_hash,))
+        if not row or not (row.get("share_token_hash") or ""):
+            raise HTTPException(404, "Shared page not found.")
+        return {"id": row["id"], "title": row["title"], "content": row["content"],
+                "content_type": row["content_type"], "updated_at": row["updated_at"], "shared": True}
+
+    @app.get("/api/pages/{pid}/print", dependencies=[api])
+    def pages_print(request: Request, pid: str) -> Response:
+        user = current_user(request)
+        row = eng.db.one("SELECT title,content,content_type FROM pages WHERE id=? AND owner=?", (pid, user))
+        if not row:
+            raise HTTPException(404, "No such page.")
+        title_html = escape(str(row.get("title") or "Page"))
+        body_html = escape(str(row.get("content") or "")).replace("\n", "<br>")
+        html = ("<!doctype html><html><head><meta charset='utf-8'>"
+                f"<title>{title_html}</title><style>body{{font-family:system-ui,sans-serif;margin:40px;color:#111}}"
+                "h1{font-size:22px}@media print{body{margin:16px}}</style></head>"
+                f"<body><h1>{title_html}</h1><div>{body_html}</div></body></html>")
+        return HTMLResponse(html, headers={"Cache-Control": "private, no-store"})
+
     @app.get("/api/library", dependencies=[api])
     def library_list(request: Request, bot_id: str | None = None) -> dict:
         user = current_user(request)
@@ -6333,6 +6387,104 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         rows = eng.db.query("SELECT * FROM meetings WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
                             (user, status) if status != "all" else (user,))
         return {"meetings": rows}
+
+    # ------------------------------------------------------------- bulk imports (ATS / CRM / helpdesk sync)
+    # Authenticated account-scoped imports used by external systems (and by
+    # Bots) to land records in the same deduplicated review queues the tools
+    # use. Duplicates are reported per row, never silently merged.
+    @app.post("/api/import/candidates", dependencies=[api])
+    def import_candidates(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        rows_in = body.get("candidates") if isinstance(body.get("candidates"), list) else [body]
+        created, skipped = [], []
+        ts = time.time()
+        for item in rows_in[:500]:
+            if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+                skipped.append({"item": str(item)[:120], "reason": "name is required"})
+                continue
+            email = str(item.get("email") or "").strip().lower()[:254]
+            profile = str(item.get("profile_url") or "").strip()[:2048]
+            dup = None
+            if email:
+                dup = eng.db.one("SELECT id FROM candidates WHERE owner=? AND lower(email)=lower(?)", (user, email))
+            if not dup and profile:
+                dup = eng.db.one("SELECT id FROM candidates WHERE owner=? AND lower(profile_url)=lower(?)", (user, profile))
+            if dup:
+                skipped.append({"id": dup["id"], "reason": "duplicate"})
+                continue
+            cid = new_id(16)
+            try:
+                eng.db.insert("candidates", {"id": cid, "owner": user, "bot_id": str(item.get("bot_id") or "")[:40],
+                                             "name": str(item["name"]).strip()[:180], "email": email,
+                                             "profile_url": profile, "source_url": str(item.get("source_url") or "")[:2048],
+                                             "evidence": str(item.get("evidence") or "")[:4000],
+                                             "fit_score": max(0, min(100, int(item.get("fit_score") or 0))),
+                                             "status": "review", "contacted_at": 0, "outcome": "",
+                                             "created_at": ts, "updated_at": ts})
+                created.append(cid)
+            except Exception:
+                skipped.append({"name": str(item.get("name"))[:120], "reason": "insert failed (possible duplicate)"})
+        return {"created": created, "skipped": skipped}
+
+    @app.post("/api/import/leads", dependencies=[api])
+    def import_leads(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        rows_in = body.get("leads") if isinstance(body.get("leads"), list) else [body]
+        created, skipped = [], []
+        ts = time.time()
+        for item in rows_in[:500]:
+            if not isinstance(item, dict):
+                skipped.append({"item": str(item)[:120], "reason": "object required"})
+                continue
+            email = str(item.get("email") or "").strip().lower()[:254]
+            if email:
+                dup = eng.db.one("SELECT id FROM sales_leads WHERE owner=? AND lower(email)=lower(?)", (user, email))
+                if dup:
+                    skipped.append({"id": dup["id"], "reason": "duplicate email"})
+                    continue
+            lid = new_id(16)
+            eng.db.insert("sales_leads", {"id": lid, "owner": user, "bot_id": str(item.get("bot_id") or "")[:40],
+                                          "contact_name": str(item.get("contact_name") or item.get("name") or "")[:180],
+                                          "email": email, "company": str(item.get("company") or "")[:180],
+                                          "source_url": str(item.get("source_url") or "")[:2048],
+                                          "signal": str(item.get("signal") or "")[:500],
+                                          "evidence": str(item.get("evidence") or "")[:4000],
+                                          "score": max(0, min(100, int(item.get("score") or 0))),
+                                          "status": "review", "draft_id": "", "outcome": "",
+                                          "created_at": ts, "updated_at": ts})
+            created.append(lid)
+        return {"created": created, "skipped": skipped}
+
+    @app.post("/api/import/support-cases", dependencies=[api])
+    def import_support_cases(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        rows_in = body.get("cases") if isinstance(body.get("cases"), list) else [body]
+        created, skipped = [], []
+        ts = time.time()
+        for item in rows_in[:500]:
+            if not isinstance(item, dict) or not str(item.get("title") or item.get("ticket_id") or "").strip():
+                skipped.append({"item": str(item)[:120], "reason": "title or ticket_id is required"})
+                continue
+            provider = str(item.get("provider") or "manual")[:80]
+            ticket = str(item.get("ticket_id") or "")[:160]
+            if ticket:
+                dup = eng.db.one("SELECT id FROM support_cases WHERE owner=? AND lower(provider)=lower(?) AND lower(ticket_id)=lower(?)",
+                                 (user, provider, ticket))
+                if dup:
+                    skipped.append({"id": dup["id"], "reason": "duplicate ticket"})
+                    continue
+            cid = new_id(16)
+            eng.db.insert("support_cases", {"id": cid, "owner": user, "bot_id": str(item.get("bot_id") or "")[:40],
+                                            "provider": provider, "ticket_id": ticket,
+                                            "title": str(item.get("title") or "")[:300],
+                                            "issue": str(item.get("issue") or "")[:4000],
+                                            "evidence": str(item.get("evidence") or "")[:4000],
+                                            "draft_response": str(item.get("draft_response") or "")[:8000],
+                                            "status": "review", "resolution": "",
+                                            "knowledge_url": str(item.get("knowledge_url") or "")[:2048],
+                                            "created_at": ts, "updated_at": ts})
+            created.append(cid)
+        return {"created": created, "skipped": skipped}
 
 
     # ============================================================================

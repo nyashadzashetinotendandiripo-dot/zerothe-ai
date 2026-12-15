@@ -289,6 +289,7 @@ class Routines:
         return {"routine_id": rid, "ok": not missing, "missing": missing, "sources": states,
                 "approval_boundary": r.get("approval_boundary") or "ask_for_writes",
                 "no_data_policy": r.get("no_data_policy") or "report",
+                "needs_retest": int(r.get("needs_retest") or 0),
                 "stale_after_minutes": int(r.get("stale_after_minutes") or 0)}
 
     # -- execution ----------------------------------------------------------------
@@ -360,6 +361,17 @@ class Routines:
                                                 "thread_id": thread_id, "turn_id": turn_id})
         # Auto-pause heuristics: repeated failures or kill condition mentioned
         try:
+            blob = ((result or "") + "\n" + (error or "")).lower()
+            site_changed = any(x in blob for x in ("site changed", "page changed", "element not found", "selector not found", "site_changed"))
+            if site_changed and status != "ok":
+                self.db.update("routines", rid, {"needs_retest": 1})
+                self.engine.events.publish("routine_run", routine_id=rid, run_id=run_id, status="needs_retest")
+                bot2 = self.engine.bots.get(r["bot_id"])
+                if bot2:
+                    self.engine.notify("routine", bot2, thread_id, f"Routine needs a re-test: {r['name']}",
+                                       "The site or page this routine uses appears to have changed. Re-test the routine steps before the next scheduled run relies on them.", urgent=True)
+            elif status == "ok":
+                self.db.update("routines", rid, {"needs_retest": 0})
             if status == "error":
                 recent = self.db.query("SELECT status FROM routine_runs WHERE routine_id=? ORDER BY started_at DESC LIMIT 3", (rid,))
                 if len(recent) >= 3 and all(x.get("status") == "error" for x in recent):

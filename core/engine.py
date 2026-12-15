@@ -123,6 +123,7 @@ class Engine:
         s.add_job(self.messaging.nudge_stalled, "interval", minutes=15, id="_nudge", replace_existing=True)
         s.add_job(self.messaging.proactive_tick, "interval", minutes=10, id="_proactive", replace_existing=True)
         s.add_job(self.approvals.check_escalations, "interval", minutes=30, id="_appr_escalate", replace_existing=True)
+        s.add_job(self.approvals.expire_stale, "interval", minutes=30, id="_appr_expire", replace_existing=True)
         s.add_job(self._digest_tick, "interval", minutes=1, id="_digest", replace_existing=True)
         s.add_job(self.goals.tick, "interval", minutes=5, id="_goals", replace_existing=True)
         s.add_job(self._housekeeping, "cron", hour=3, minute=17, id="_housekeeping", replace_existing=True)

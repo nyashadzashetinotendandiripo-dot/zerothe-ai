@@ -116,6 +116,32 @@ class ApprovalManager:
             n += 1
         return n
 
+    def expire_stale(self) -> int:
+        """Expire pending approvals older than their timeout window.
+
+        Interactive approvals waiting on a live run expire inside _ask_user.
+        Approvals left pending without a waiter (service restart, API-created)
+        are swept here on the same schedule as escalations, with a notify so
+        the owner can re-ask instead of finding a silently dead request.
+        """
+        timeout_min = float(self.settings.get("approval.timeout_min", 1440))
+        routine_min = float(self.settings.get("approval.routine_timeout_min", 120))
+        n = 0
+        for r in self.db.query("SELECT * FROM approvals WHERE status='pending'"):
+            created = float(r.get("created_at") or 0)
+            window = routine_min if str(r.get("category") or "") == "routine" else timeout_min
+            if created and (now() - created) > window * 60:
+                self._finish(r["id"], "expired", "timeout", "Approval expired without a decision.")
+                n += 1
+                if self.engine:
+                    bot = self.engine.bots.get(r["bot_id"])
+                    if bot:
+                        self.engine.notify("approval", bot, r.get("thread_id"),
+                                           f"{bot['name']}: approval expired",
+                                           (r.get("summary") or "")[:140] + " — ask the Bot again if you still want this done.")
+                self.events.publish("approval", change="expired", approval=self.get(r["id"]))
+        return n
+
     # -- rules -----------------------------------------------------------------
     def _rule_match(self, bot_id: str, category: str, pattern: str) -> bool:
         rows = self.db.query("SELECT pattern FROM approval_rules WHERE bot_id=? AND category=?", (bot_id, category))

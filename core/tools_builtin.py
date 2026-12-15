@@ -2069,4 +2069,241 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         [], bot_network_proxy_set, risk=lambda a: Risk("access", "Change a Bot's network routing"),
         label=lambda a: "Set Bot network proxy")
 
+    # ------------------------------------------------------------- audio transcription
+    def audio_transcribe_file(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        fid = str(a.get("file_id") or "")
+        row = eng.db.one("SELECT * FROM files WHERE id=? AND owner=?", (fid, owner))
+        if not row:
+            return ToolResult("Audio file not found in this account. Use an uploaded recording from this account.", is_error=True)
+        try:
+            from pathlib import Path as _P
+            data = _P(row.get("path") or "").read_bytes()
+        except Exception as exc:
+            return ToolResult(f"Could not read the uploaded audio file: {exc}", is_error=True)
+        if not data:
+            return ToolResult("The audio file is empty.", is_error=True)
+        if len(data) > 25 * 1024 * 1024:
+            return ToolResult("Audio file exceeds the 25 MB transcription limit. Split it or use a shorter clip.", is_error=True)
+        try:
+            from . import voice as voice_core
+            from .providers import make_provider
+            pid = str(ctx.bot.get("profile") or "")
+            if not pid:
+                return ToolResult("This Bot has no provider set, so there is no STT endpoint to transcribe with. "
+                                  "Set a provider with speech-to-text in Settings > Providers.", is_error=True)
+            prov = make_provider(eng.settings, pid, ctx.bot.get("model") or "voice")
+            base = prov.profile.get("base_url") or "https://api.openai.com/v1"
+            kind = pid if pid in ("openai", "groq") else (getattr(prov, "kind", "") or "")
+            model = str(ctx.bot.get("model") or "")
+            stt = voice_core.pick_stt_model(kind, model if "whisper" in model.lower() else "")
+            text = voice_core.transcribe(base, prov.api_key, data, stt)
+        except Exception as exc:
+            return ToolResult(f"Transcription failed: {exc}", is_error=True)
+        text = (text or "").strip()
+        if not text:
+            return ToolResult("The transcriber returned no text. The recording may be silent or unsupported.", is_error=True)
+        # Persist the transcript as an owned file so meetings/notes can link it.
+        from pathlib import Path as _P
+        import hashlib as _hl
+        digest = _hl.sha256(text.encode()).hexdigest()
+        existing = eng.db.one("SELECT id FROM files WHERE owner=? AND sha256=?", (owner, digest))
+        if existing:
+            tid = existing["id"]
+        else:
+            import uuid as _uuid
+            tid = "tr-" + _uuid.uuid4().hex[:14]
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(row.get("name") or "audio")).strip("-._")[:60] or "audio"
+            tpath = _P(row.get("path") or "").parent / f"{tid}-transcript.txt"
+            try:
+                tpath.write_text(text, encoding="utf-8")
+            except Exception as exc:
+                return ToolResult(f"Transcribed but could not save the transcript file: {exc}", is_error=True)
+            eng.db.insert("files", {"id": tid, "owner": owner, "name": safe + ".transcript.txt", "path": str(tpath),
+                                    "size": len(text.encode()), "mime": "text/plain", "created_at": now(),
+                                    "sha256": digest, "kind": "text", "status": "stored", "preview": text[:4000],
+                                    "source": "transcription", "updated_at": now()})
+        return ToolResult(f"Transcribed {row.get('name') or fid} ({len(data) / 1024:.0f} KB) via the Bot's STT provider. "
+                          f"Transcript saved as file {tid}:\n\n{text[:8000]}")
+
+    add("audio_transcribe_file", "Transcribe an uploaded audio/video recording owned by this account using the Bot's "
+        "configured speech-to-text provider, and save the transcript as a new owned text file that meetings and "
+        "notes can link. Fails clearly when the Bot has no STT-capable provider.",
+        {"file_id": s("Uploaded audio file ID")}, ["file_id"], audio_transcribe_file,
+        risk=lambda a: Risk("write", "Transcribe an uploaded recording and save the transcript"),
+        label=lambda a: "Transcribe recording")
+
+    # ------------------------------------------------------------- expense extraction
+    def expense_extract_from_file(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        fid = str(a.get("file_id") or "")
+        row = eng.db.one("SELECT * FROM files WHERE id=? AND owner=?", (fid, owner))
+        if not row:
+            return ToolResult("Receipt file not found in this account.", is_error=True)
+        text = str(row.get("preview") or "")
+        if not text.strip():
+            try:
+                from pathlib import Path as _P
+                text = _P(row.get("path") or "").read_text(encoding="utf-8", errors="ignore")[:20000]
+            except Exception:
+                text = ""
+        if not text.strip():
+            return ToolResult("Could not read text from that file. Upload a clearer receipt image/PDF first; "
+                              "extraction needs readable text.", is_error=True)
+        amount = None
+        for pat in (r"(?:total|amount(?:\s+due)?|balance\s+due)\D{0,20}[$£€]\s*([\d,]+\.\d{2})",
+                    r"(?:total|amount)\D{0,20}([\d,]+\.\d{2})",
+                    r"[$£€]\s*([\d,]+\.\d{2})"):
+            m = re.search(pat, text, re.I)
+            if m:
+                try:
+                    amount = float(m.group(1).replace(",", ""))
+                    break
+                except ValueError:
+                    continue
+        if amount is None:
+            return ToolResult("No total amount found in the receipt text. Read the receipt and create the expense "
+                              "with expense_draft, quoting the exact total.", is_error=True)
+        date_m = re.search(r"(20\d{2})[-/](\d{1,2})[-/](\d{1,2})", text)
+        expense_date = f"{date_m.group(1)}-{int(date_m.group(2)):02d}-{int(date_m.group(3)):02d}" if date_m else ""
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        merchant = str(a.get("merchant") or (lines[0][:160] if lines else ""))
+        currency_m = re.search(r"\b(USD|EUR|GBP|JPY|CAD|AUD|CHF|INR|ZAR|NGN|KES)\b", text, re.I)
+        currency = str(a.get("currency") or (currency_m.group(1).upper() if currency_m else "USD")).upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            currency = "USD"
+        category = short(a.get("category") or "Uncategorized", 80)
+        eid = new_id(16)
+        eng.db.insert("expenses", {"id": eid, "owner": owner, "category": category, "amount": amount,
+                                   "description": short(a.get("description") or "Extracted from receipt text", 1000),
+                                   "merchant": merchant, "currency": currency, "expense_date": expense_date[:32],
+                                   "receipt_file_id": fid, "status": "review", "created_at": now()})
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "expense_extracted", "target": eid,
+                                      "details": json.dumps({"amount": amount, "currency": currency, "merchant": merchant, "receipt": fid}), "created_at": now()})
+        return ToolResult(f"Extracted expense {eid}: {merchant or 'unknown merchant'}, {currency} {amount:.2f}"
+                          + (f" on {expense_date}" if expense_date else " (date not found — verify it)")
+                          + f". Category: {category}. Status: review. Verify the fields in Usage before treating it as final; nothing was submitted to an accounting provider.")
+
+    add("expense_extract_from_file", "Extract merchant, date, currency and total from an owned receipt file's text "
+        "and create a reviewable expense draft. The draft stays in review until a human verifies the fields.",
+        {"file_id": s("Uploaded receipt file ID"), "category": s("Expense category"), "merchant": s("Merchant override"),
+         "currency": s("Currency override"), "description": s("Purpose note")}, ["file_id"],
+        expense_extract_from_file, risk=lambda a: Risk("write", "Extract a receipt into an expense draft"),
+        label=lambda a: "Extract expense from receipt")
+
+    # ------------------------------------------------------------- purchase checkout / travel recovery
+    def purchase_checkout_attempt(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, pid = str(ctx.bot.get("owner") or ""), str(a["purchase_id"])
+        row = eng.db.one("SELECT * FROM purchases WHERE id=? AND owner=?", (pid, owner))
+        if not row:
+            return ToolResult("Purchase review record not found in this account.", is_error=True)
+        if row["status"] not in ("review", "awaiting_approval"):
+            return ToolResult(f"This purchase is {row['status']}; checkout can only start from review or awaiting-approval. "
+                              "Use purchase_review_update to record the outcome first.", is_error=True)
+        approval_id = short(a.get("approval_id", ""), 120)
+        if row["status"] == "awaiting_approval" and not approval_id:
+            return ToolResult("This purchase is awaiting approval. Pass the user's approval ID to attempt checkout.", is_error=True)
+        if a.get("confirmed") is not True:
+            return ToolResult("Checkout needs explicit confirmation. Ask the user to approve placing this order, "
+                              "then call again with confirmed=true and the approval ID.", is_error=True)
+        eng.db.execute("UPDATE purchases SET status='awaiting_approval',outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
+                       ((f"Checkout attempt requested by Bot {ctx.bot.get('name')} via browser; approval {approval_id or 'recorded'}."
+                         + (f" Notes: {short(a.get('notes', ''), 400)}" if a.get("notes") else "")), now(), pid, owner))
+        return ToolResult(f"Checkout for purchase {pid} ({row.get('seller')}, {row.get('currency')} {row.get('total')}) is "
+                          f"now awaiting completion in the browser. Use the browser tools at {row.get('source_url')} to complete "
+                          "cart/checkout yourself, then record the seller-confirmed order ID via purchase_review_update "
+                          "status=placed. Do not claim it is placed until the seller confirms.")
+
+    add("purchase_checkout_attempt", "Begin browser checkout for a reviewed purchase after explicit user confirmation. "
+        "Moves the record to awaiting-approval/completion and instructs the browser flow; only a seller-confirmed "
+        "order ID recorded afterwards marks it placed.",
+        {"purchase_id": s("Purchase review ID"), "confirmed": {"type": "boolean", "description": "True only after the user explicitly approved placing the order"},
+         "approval_id": s("User approval ID if already granted"), "notes": s("Cart/checkout notes")},
+        ["purchase_id"], purchase_checkout_attempt,
+        risk=lambda a: Risk("purchase", f"Attempt checkout for purchase {a.get('purchase_id')}", {"confirmed": bool(a.get("confirmed"))}),
+        label=lambda a: f"Checkout: {a.get('purchase_id', '')}")
+
+    def travel_booking_recover(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, pid = str(ctx.bot.get("owner") or ""), str(a["plan_id"])
+        row = eng.db.one("SELECT * FROM travel_plans WHERE id=? AND owner=?", (pid, owner))
+        if not row:
+            return ToolResult("Travel plan not found in this account.", is_error=True)
+        if row["status"] not in ("failed", "expired", "awaiting_approval"):
+            return ToolResult(f"This plan is {row['status']}; recovery applies to failed, expired or awaiting-approval plans.", is_error=True)
+        note = short(a.get("recovery_note") or "Booking attempt failed/expired; re-check availability at the source before any new booking.", 800)
+        eng.db.execute("UPDATE travel_plans SET status='review',outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
+                       (note + f" Previous status was {row['status']}.", now(), pid, owner))
+        return ToolResult(f"Travel plan {pid} moved back to review for recovery. Re-open {row.get('source_url')} with the browser, "
+                          "re-check price/availability, then record the new outcome with travel_plan_review_update. No new booking was made.")
+
+    add("travel_booking_recover", "Recover a failed, expired or stuck travel plan by returning it to review with a "
+        "recovery note, so availability can be re-checked at the source before any new booking attempt.",
+        {"plan_id": s("Travel plan ID"), "recovery_note": s("What went wrong / what to re-check")},
+        ["plan_id"], travel_booking_recover,
+        risk=lambda a: Risk("write", f"Recover travel plan {a.get('plan_id')}"),
+        label=lambda a: f"Recover booking: {a.get('plan_id', '')}")
+
+    # ------------------------------------------------------------- paid-media provider sync
+    def _paid_media_sync(ctx: ToolContext, a: dict, provider: str) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        if provider == "meta":
+            token = secrets.get_secret(f"paid-media:meta:{owner}") or secrets.get_secret("paid-media:meta") or ""
+            ad_account = str(a.get("account_id") or "").strip()
+            if not token or not ad_account:
+                return ToolResult("Meta Ads sync is not configured. Store a Meta access token as secret "
+                                  "'paid-media:meta' (Host Vault) and pass the ad account ID (act_...). "
+                                  "Until then, record metrics manually with paid_media_metrics_save.", is_error=True)
+            import httpx
+            try:
+                resp = httpx.get(f"https://graph.facebook.com/v21.0/{ad_account}/insights",
+                                 params={"access_token": token, "fields": "campaign_name,spend,impressions,clicks,actions,inline_link_clicks", "level": "campaign"},
+                                 timeout=30)
+                resp.raise_for_status()
+                rows = (resp.json() or {}).get("data") or []
+            except Exception as exc:
+                return ToolResult(f"Meta Ads sync failed: {exc}", is_error=True)
+            saved = 0
+            for r in rows[:50]:
+                if not isinstance(r, dict):
+                    continue
+                spend = float(r.get("spend") or 0)
+                conversions = 0
+                for act in (r.get("actions") or []):
+                    if isinstance(act, dict) and act.get("action_type") in ("purchase", "lead", "complete_registration"):
+                        conversions += int(float(act.get("value") or 0))
+                mid = new_id(16)
+                eng.db.insert("paid_media_metrics", {"id": mid, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
+                                                     "channel": str(r.get("campaign_name") or "Meta")[:160],
+                                                     "period": "meta insights pull " + now_iso(), "spend": spend, "currency": "USD",
+                                                     "cpa": (spend / conversions if conversions else 0), "conversions": conversions,
+                                                     "roas": 0, "source_url": "https://business.facebook.com/adsmanager",
+                                                     "evidence": json.dumps(r, ensure_ascii=False)[:2000], "created_at": now(), "updated_at": now()})
+                saved += 1
+            return ToolResult(f"Meta Ads sync saved {saved} campaign metric snapshot(s) for account {ad_account}. "
+                              "ROAS needs revenue data from your store/CRM; spend and conversions above are provider-reported.")
+        token = secrets.get_secret(f"paid-media:google:{owner}") or secrets.get_secret("paid-media:google") or ""
+        customer = str(a.get("account_id") or "").strip()
+        if not token or not customer:
+            return ToolResult("Google Ads sync is not configured. Store a Google Ads developer/access token as secret "
+                              "'paid-media:google' (Host Vault) and pass the customer ID. Until then, record metrics "
+                              "manually with paid_media_metrics_save.", is_error=True)
+        return ToolResult("Google Ads API sync needs an OAuth developer token and MCC credentials beyond a bare token; "
+                          "configure the connector with OAuth and retry, or record metrics manually with paid_media_metrics_save.", is_error=True)
+
+    def now_iso() -> str:
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    add("paid_media_sync_meta", "Pull provider-reported campaign metrics from Meta Ads insights for an ad account and "
+        "save them as channel snapshots. Requires a Meta token stored as secret 'paid-media:meta' and the account ID.",
+        {"account_id": s("Meta ad account ID (act_...)")}, ["account_id"],
+        lambda ctx, a: _paid_media_sync(ctx, a, "meta"),
+        risk=lambda a: Risk("download", "Pull Meta Ads metrics into review snapshots"),
+        label=lambda a: "Sync Meta Ads metrics")
+    add("paid_media_sync_google", "Check Google Ads connectivity for a customer ID. Full Google Ads reporting needs "
+        "OAuth developer-token setup; this reports configuration status honestly instead of inventing metrics.",
+        {"account_id": s("Google Ads customer ID")}, ["account_id"],
+        lambda ctx, a: _paid_media_sync(ctx, a, "google"), read_only=True,
+        label=lambda a: "Check Google Ads sync")
+
     return T
