@@ -54,7 +54,7 @@ from core.triggers import TriggerError
 
 from .system_router import register as register_system_routes
 
-SECRET_PREFIXES = ("provider:", "plugin:", "mcp:", "ntfy:")
+SECRET_PREFIXES = ("provider:", "plugin:", "mcp:", "ntfy:", "agentmail:", "paid-media:", "wallet:", "google-ads:", "meta:", "card:")
 SPACE_BLOCK_TYPES = {"buttons", "form", "table", "chart", "steps", "stats", "calculator", "cards", "purchase", "shipment", "travel"}
 
 
@@ -2657,6 +2657,106 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             raise HTTPException(404, "No such trigger.")
         eng.triggers.delete(tid)
         return {"ok": True}
+
+    # ------------------------------------------------- Google Ads / Meta connect (OAuth consent flows)
+    @app.get("/api/google-ads/connect", dependencies=[api])
+    def google_ads_connect(request: Request) -> RedirectResponse:
+        require_admin(request)
+        cid = str(eng.settings.get("auth.google_client_id", "") or "")
+        if not cid:
+            raise HTTPException(400, "Set auth.google_client_id first (Google OAuth client).")
+        nonce = os.urandom(16).hex()
+        eng.settings.set("google_ads.oauth_state", nonce)
+        redirect_uri = _pub_origin(request) + "/api/google-ads/callback"
+        q = urlencode({
+            "client_id": cid, "redirect_uri": redirect_uri, "response_type": "code",
+            "scope": "https://www.googleapis.com/auth/adwords",
+            "access_type": "offline", "prompt": "consent", "state": nonce,
+        })
+        return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{q}")
+
+    @app.get("/api/google-ads/callback", response_class=HTMLResponse)
+    def google_ads_callback(request: Request, code: str = "", state: str = "", error: str = "") -> str:
+        if error or not code:
+            return "<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>Google Ads connection failed</h2><p>" + escape(str(error or "No code returned.")) + "</p></body>"
+        expected = str(eng.settings.get("google_ads.oauth_state", "") or "")
+        if not expected or not hmac.compare_digest(str(state or ""), expected):
+            return "<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>Google Ads connection failed</h2><p>Invalid or expired state. Start again from ZerotheBot settings.</p></body>"
+        cid = str(eng.settings.get("auth.google_client_id", "") or "")
+        csec = str(eng.settings.get("auth.google_client_secret", "") or "")
+        try:
+            resp = httpx.post("https://oauth2.googleapis.com/token", data={
+                "grant_type": "authorization_code", "code": code,
+                "client_id": cid, "client_secret": csec,
+                "redirect_uri": _pub_origin(request) + "/api/google-ads/callback",
+            }, timeout=30)
+            resp.raise_for_status()
+            data = resp.json() or {}
+        except Exception as exc:
+            return "<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>Google Ads connection failed</h2><p>" + escape(str(exc)[:300]) + "</p></body>"
+        refresh = str(data.get("refresh_token") or "")
+        if not refresh:
+            return "<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>No refresh token returned</h2><p>Revoke the app in your Google account and try the connect link again with prompt=consent.</p></body>"
+        secrets.set_secret("paid-media:google:refresh_token", refresh)
+        eng.settings.set("google_ads.oauth_state", "")
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": "", "action": "google_ads_connected", "target": "google-ads",
+                                     "details": "{}", "ip": "", "created_at": time.time()})
+        return ("<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>Google Ads connected ✓</h2>"
+                "<p>Refresh token stored in the encrypted vault. Add your developer token as secret "
+                "<b>paid-media:google:developer_token</b> in Settings > Secrets, then your Bots can sync Google Ads metrics.</p></body>")
+
+    @app.get("/api/meta/connect", dependencies=[api])
+    def meta_connect(request: Request, app_id: str = "", app_secret: str = "") -> RedirectResponse:
+        require_admin(request)
+        app_id = str(app_id or "").strip()
+        if not app_id.isdigit():
+            raise HTTPException(400, "Pass ?app_id=<numeric Facebook App ID> (and optionally &app_secret=... stored in vault).")
+        if app_secret:
+            secrets.set_secret("paid-media:meta:app_secret", str(app_secret)[:500])
+        eng.settings.set("meta.app_id", app_id)
+        nonce = os.urandom(16).hex()
+        eng.settings.set("meta.oauth_state", nonce)
+        redirect_uri = _pub_origin(request) + "/api/meta/callback"
+        q = urlencode({
+            "client_id": app_id, "redirect_uri": redirect_uri, "state": nonce,
+            "scope": "ads_read,ads_management,business_management", "response_type": "code",
+        })
+        return RedirectResponse(f"https://www.facebook.com/v21.0/dialog/oauth?{q}")
+
+    @app.get("/api/meta/callback", response_class=HTMLResponse)
+    def meta_callback(request: Request, code: str = "", state: str = "", error: str = "") -> str:
+        fail = lambda msg: ("<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'>"
+                            f"<h2>Meta connection failed</h2><p>{escape(str(msg)[:300])}</p></body>")
+        if error or not code:
+            return fail(error or "No code returned.")
+        expected = str(eng.settings.get("meta.oauth_state", "") or "")
+        if not expected or not hmac.compare_digest(str(state or ""), expected):
+            return fail("Invalid or expired state. Start again from ZerotheBot settings.")
+        app_id = str(eng.settings.get("meta.app_id", "") or "")
+        app_secret = secrets.get_secret("paid-media:meta:app_secret") or ""
+        redirect_uri = _pub_origin(request) + "/api/meta/callback"
+        if not app_id or not app_secret:
+            return fail("Meta app ID/secret are not stored. Start again with ?app_id=...&app_secret=... on the connect link.")
+        try:
+            r1 = httpx.get("https://graph.facebook.com/v21.0/oauth/access_token",
+                           params={"client_id": app_id, "redirect_uri": redirect_uri, "client_secret": app_secret, "code": code}, timeout=30)
+            r1.raise_for_status()
+            short_token = (r1.json() or {}).get("access_token") or ""
+            if not short_token:
+                return fail("Meta returned no access token.")
+            r2 = httpx.get("https://graph.facebook.com/v21.0/oauth/access_token",
+                           params={"grant_type": "fb_exchange_token", "client_id": app_id,
+                                   "client_secret": app_secret, "fb_exchange_token": short_token}, timeout=30)
+            r2.raise_for_status()
+            long_token = (r2.json() or {}).get("access_token") or short_token
+        except Exception as exc:
+            return fail(exc)
+        secrets.set_secret("paid-media:meta", long_token)
+        eng.settings.set("meta.oauth_state", "")
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": "", "action": "meta_connected", "target": "meta-ads",
+                                     "details": "{}", "ip": "", "created_at": time.time()})
+        return ("<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'><h2>Meta Ads connected ✓</h2>"
+                "<p>Long-lived token stored in the encrypted vault. Tell your Bot your ad account ID (act_...) to sync metrics.</p></body>")
 
     @app.post("/api/paynow/result")
     async def paynow_result(request: Request) -> dict:
