@@ -2658,6 +2658,25 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         eng.triggers.delete(tid)
         return {"ok": True}
 
+    @app.post("/api/paynow/result")
+    async def paynow_result(request: Request) -> dict:
+        """PayNow server-to-server result callback (form POST). Audited only;
+        payment truth is always re-checked via the plugin's poll endpoint."""
+        try:
+            form = await request.form()
+            data = {str(k): str(v)[:500] for k, v in form.items()}
+        except Exception:
+            data = {}
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": "", "action": "paynow_result_callback",
+                                     "target": str(data.get("reference") or "")[:240],
+                                     "details": json.dumps(data, ensure_ascii=False)[:2000], "ip": "", "created_at": time.time()})
+        return {"ok": True}
+
+    @app.get("/api/paynow/return")
+    def paynow_return() -> HTMLResponse:
+        return HTMLResponse("<body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'>"
+                            "<h2>Payment complete</h2><p>Return to ZerotheBot — your Bot can confirm the payment status.</p></body>")
+
     @app.get("/api/hooks/{token}")
     def hooks_crc(token: str, request: Request) -> dict:
         """X webhook CRC challenge (GET) for x-provider triggers."""

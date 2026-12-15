@@ -3,7 +3,7 @@
 Uses PayNow's classic remote-method integration API:
   POST https://www.paynow.co.zw/interface/remotemethod
   params id, reference, amount, additionalinfo, returnurl, resulturl, authToken
-  authToken = UPPERCASE(SHA512(resulturl+returnurl+id+reference+amount+additionalinfo+key))
+  authToken = UPPERCASE(SHA512(id+reference+amount+additionalinfo+returnurl+resulturl+key))
 Response is a query string containing pollurl + browserurl. Polling the
 pollurl tells you Paid / Delivered / Awaiting Delivery / Created status.
 Merchant account + Integration ID/Key come from paynow.co.zw (no monthly
@@ -48,7 +48,7 @@ def payment_initiate(ctx, args, api):
     return_url = str(api.config("return_url") or args.get("return_url") or "").strip()
     if not result_url or not return_url:
         raise RuntimeError("PayNow needs Return URL and Result URL (set them in this plugin's fields or pass them in).")
-    token = _hash([result_url, return_url, iid, reference, amount, info], key)
+    token = _hash([iid, reference, amount, info, return_url, result_url], key)
     form = urllib.parse.urlencode({
         "id": iid, "reference": reference, "amount": amount, "additionalinfo": info,
         "returnurl": return_url, "resulturl": result_url, "authToken": token,
