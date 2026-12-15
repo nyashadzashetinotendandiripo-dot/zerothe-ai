@@ -1,0 +1,16 @@
+{
+  "id": "metabase",
+  "name": "Metabase (open-source BI)",
+  "version": "1.0.0",
+  "description": "Dashboards and saved questions from a self-hosted Metabase — the free/open-source alternative to Power BI. Read-only.",
+  "help": "Self-host Metabase free (Docker image metabase/metabase, free software) or use Metabase Cloud. Create an API key (Settings > Admin > API Keys in Metabase; EE) or a service account password, paste the instance URL + key below. Read-only: lists dashboards/questions and runs saved questions.",
+  "entry": "plugin.py",
+  "setup_url": "https://www.metabase.com/start/oss",
+  "setup_label": "Get Metabase (open source)",
+  "fields": [
+    {"key": "base_url", "label": "Metabase URL (e.g. https://metabase.example.com)", "secret": false, "required": true},
+    {"key": "api_key", "label": "API key (or leave blank to use username/password fields)", "secret": true, "required": false},
+    {"key": "username", "label": "Service account email (password login only)", "secret": false, "required": false},
+    {"key": "password", "label": "Service account password", "secret": true, "required": false}
+  ]
+}

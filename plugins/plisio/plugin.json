@@ -1,0 +1,13 @@
+{
+  "id": "plisio",
+  "name": "Plisio (crypto payments)",
+  "version": "1.0.0",
+  "description": "Accept 100+ cryptocurrencies with no monthly fee and no prepaid balance — payouts go straight to your wallet. Create invoices and check their status.",
+  "help": "Free signup at plisio.net (individuals welcome, no company needed). Copy your API key from the merchant dashboard > API Keys and paste it below. Plisio takes a small % of each completed payment; funds settle to your own wallet after confirmations. No balance top-up required to get payout keys.",
+  "entry": "plugin.py",
+  "setup_url": "https://plisio.net/register",
+  "setup_label": "Plisio signup",
+  "fields": [
+    {"key": "api_key", "label": "API key", "secret": true, "required": true}
+  ]
+}

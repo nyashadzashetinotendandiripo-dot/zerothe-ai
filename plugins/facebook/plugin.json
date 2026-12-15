@@ -1,0 +1,14 @@
+{
+  "id": "facebook",
+  "name": "Facebook Page",
+  "version": "1.0.0",
+  "description": "Your Facebook Page: read posts and comments, publish posts and reply to comments. Posting asks approval first.",
+  "help": "Create a Facebook app (developers.facebook.com), add your Page, and generate a long-lived Page access token (permissions: pages_read_engagement, pages_manage_posts, pages_read_user_content). For your own Page, standard tokens work without business verification; publishing to other pages needs app review. Paste Page ID + Page Access Token below.",
+  "entry": "plugin.py",
+  "setup_url": "https://developers.facebook.com/apps/",
+  "setup_label": "Facebook app dashboard",
+  "fields": [
+    {"key": "page_id", "label": "Facebook Page ID", "secret": false, "required": true},
+    {"key": "page_access_token", "label": "Page Access Token (long-lived)", "secret": true, "required": true}
+  ]
+}

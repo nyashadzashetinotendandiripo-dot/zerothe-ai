@@ -169,6 +169,12 @@ CREATE INDEX IF NOT EXISTS idx_spaces_owner_pin ON spaces(owner, pinned, updated
 CREATE TABLE IF NOT EXISTS push_tokens(
   token TEXT PRIMARY KEY, owner TEXT, platform TEXT DEFAULT 'android', created_at REAL, updated_at REAL
 );
+CREATE TABLE IF NOT EXISTS wallet_payments(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', asset TEXT DEFAULT 'USDT', network TEXT DEFAULT '',
+  address TEXT DEFAULT '', expected_amount REAL DEFAULT 0, reference TEXT DEFAULT '',
+  status TEXT DEFAULT 'awaiting', tx_hash TEXT DEFAULT '', created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_payments_owner_status ON wallet_payments(owner, status);
 CREATE TABLE IF NOT EXISTS community_templates(
   id TEXT PRIMARY KEY, owner TEXT, name TEXT, emoji TEXT DEFAULT '🤖', job TEXT DEFAULT '',
   instructions TEXT DEFAULT '', grants TEXT DEFAULT '[]', model TEXT DEFAULT '', profile TEXT DEFAULT '',

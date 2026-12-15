@@ -2909,4 +2909,136 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         {"query": s("Gmail query (default: is:unread newer_than:2d)"), "max_results": i("Max messages")},
         [], gmail_triage_now, read_only=True, label=lambda a: "Triage Gmail inbox")
 
+    # ------------------------------------------------------------- self-custody wallet payments (no gateway/business needed)
+    _USDT_TRON_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+    _USDT_BSC_CONTRACT = "0x55d398326f99059fF775485246999027B3197955"
+
+    def _wallet_addresses(owner: str) -> dict:
+        try:
+            raw = eng.settings.get(f"wallets.{owner}", {}) or {}
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def wallet_address_set(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        addr = str(a.get("address") or "").strip()
+        network = str(a.get("network") or "TRON").upper()
+        if network not in ("TRON", "BSC", "ETH"):
+            return ToolResult("network must be TRON, BSC or ETH.", is_error=True)
+        if len(addr) < 26:
+            return ToolResult("That does not look like a wallet address. Paste the full receive address.", is_error=True)
+        book = _wallet_addresses(owner)
+        book[network] = addr[:200]
+        eng.settings.set(f"wallets.{owner}", book)
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "wallet_address_set",
+                                     "target": network, "details": json.dumps({"address": addr[:60]}), "created_at": now()})
+        return ToolResult(f"Saved your {network} receive address (ending {addr[-6:]}). Bots can now create USDT payment expectations on it.")
+
+    add("wallet_address_set", "Save one of the owner's own crypto receive addresses (TRON/BSC/ETH) for direct USDT payments. "
+        "No gateway account or business registration involved; funds go straight to the owner's wallet.",
+        {"network": s("TRON | BSC | ETH"), "address": s("Wallet receive address")}, ["network", "address"],
+        wallet_address_set, risk=lambda a: Risk("write", "Save a crypto receive address"),
+        label=lambda a: f"Save wallet: {a.get('network', '')}")
+
+    def wallet_payment_create(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        try:
+            amount = float(a.get("amount") or 0)
+        except (TypeError, ValueError):
+            return ToolResult("amount must be a number.", is_error=True)
+        if amount <= 0:
+            return ToolResult("amount must be greater than zero.", is_error=True)
+        network = str(a.get("network") or "TRON").upper()
+        book = _wallet_addresses(owner)
+        address = str(a.get("address") or book.get(network) or "")
+        if not address:
+            return ToolResult(f"No {network} wallet address saved. Use wallet_address_set first (or pass address).", is_error=True)
+        pid = new_id(16)
+        reference = str(a.get("reference") or new_id(8)).strip()[:100]
+        eng.db.insert("wallet_payments", {"id": pid, "owner": owner, "asset": "USDT", "network": network,
+                                          "address": address, "expected_amount": amount, "reference": reference,
+                                          "status": "awaiting", "tx_hash": "", "created_at": now(), "updated_at": now()})
+        return ToolResult(f"USDT payment expectation {pid}: send exactly {amount} USDT on {network} to {address} "
+                          f"(ref {reference}). Then ask me to check with wallet_payment_check — I verify on-chain, no gateway involved.")
+
+    add("wallet_payment_create", "Create a direct-to-wallet USDT payment expectation (amount + saved address + reference) "
+        "for a payer to settle outside any gateway. Verified later on-chain with wallet_payment_check.",
+        {"amount": {"type": "number", "description": "USDT amount expected"}, "network": s("TRON | BSC | ETH (default TRON)"),
+         "address": s("Override receive address"), "reference": s("Payment reference")}, ["amount"],
+        wallet_payment_create, risk=lambda a: Risk("write", "Create a wallet payment expectation"),
+        label=lambda a: f"USDT payment: {a.get('amount', '')}")
+
+    def _check_tron_usdt(address: str, since_ts: float) -> list[dict]:
+        import httpx
+        headers = {"Accept": "application/json"}
+        tkey = secrets.get_secret("wallet:trongrid_key") or ""
+        if tkey:
+            headers["TRON-PRO-API-KEY"] = tkey
+        url = (f"https://api.trongrid.io/v2/accounts/{address}/transactions/trc20"
+               f"?limit=50&contract_address={_USDT_TRON_CONTRACT}&only_confirmed=true&order_by=block_timestamp,desc")
+        resp = httpx.get(url, headers=headers, timeout=30)
+        resp.raise_for_status()
+        out = []
+        for tx in (resp.json() or {}).get("data") or []:
+            try:
+                ts = float(tx.get("block_timestamp") or 0) / 1000
+                if ts < since_ts:
+                    continue
+                value = float(tx.get("value") or 0) / 1_000_000
+                out.append({"amount": value, "from": tx.get("from"), "tx": tx.get("transaction_id"), "ts": ts})
+            except Exception:
+                continue
+        return out
+
+    def _check_bsc_usdt(address: str, since_ts: float) -> list[dict]:
+        import httpx
+        key = secrets.get_secret("wallet:etherscan_key") or ""
+        if not key:
+            raise RuntimeError("BSC checks need a free Etherscan API key in secret 'wallet:etherscan_key' (or use TRON, which needs none).")
+        url = ("https://api.etherscan.io/v2/api?chainid=56&module=account&action=tokentx"
+               f"&contractaddress={_USDT_BSC_CONTRACT}&address={address}&startblock=0&endblock=99999999&sort=desc&apikey={key}")
+        resp = httpx.get(url, timeout=30)
+        resp.raise_for_status()
+        out = []
+        for tx in (resp.json() or {}).get("result") or []:
+            try:
+                ts = int(tx.get("timeStamp") or 0)
+                if ts < since_ts:
+                    continue
+                value = float(tx.get("value") or 0) / 1e18
+                out.append({"amount": value, "from": tx.get("from"), "tx": tx.get("hash"), "ts": ts})
+            except Exception:
+                continue
+        return out
+
+    def wallet_payment_check(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        pid = str(a["payment_id"])
+        row = eng.db.one("SELECT * FROM wallet_payments WHERE id=? AND owner=?", (pid, owner))
+        if not row:
+            return ToolResult("Wallet payment not found in this account.", is_error=True)
+        if row["status"] in ("paid", "overpaid"):
+            return ToolResult(f"Payment {pid} already verified {row['status']} (tx {row.get('tx_hash')}).")
+        try:
+            incoming = _check_tron_usdt(row["address"], float(row.get("created_at") or 0)) if row["network"] == "TRON" \
+                else _check_bsc_usdt(row["address"], float(row.get("created_at") or 0))
+        except Exception as exc:
+            return ToolResult(f"On-chain check failed: {exc}", is_error=True)
+        total = sum(float(x["amount"]) for x in incoming)
+        expected = float(row.get("expected_amount") or 0)
+        if incoming and total >= expected:
+            status = "paid" if total < expected * 1.02 else "overpaid"
+            eng.db.execute("UPDATE wallet_payments SET status=?,tx_hash=?,updated_at=? WHERE id=? AND owner=?",
+                           (status, str(incoming[0].get("tx") or "")[:200], now(), pid, owner))
+            eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "wallet_payment_verified",
+                                         "target": pid, "details": json.dumps({"status": status, "received": total, "expected": expected})[:1000], "created_at": now()})
+            return ToolResult(f"Verified on-chain: received {total} USDT (expected {expected}) on {row['network']}. Status: {status}. Tx: {incoming[0].get('tx')}.")
+        return ToolResult(f"Not yet paid on-chain: received {total} USDT so far, expected {expected} USDT on {row['network']} to {row['address']}.")
+
+    add("wallet_payment_check", "Verify a wallet payment on-chain (TRON USDT via TronGrid, BSC USDT via Etherscan). "
+        "Marks paid/overpaid only from confirmed incoming transfers at/after creation.",
+        {"payment_id": s("Wallet payment expectation ID")}, ["payment_id"], wallet_payment_check,
+        read_only=True, label=lambda a: f"Check wallet payment: {a.get('payment_id', '')}")
+
     return T

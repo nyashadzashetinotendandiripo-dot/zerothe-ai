@@ -1,32 +1,207 @@
 {
   "plugins": [
-    {"id": "open-meteo", "name": "Open-Meteo Weather", "description": "Free weather forecasts and place lookup. No API key needed.", "kind": "declarative", "source": "bundled:plugins/open-meteo"},
-    {"id": "hacker-news", "name": "Hacker News", "description": "Top stories and item lookup from the public Hacker News API.", "kind": "declarative", "source": "bundled:plugins/hacker-news"},
-    {"id": "whatsapp", "name": "WhatsApp Web", "description": "Read and send WhatsApp messages through the Bot's browser tab. Pair once by scanning the QR code.", "kind": "python", "source": "bundled:plugins/whatsapp"},
-    {"id": "example-python", "name": "Example Python plugin", "description": "A starting point for code plugins: shows register(api), tools and risk levels.", "kind": "python", "source": "bundled:plugins/example-python"},
-    {"id": "asana", "name": "Asana", "description": "Tasks: my tasks, details, create and complete. Needs a Personal Access Token.", "kind": "declarative", "source": "bundled:plugins/asana"},
-    {"id": "hubspot", "name": "HubSpot", "description": "CRM contacts, companies and deals. Needs a Service Key (or private app token).", "kind": "declarative", "source": "bundled:plugins/hubspot"},
-    {"id": "x", "name": "X (Twitter)", "description": "Read profiles and posts, search, and post. Needs a Bearer Token; reads need a paid tier.", "kind": "declarative", "source": "bundled:plugins/x"},
-    {"id": "chrome-local", "name": "Google Chrome (this PC)", "description": "Search the Chrome bookmarks and history on this PC. No key needed.", "kind": "python", "source": "bundled:plugins/chrome-local"},
-    {"id": "zoom", "name": "Zoom", "description": "Meetings and recordings via Server-to-Server OAuth. No sign-in dance.", "kind": "python", "source": "bundled:plugins/zoom"},
-    {"id": "salesforce", "name": "Salesforce", "description": "SOQL queries plus read/create/update records. No sign-in dance.", "kind": "python", "source": "bundled:plugins/salesforce"},
-    {"id": "quickbooks", "name": "QuickBooks Online", "description": "Customers, invoices and queries. Paste a refresh token once; it renews itself.", "kind": "python", "source": "bundled:plugins/quickbooks"},
-    {"id": "xero", "name": "Xero", "description": "Contacts, invoices and accounts. Paste a refresh token once; rotation is automatic.", "kind": "python", "source": "bundled:plugins/xero"},
-    {"id": "sage", "name": "Sage Accounting", "description": "Contacts, sales invoices, ledgers and tax rates. Paste a refresh token once.", "kind": "python", "source": "bundled:plugins/sage"},
-    {"id": "teams", "name": "Microsoft Teams", "description": "Chats, channel posts and online meetings. Pairs with a browser code, no Azure dance for you.", "kind": "python", "source": "bundled:plugins/teams"},
-    {"id": "stripe", "name": "Stripe", "description": "Balance, charges, customers, payment intents and payouts. Paste a restricted API key; refunds ask approval.", "kind": "python", "source": "bundled:plugins/stripe"},
-    {"id": "powerbi", "name": "Microsoft Power BI", "description": "Workspaces, datasets and reports read-only, plus DAX queries. Service-principal sign-in.", "kind": "python", "source": "bundled:plugins/powerbi"},
-    {"id": "nowpayments", "name": "NOWPayments (crypto)", "description": "Crypto invoices with a free account (small % per payment). Sandbox keys are free for testing.", "kind": "python", "source": "bundled:plugins/nowpayments"},
-    {"id": "paynow", "name": "PayNow (EcoCash / OneMoney / card)", "description": "Zimbabwe payments via PayNow: initiate EcoCash/OneMoney/card payments and poll status.", "kind": "python", "source": "bundled:plugins/paynow"},
-    {"id": "sgxafrica", "name": "SGX Africa (USDT + EcoCash)", "description": "SGX Pay stablecoin payments: charge in USDT/USDC and send payouts; consumer app swaps EcoCash to USDT in Zimbabwe.", "kind": "python", "source": "bundled:plugins/sgxafrica"},
-    {"id": "linkwa", "name": "Linkwa (Zimbabwe payments)", "description": "EcoCash, OneMoney, InnBucks, Omari, SmileCash and card payments via payment links, with balances, statements and payouts. Free sandbox.", "kind": "python", "source": "bundled:plugins/linkwa"},
-    {"id": "greenhouse", "name": "Greenhouse (ATS)", "description": "Greenhouse jobs (public board, no key) and candidates with a Harvest API key.", "kind": "python", "source": "bundled:plugins/greenhouse"},
-    {"id": "zendesk", "name": "Zendesk", "description": "Support tickets: search, read, update status and reply with an API token.", "kind": "python", "source": "bundled:plugins/zendesk"},
-    {"id": "onshape", "name": "Onshape", "description": "CAD documents, parts and assemblies. Needs an API Access Key + Secret Key.", "kind": "python", "source": "bundled:plugins/onshape"},
-    {"id": "fusion", "name": "Autodesk Fusion", "description": "Browse hubs, projects, files and versions. One Connect click.", "kind": "python", "source": "bundled:plugins/fusion"},
-    {"id": "digikey", "name": "DigiKey Electronics", "description": "Search live component stock, unit pricing and datasheets on DigiKey. Free developer app credentials.", "kind": "python", "source": "bundled:plugins/digikey"},
-    {"id": "mouser", "name": "Mouser Electronics", "description": "Search live component stock, pricing and datasheets on Mouser. Free Search API key.", "kind": "declarative", "source": "bundled:plugins/mouser"},
-    {"id": "jobhunt", "name": "Job Hunt", "description": "Search for jobs on Indeed, RemoteOK, Lever, Greenhouse. Save jobs to Bot memory.", "kind": "python", "source": "bundled:plugins/jobhunt"},
-    {"id": "deriv-trading", "name": "Deriv Trading", "description": "Trade Deriv Synthetic Indices: quotes, candles, indicators, backtest, buy/close with approval. Needs API token for account/trading tools.", "kind": "python", "source": "bundled:plugins/deriv-trading"}
+    {
+      "id": "open-meteo",
+      "name": "Open-Meteo Weather",
+      "description": "Free weather forecasts and place lookup. No API key needed.",
+      "kind": "declarative",
+      "source": "bundled:plugins/open-meteo"
+    },
+    {
+      "id": "hacker-news",
+      "name": "Hacker News",
+      "description": "Top stories and item lookup from the public Hacker News API.",
+      "kind": "declarative",
+      "source": "bundled:plugins/hacker-news"
+    },
+    {
+      "id": "whatsapp",
+      "name": "WhatsApp Web",
+      "description": "Read and send WhatsApp messages through the Bot's browser tab. Pair once by scanning the QR code.",
+      "kind": "python",
+      "source": "bundled:plugins/whatsapp"
+    },
+    {
+      "id": "example-python",
+      "name": "Example Python plugin",
+      "description": "A starting point for code plugins: shows register(api), tools and risk levels.",
+      "kind": "python",
+      "source": "bundled:plugins/example-python"
+    },
+    {
+      "id": "asana",
+      "name": "Asana",
+      "description": "Tasks: my tasks, details, create and complete. Needs a Personal Access Token.",
+      "kind": "declarative",
+      "source": "bundled:plugins/asana"
+    },
+    {
+      "id": "hubspot",
+      "name": "HubSpot",
+      "description": "CRM contacts, companies and deals. Needs a Service Key (or private app token).",
+      "kind": "declarative",
+      "source": "bundled:plugins/hubspot"
+    },
+    {
+      "id": "chrome-local",
+      "name": "Google Chrome (this PC)",
+      "description": "Search the Chrome bookmarks and history on this PC. No key needed.",
+      "kind": "python",
+      "source": "bundled:plugins/chrome-local"
+    },
+    {
+      "id": "zoom",
+      "name": "Zoom",
+      "description": "Meetings and recordings via Server-to-Server OAuth. No sign-in dance.",
+      "kind": "python",
+      "source": "bundled:plugins/zoom"
+    },
+    {
+      "id": "salesforce",
+      "name": "Salesforce",
+      "description": "SOQL queries plus read/create/update records. No sign-in dance.",
+      "kind": "python",
+      "source": "bundled:plugins/salesforce"
+    },
+    {
+      "id": "quickbooks",
+      "name": "QuickBooks Online",
+      "description": "Customers, invoices and queries. Paste a refresh token once; it renews itself.",
+      "kind": "python",
+      "source": "bundled:plugins/quickbooks"
+    },
+    {
+      "id": "xero",
+      "name": "Xero",
+      "description": "Contacts, invoices and accounts. Paste a refresh token once; rotation is automatic.",
+      "kind": "python",
+      "source": "bundled:plugins/xero"
+    },
+    {
+      "id": "sage",
+      "name": "Sage Accounting",
+      "description": "Contacts, sales invoices, ledgers and tax rates. Paste a refresh token once.",
+      "kind": "python",
+      "source": "bundled:plugins/sage"
+    },
+    {
+      "id": "teams",
+      "name": "Microsoft Teams",
+      "description": "Chats, channel posts and online meetings. Pairs with a browser code, no Azure dance for you.",
+      "kind": "python",
+      "source": "bundled:plugins/teams"
+    },
+    {
+      "id": "stripe",
+      "name": "Stripe",
+      "description": "Balance, charges, customers, payment intents and payouts. Paste a restricted API key; refunds ask approval.",
+      "kind": "python",
+      "source": "bundled:plugins/stripe"
+    },
+    {
+      "id": "powerbi",
+      "name": "Microsoft Power BI",
+      "description": "Workspaces, datasets and reports read-only, plus DAX queries. Service-principal sign-in.",
+      "kind": "python",
+      "source": "bundled:plugins/powerbi"
+    },
+    {
+      "id": "paynow",
+      "name": "PayNow (EcoCash / OneMoney / card)",
+      "description": "Zimbabwe payments via PayNow: initiate EcoCash/OneMoney/card payments and poll status.",
+      "kind": "python",
+      "source": "bundled:plugins/paynow"
+    },
+    {
+      "id": "sgxafrica",
+      "name": "SGX Africa (USDT + EcoCash)",
+      "description": "SGX Pay stablecoin payments: charge in USDT/USDC and send payouts; consumer app swaps EcoCash to USDT in Zimbabwe.",
+      "kind": "python",
+      "source": "bundled:plugins/sgxafrica"
+    },
+    {
+      "id": "linkwa",
+      "name": "Linkwa (Zimbabwe payments)",
+      "description": "EcoCash, OneMoney, InnBucks, Omari, SmileCash and card payments via payment links, with balances, statements and payouts. Free sandbox.",
+      "kind": "python",
+      "source": "bundled:plugins/linkwa"
+    },
+    {
+      "id": "greenhouse",
+      "name": "Greenhouse (ATS)",
+      "description": "Greenhouse jobs (public board, no key) and candidates with a Harvest API key.",
+      "kind": "python",
+      "source": "bundled:plugins/greenhouse"
+    },
+    {
+      "id": "zendesk",
+      "name": "Zendesk",
+      "description": "Support tickets: search, read, update status and reply with an API token.",
+      "kind": "python",
+      "source": "bundled:plugins/zendesk"
+    },
+    {
+      "id": "metabase",
+      "name": "Metabase (open-source BI)",
+      "description": "Dashboards and saved questions from a self-hosted Metabase. Read-only, free software.",
+      "kind": "python",
+      "source": "bundled:plugins/metabase"
+    },
+    {
+      "id": "onshape",
+      "name": "Onshape",
+      "description": "CAD documents, parts and assemblies. Needs an API Access Key + Secret Key.",
+      "kind": "python",
+      "source": "bundled:plugins/onshape"
+    },
+    {
+      "id": "fusion",
+      "name": "Autodesk Fusion",
+      "description": "Browse hubs, projects, files and versions. One Connect click.",
+      "kind": "python",
+      "source": "bundled:plugins/fusion"
+    },
+    {
+      "id": "digikey",
+      "name": "DigiKey Electronics",
+      "description": "Search live component stock, unit pricing and datasheets on DigiKey. Free developer app credentials.",
+      "kind": "python",
+      "source": "bundled:plugins/digikey"
+    },
+    {
+      "id": "mouser",
+      "name": "Mouser Electronics",
+      "description": "Search live component stock, pricing and datasheets on Mouser. Free Search API key.",
+      "kind": "declarative",
+      "source": "bundled:plugins/mouser"
+    },
+    {
+      "id": "jobhunt",
+      "name": "Job Hunt",
+      "description": "Search for jobs on Indeed, RemoteOK, Lever, Greenhouse. Save jobs to Bot memory.",
+      "kind": "python",
+      "source": "bundled:plugins/jobhunt"
+    },
+    {
+      "id": "deriv-trading",
+      "name": "Deriv Trading",
+      "description": "Trade Deriv Synthetic Indices: quotes, candles, indicators, backtest, buy/close with approval. Needs API token for account/trading tools.",
+      "kind": "python",
+      "source": "bundled:plugins/deriv-trading"
+    },
+    {
+      "id": "plisio",
+      "name": "Plisio (crypto payments)",
+      "description": "Accept 100+ cryptocurrencies with no monthly fee and no prepaid balance — payouts go straight to your wallet. Create invoices and check status.",
+      "kind": "python",
+      "source": "bundled:plugins/plisio"
+    },
+    {
+      "id": "facebook",
+      "name": "Facebook Page",
+      "description": "Your Facebook Page: read posts and comments, publish posts and reply to comments. Posting asks approval first.",
+      "kind": "python",
+      "source": "bundled:plugins/facebook"
+    }
   ]
 }
