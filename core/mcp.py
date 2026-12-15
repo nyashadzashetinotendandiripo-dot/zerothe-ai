@@ -24,8 +24,40 @@ from .settings import Admin
 from .tooling import Risk, ToolContext, ToolResult, ToolSpec, safe_name, short
 
 
+def _structured_table_fence(structured: Any) -> str:
+    """Turn structuredContent rows into a bounded ```ui table fence for chat."""
+    rows_src = None
+    if isinstance(structured, list):
+        rows_src = structured
+    elif isinstance(structured, dict):
+        for v in structured.values():
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                rows_src = v
+                break
+        if rows_src is None and structured and all(not isinstance(v, (dict, list)) for v in structured.values()):
+            rows_src = [structured]
+    if not rows_src:
+        return ""
+    dict_rows = [r for r in rows_src if isinstance(r, dict)][:20]
+    if not dict_rows:
+        return ""
+    columns: list[str] = []
+    for r in dict_rows:
+        for k in r.keys():
+            if k not in columns and len(columns) < 6:
+                columns.append(str(k)[:80])
+    if not columns:
+        return ""
+    def cell(v: Any) -> str:
+        if isinstance(v, (dict, list)):
+            return json.dumps(v, ensure_ascii=False, default=str)[:200]
+        return str(v)[:200]
+    rows = [[cell(r.get(c, "")) for c in columns] for r in dict_rows]
+    block = {"type": "table", "caption": "Connector result", "columns": columns, "rows": rows}
+    return "```ui\n" + json.dumps(block, ensure_ascii=False) + "\n```"
+
+
 def _g(obj: Any, *names: str, default: Any = None) -> Any:
-    """Attribute/key access tolerant of snake_case vs camelCase across MCP SDK versions."""
     for n in names:
         if isinstance(obj, dict):
             if n in obj and obj[n] is not None:
@@ -552,6 +584,12 @@ class McpManager:
                         else:
                             parts.append(str(c)[:500])
                     text = "\n".join(p for p in parts if p) or "(no output)"
+                    # Structured results render as a bounded table card in chat
+                    # (the ```ui protocol), instead of raw JSON text.
+                    structured_all = _g(res, "structuredContent", "structured_content", default=None)
+                    fence = _structured_table_fence(structured_all)
+                    if fence:
+                        text = text + "\n\n" + fence
                     if app_ui:
                         app_ui["tool"] = {"name": str(_n)[:200], "description": str(_description)[:1000],
                                           "inputSchema": _schema if isinstance(_schema, dict) else {}, "arguments": args}

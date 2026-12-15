@@ -1,0 +1,15 @@
+{
+  "id": "powerbi",
+  "name": "Microsoft Power BI",
+  "version": "1.0.0",
+  "description": "Power BI workspaces, datasets and reports — read-only, including DAX queries. Rendering a report as an image is done by the report export the user triggers.",
+  "help": "Register a service principal in your Azure AD tenant (App registration), grant it Power BI API access and workspace access, then paste Tenant ID, Client ID and Client secret below. This connector is read-only by design: it lists workspaces/datasets/reports and runs DAX queries; it never modifies reports.",
+  "entry": "plugin.py",
+  "setup_url": "https://app.powerbi.com/admin/servicePrincipalProfile",
+  "setup_label": "Power BI service principals",
+  "fields": [
+    {"key": "tenant_id", "label": "Azure AD Tenant ID", "secret": false, "required": true},
+    {"key": "client_id", "label": "App (client) ID", "secret": false, "required": true},
+    {"key": "client_secret", "label": "Client secret", "secret": true, "required": true}
+  ]
+}

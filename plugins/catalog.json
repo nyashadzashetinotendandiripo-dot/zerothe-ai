@@ -14,6 +14,8 @@
     {"id": "xero", "name": "Xero", "description": "Contacts, invoices and accounts. Paste a refresh token once; rotation is automatic.", "kind": "python", "source": "bundled:plugins/xero"},
     {"id": "sage", "name": "Sage Accounting", "description": "Contacts, sales invoices, ledgers and tax rates. Paste a refresh token once.", "kind": "python", "source": "bundled:plugins/sage"},
     {"id": "teams", "name": "Microsoft Teams", "description": "Chats, channel posts and online meetings. Pairs with a browser code, no Azure dance for you.", "kind": "python", "source": "bundled:plugins/teams"},
+    {"id": "stripe", "name": "Stripe", "description": "Balance, charges, customers, payment intents and payouts. Paste a restricted API key; refunds ask approval.", "kind": "python", "source": "bundled:plugins/stripe"},
+    {"id": "powerbi", "name": "Microsoft Power BI", "description": "Workspaces, datasets and reports read-only, plus DAX queries. Service-principal sign-in.", "kind": "python", "source": "bundled:plugins/powerbi"},
     {"id": "onshape", "name": "Onshape", "description": "CAD documents, parts and assemblies. Needs an API Access Key + Secret Key.", "kind": "python", "source": "bundled:plugins/onshape"},
     {"id": "fusion", "name": "Autodesk Fusion", "description": "Browse hubs, projects, files and versions. One Connect click.", "kind": "python", "source": "bundled:plugins/fusion"},
     {"id": "digikey", "name": "DigiKey Electronics", "description": "Search live component stock, unit pricing and datasheets on DigiKey. Free developer app credentials.", "kind": "python", "source": "bundled:plugins/digikey"},

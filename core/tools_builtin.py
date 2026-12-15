@@ -758,6 +758,73 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         risk=lambda a: Risk("write", f"Update meeting {a.get('meeting_id')} to {a.get('status')}", {"evidence": short(a.get("outcome_evidence", ""), 300)}),
         label=lambda a: f"Update meeting: {a.get('status')}")
 
+    def meeting_join_browser(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, mid = str(ctx.bot.get("owner") or ""), str(a["meeting_id"])
+        row = eng.db.one("SELECT * FROM meetings WHERE id=? AND owner=?", (mid, owner))
+        if not row:
+            return ToolResult("Meeting not found in this account.", is_error=True)
+        if row["status"] not in ("requested", "awaiting_approval"):
+            return ToolResult(f"This meeting is {row['status']}; browser join applies to requested/awaiting-approval meetings.", is_error=True)
+        if eng.admin.meeting_recording_consent_required() and a.get("recording_consent") is not True and not int(row.get("consent_recorded") or 0):
+            return ToolResult("Recording consent is required by policy before the Bot joins. Confirm participant consent, "
+                              "then retry with recording_consent=true.", is_error=True)
+        scr = scr_of(ctx)
+        st = br.call(scr.goto, row["join_url"], timeout=70)
+        try:
+            br.call(scr.wait_for, None, 3.0, timeout=15)
+        except Exception:
+            pass
+        snap = br.call(scr.snapshot, 3000, timeout=30)
+        elements = snap.get("elements") or []
+        page_text = str(snap.get("text") or "")
+        joined_phrases = ("you're in the meeting", "you are in the meeting", "meeting chat", "add others")
+        waiting_phrases = ("waiting for the host", "waiting for someone to let you in", "ask to join", "request to join", "waiting room")
+        def _find(phrases):
+            for el in elements:
+                label = str(el.get("label") or "").lower()
+                if any(p in label for p in phrases):
+                    return el
+            return None
+        already_in = any(p in page_text.lower() for p in joined_phrases)
+        join_el = None if already_in else _find(("join now", "join meeting", "ask to join", "join"))
+        headline = f"Opened meeting link for '{row.get('title')}' ({row.get('provider')}, mode {row.get('mode') or 'interactive'})."
+        clicked = False
+        if join_el and str(row.get("mode") or "interactive") != "no_interactivity":
+            st2 = br.call(scr.click, element=join_el.get("id"), timeout=40)
+            clicked = True
+            try:
+                br.call(scr.wait_for, None, 4.0, timeout=20)
+            except Exception:
+                pass
+            snap = br.call(scr.snapshot, 3000, timeout=30)
+            page_text = str(snap.get("text") or "")
+            already_in = any(p in page_text.lower() for p in joined_phrases)
+            st = st2
+            headline += f" Clicked '{short(str(join_el.get('label') or ''), 60)}'."
+        waiting = any(p in page_text.lower() for p in waiting_phrases)
+        if already_in:
+            eng.db.execute("UPDATE meetings SET status='joined', consent_recorded=?, outcome_evidence=?, updated_at=? WHERE id=? AND owner=?",
+                           (1 if a.get("recording_consent") is True or int(row.get("consent_recorded") or 0) else 0,
+                            short(f"Browser-join observed in-meeting page: {snap.get('title') or ''} at {snap.get('url') or ''}", 1200),
+                            now(), mid, owner))
+            headline += " The page shows an in-meeting state, so the meeting is marked joined with that evidence. Capture notes/transcript as it proceeds, then end it with meeting_session_update."
+        elif waiting:
+            headline += " The provider is holding the Bot in a waiting room / asking-to-join state. It is NOT yet in the meeting; use request_takeover if a human step (sign-in/host approval) is needed."
+        elif clicked:
+            headline += " Join was clicked but an in-meeting state could not be verified from the page yet. Check the browser screen before claiming attendance."
+        else:
+            headline += " No Join control was found on the page (sign-in may be required). If sign-in is needed, use request_takeover so the user can complete it, then retry."
+        return observe(ctx, scr, st, headline)
+
+    add("meeting_join_browser", "Open a requested meeting link in this Bot's visible browser and join it when a Join "
+        "control is present, then verify the page state. Marks the meeting joined only when an in-meeting page is "
+        "observed; waiting-room/sign-in states are reported honestly. Respects listen-only/no-interactivity modes "
+        "and the recording-consent policy.",
+        {"meeting_id": s("Meeting request ID"), "recording_consent": {"type": "boolean", "description": "True only when participant recording consent was confirmed"}},
+        ["meeting_id"], meeting_join_browser,
+        risk=lambda a: Risk("access", f"Join meeting {a.get('meeting_id')} in the browser"),
+        label=lambda a: f"Join meeting in browser: {a.get('meeting_id', '')}", screen=True)
+
 
     def request_takeover(ctx: ToolContext, a: dict) -> ToolResult:
         scr = br.screen(ctx.bot["id"])

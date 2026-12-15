@@ -1,0 +1,13 @@
+{
+  "id": "stripe",
+  "name": "Stripe",
+  "version": "1.0.0",
+  "description": "Stripe payments: balance, charges, customers and payment intents. Reads are safe; refunds ask approval first.",
+  "help": "Create a restricted API key in Stripe Dashboard > Developers > API keys with read access for charges/customers (and write only if you want refunds). Paste it below. A restricted key is strongly recommended over the secret key. Expired/revoked keys surface as sign-in required so you can reconnect.",
+  "entry": "plugin.py",
+  "setup_url": "https://dashboard.stripe.com/apikeys",
+  "setup_label": "Open Stripe API keys",
+  "fields": [
+    {"key": "api_key", "label": "Restricted API key (rk_live_... or sk_live_...)", "secret": true, "required": true}
+  ]
+}
