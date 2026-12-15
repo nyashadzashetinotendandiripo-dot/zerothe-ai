@@ -1,0 +1,13 @@
+{
+  "id": "oxapay",
+  "name": "OxaPay (crypto payments)",
+  "version": "1.0.0",
+  "description": "Accept 100+ cryptocurrencies with no monthly fee and no prepaid balance — payouts go straight to your wallet. Create invoices and check their status.",
+  "help": "Free signup at oxapay.com (individuals welcome). Copy your API key from the dashboard (Settings/API Keys) and paste it below. OxaPay takes a small % per completed payment and settles to your own wallet after confirmations.",
+  "entry": "plugin.py",
+  "setup_url": "https://oxapay.com/",
+  "setup_label": "OxaPay signup",
+  "fields": [
+    {"key": "api_key", "label": "API key", "secret": true, "required": true}
+  ]
+}

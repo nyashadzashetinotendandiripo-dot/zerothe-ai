@@ -190,13 +190,6 @@
       "source": "bundled:plugins/deriv-trading"
     },
     {
-      "id": "plisio",
-      "name": "Plisio (crypto payments)",
-      "description": "Accept 100+ cryptocurrencies with no monthly fee and no prepaid balance — payouts go straight to your wallet. Create invoices and check status.",
-      "kind": "python",
-      "source": "bundled:plugins/plisio"
-    },
-    {
       "id": "facebook",
       "name": "Facebook Page",
       "description": "Your Facebook Page: read posts and comments, publish posts and reply to comments. Posting asks approval first.",
@@ -209,6 +202,20 @@
       "description": "Official WhatsApp Business Platform: send messages from your business number. Meta app + phone registration required.",
       "kind": "python",
       "source": "bundled:plugins/whatsapp-cloud"
+    },
+    {
+      "id": "oxapay",
+      "name": "OxaPay (crypto payments)",
+      "description": "Accept 100+ cryptocurrencies with no monthly fee and no prepaid balance — payouts go straight to your wallet. Create invoices and check status.",
+      "kind": "python",
+      "source": "bundled:plugins/oxapay"
+    },
+    {
+      "id": "coingate",
+      "name": "CoinGate (crypto payments)",
+      "description": "Accept 70+ cryptocurrencies with a free merchant account — create orders, check payment status, settle to crypto or bank.",
+      "kind": "python",
+      "source": "bundled:plugins/coingate"
     }
   ]
 }

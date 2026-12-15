@@ -1,0 +1,13 @@
+{
+  "id": "coingate",
+  "name": "CoinGate (crypto payments)",
+  "version": "1.0.0",
+  "description": "Accept 70+ cryptocurrencies with a free merchant account — create orders, check payment status, settle to crypto or bank.",
+  "help": "Free signup at coingate.com (individuals welcome; some features need identity verification). Dashboard > Settings > API > create an API key with order-view/order-create permissions, paste it below. CoinGate takes ~1% per completed payment; no prepaid balance needed for crypto payouts.",
+  "entry": "plugin.py",
+  "setup_url": "https://coingate.com/",
+  "setup_label": "CoinGate signup",
+  "fields": [
+    {"key": "api_key", "label": "API key", "secret": true, "required": true}
+  ]
+}
