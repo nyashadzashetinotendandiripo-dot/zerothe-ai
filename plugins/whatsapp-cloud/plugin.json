@@ -1,0 +1,14 @@
+{
+  "id": "whatsapp-cloud",
+  "name": "WhatsApp Cloud API",
+  "version": "1.0.0",
+  "description": "Official WhatsApp Business Platform: send messages from your business number. Requires a Meta app + phone number registered on the Cloud API.",
+  "help": "Path: developers.facebook.com app > WhatsApp product > add phone number (a test number is free) > copy Phone Number ID + a permanent access token (System User). Meta charges per conversation for business-initiated messages (user-initiated replies within 24h are discounted/free tiers change often). For personal use today, the bundled WhatsApp Web plugin (QR pairing) needs none of this.",
+  "entry": "plugin.py",
+  "setup_url": "https://developers.facebook.com/apps/",
+  "setup_label": "Meta app dashboard",
+  "fields": [
+    {"key": "phone_number_id", "label": "WhatsApp Phone Number ID", "secret": false, "required": true},
+    {"key": "access_token", "label": "Permanent access token", "secret": true, "required": true}
+  ]
+}
