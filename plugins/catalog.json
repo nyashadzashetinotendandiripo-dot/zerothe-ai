@@ -216,6 +216,13 @@
       "description": "Accept 70+ cryptocurrencies with a free merchant account — create orders, check payment status, settle to crypto or bank.",
       "kind": "python",
       "source": "bundled:plugins/coingate"
+    },
+    {
+      "id": "linkedin",
+      "name": "LinkedIn",
+      "description": "Your LinkedIn profile: read it and publish posts. Posting asks approval first.",
+      "kind": "python",
+      "source": "bundled:plugins/linkedin"
     }
   ]
 }
