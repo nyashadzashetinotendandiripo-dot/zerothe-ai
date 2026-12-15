@@ -238,8 +238,13 @@ export async function pluginInstall(base, source) {
 
 // Start an OAuth sign-in. Returns { url } — open it in the system browser.
 // mobile=1 makes the server's callback deep-link back into the app.
-export async function pluginConnect(base, pid, mobile = true) {
-  return authed(base, '/api/plugins/' + encodeURIComponent(pid) + '/connect?mobile=' + (mobile ? 1 : 0), { method: 'POST' });
+export async function pluginConnect(base, pid, mobile = true, returnTo = null) {
+  let qs = '/api/plugins/' + encodeURIComponent(pid) + '/connect?mobile=' + (mobile ? 1 : 0);
+  if (returnTo && returnTo.bot) {
+    qs += '&bot_id=' + encodeURIComponent(returnTo.bot);
+    if (returnTo.thread) qs += '&thread_id=' + encodeURIComponent(returnTo.thread);
+  }
+  return authed(base, qs, { method: 'POST' });
 }
 
 // Forget a connector's stored credentials.

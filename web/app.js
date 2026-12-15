@@ -95,7 +95,7 @@
   // Markdown plus fenced ```ui JSON widgets. Protocol: core/uiblocks.py; the desktop
   // renders these natively in ui/blocks.py — this is the phone port of the same seven
   // components. Block actions can only send a chat reply or open a link.
-  const UI_TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'app'];
+  const UI_TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'purchase', 'shipment', 'travel', 'app'];
   const UI_MAX = 4;
   const UI_FENCE = /```ui[ \t]*\r?\n([\s\S]*?)```/g;
 
@@ -287,7 +287,63 @@
     return '<div class="ui ui-app">' + parts.join('') + '</div>';
   }
 
-  const UI_RENDER = { buttons: uiButtons, form: uiForm, table: uiTable, chart: uiChart, steps: uiSteps, stats: uiStats, calculator: uiCalc, cards: uiCards, app: uiApp };
+  function uiPurchase(d) {
+    const out = [];
+    out.push(`<div class="ui-h2">${esc(d.title || 'Purchase status')}</div>`);
+    const statusLabel = { awaiting_approval: 'Awaiting approval', placed: 'Placed', cancelled: 'Cancelled', failed: 'Failed', expired: 'Expired', unknown: 'Status unknown' }[d.status] || 'Status unknown';
+    out.push(`<div class="ui-cap">${esc(statusLabel)}${d.seller ? ' · ' + esc(d.seller) : ''}</div>`);
+    const money = [d.currency, d.total].filter(Boolean).join(' ');
+    if (money) out.push(`<div class="ui-card-p">${esc(money)}</div>`);
+    const rows = [['Subtotal', d.subtotal], ['Tax', d.tax], ['Shipping', d.shipping], ['Payment', d.payment_method], ['Order', d.order_id], ['Delivery', d.delivery]]
+      .filter(([, v]) => v).map(([k, v]) => `<div class="ui-cap">${esc(k)}: ${esc(String(v))}</div>`);
+    if (rows.length) out.push(rows.join(''));
+    const items = (d.items || []).slice(0, 8).filter((it) => it && it.name);
+    if (items.length) out.push('<div class="ui-cap">' + items.map((it) => `${esc(it.name)} ×${esc(String(it.quantity || 1))} — ${esc(String(it.price || ''))}`).join('<br>') + '</div>');
+    if (typeof d.url === 'string' && /^https:\/\//i.test(d.url)) out.push(`<a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">View seller page</a>`);
+    const acts = (d.actions || []).slice(0, 3).filter((it) => it && it.label);
+    if (acts.length) out.push(uiButtons({ items: acts }));
+    return '<div class="ui ui-cards ui-purchase">' + out.join('') + '</div>';
+  }
+
+  function uiShipment(d) {
+    const out = [];
+    out.push(`<div class="ui-h2">${esc(d.title || 'Shipment')}</div>`);
+    const bits = [['Status', d.status], ['Carrier', d.carrier], ['Tracking', d.tracking_number], ['ETA', d.eta], ['Last update', d.last_update]]
+      .filter(([, v]) => v).map(([k, v]) => `<div class="ui-cap">${esc(k)}: ${esc(String(v))}</div>`);
+    if (bits.length) out.push(bits.join(''));
+    const items = (d.items || []).slice(0, 8).filter(Boolean);
+    if (items.length) out.push('<div class="ui-cap">' + items.map((x) => esc(String(x))).join('<br>') + '</div>');
+    if (typeof d.url === 'string' && /^https:\/\//i.test(d.url)) out.push(`<a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">Track shipment</a>`);
+    return '<div class="ui ui-cards ui-shipment">' + out.join('') + '</div>';
+  }
+
+  function uiTravel(d) {
+    const out = [];
+    out.push(`<div class="ui-h2">${esc(d.title || 'Travel options')}</div>`);
+    const statusLabel = { research: 'Research', awaiting_approval: 'Awaiting approval', booked: 'Booked', cancelled: 'Cancelled', failed: 'Failed', expired: 'Expired' }[d.status] || 'Research';
+    out.push(`<div class="ui-cap">${esc(statusLabel)}${d.confirmation ? ' · Confirmation ' + esc(d.confirmation) : ''}</div>`);
+    const opts = (d.options || []).slice(0, 5).filter((o) => o && typeof o === 'object' && o.title);
+    for (const o of opts) {
+      const img = (typeof o.image === 'string' && /^https:\/\//i.test(o.image))
+        ? `<img class="ui-card-img" src="${esc(o.image)}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.remove()">` : '';
+      const body = '<div class="ui-card-body">'
+        + `<div class="ui-card-t">${esc(o.title)}</div>`
+        + (o.price ? `<div class="ui-card-p">${esc(String(o.price))}</div>` : '')
+        + (o.provider ? `<div class="ui-card-why">${esc(String(o.provider))}</div>` : '')
+        + (o.dates ? `<div class="ui-card-specs">${esc(String(o.dates))}</div>` : '')
+        + (o.details ? `<div class="ui-card-specs">${esc(String(o.details))}</div>` : '')
+        + '</div>';
+      out.push((typeof o.url === 'string' && /^https:\/\//i.test(o.url))
+        ? `<a class="ui-card" href="${esc(o.url)}" target="_blank" rel="noopener noreferrer">${img + body}</a>`
+        : '<div class="ui-card">' + img + body + '</div>');
+    }
+    if (!opts.length) out.push('<div class="ui-cap">No options yet.</div>');
+    const acts = (d.actions || []).slice(0, 3).filter((it) => it && it.label);
+    if (acts.length) out.push(uiButtons({ items: acts }));
+    return '<div class="ui ui-cards ui-travel">' + out.join('') + '</div>';
+  }
+
+  const UI_RENDER = { buttons: uiButtons, form: uiForm, table: uiTable, chart: uiChart, steps: uiSteps, stats: uiStats, calculator: uiCalc, cards: uiCards, purchase: uiPurchase, shipment: uiShipment, travel: uiTravel, app: uiApp };
 
   function uiBlock(data) {
     if (data && typeof data === 'object' && UI_TYPES.indexOf(data.type) >= 0) {

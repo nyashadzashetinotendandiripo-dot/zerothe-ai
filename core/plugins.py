@@ -76,7 +76,20 @@ def T(name: str, desc: str, props: dict, required: list[str], fn: Callable[[Tool
         out = fn(ctx, args)
         if isinstance(out, ToolResult):
             return out
-        return _res(out, untrusted) if untrusted else ToolResult(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)[:8000])
+        if untrusted:
+            return _res(out, untrusted)
+        if isinstance(out, str):
+            return ToolResult(out)
+        text = json.dumps(out, ensure_ascii=False)[:8000]
+        # Tabular structured results also render as a bounded table card.
+        try:
+            from .tooling import structured_table_fence
+            fence = structured_table_fence(out)
+        except Exception:
+            fence = ""
+        if fence:
+            text = text + "\n\n" + fence
+        return ToolResult(text)
     return ToolSpec(name, desc, obj(props, required), handler, risk=risk, label=label or (lambda a, n=name: n), read_only=read)
 
 

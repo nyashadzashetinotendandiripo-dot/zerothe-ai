@@ -39,6 +39,40 @@ class ToolResult:
     recovery_action: str = ""
 
 
+def structured_table_fence(structured) -> str:
+    """Turn tabular structured data into a bounded ```ui table fence for chat."""
+    import json as _json
+    rows_src = None
+    if isinstance(structured, list):
+        rows_src = structured
+    elif isinstance(structured, dict):
+        for v in structured.values():
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                rows_src = v
+                break
+        if rows_src is None and structured and all(not isinstance(v, (dict, list)) for v in structured.values()):
+            rows_src = [structured]
+    if not rows_src:
+        return ""
+    dict_rows = [r for r in rows_src if isinstance(r, dict)][:20]
+    if not dict_rows:
+        return ""
+    columns: list[str] = []
+    for r in dict_rows:
+        for k in r.keys():
+            if k not in columns and len(columns) < 6:
+                columns.append(str(k)[:80])
+    if not columns:
+        return ""
+    def cell(v):
+        if isinstance(v, (dict, list)):
+            return _json.dumps(v, ensure_ascii=False, default=str)[:200]
+        return str(v)[:200]
+    rows = [[cell(r.get(c, "")) for c in columns] for r in dict_rows]
+    block = {"type": "table", "caption": "Connector result", "columns": columns, "rows": rows}
+    return "```ui\n" + _json.dumps(block, ensure_ascii=False) + "\n```"
+
+
 def failure_details(message: str, provider_kind: str = "", tool_name: str = "") -> tuple[str, str]:
     """Normalize known provider/tool failure categories to stable UI actions.
 

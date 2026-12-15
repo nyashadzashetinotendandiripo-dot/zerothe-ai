@@ -3368,7 +3368,7 @@ const MCP_STARTERS = [
   { name: 'GitGuardian', transport: 'Local stdio', auth: 'GitGuardian API key (env) on the backend', url: '', docs: 'https://docs.gitguardian.com/ggmcp-docs/overview', config: { mcpServers: { gitguardian: { command: 'uvx', args: ['--from', 'git+https://github.com/GitGuardian/gg-mcp.git', 'developer-mcp-server'], env: { GITGUARDIAN_API_KEY: 'YOUR_GG_KEY' } } } } },
 ];
 
-export function ConnectorsView({ conn, account, onAvatar }) {
+export function ConnectorsView({ conn, account, onAvatar, returnBot = '', returnThread = '' }) {
   const [connectorTab, setConnectorTab] = useState('apps');
   const [plugins, setPlugins] = useState([]);
   const [catalog, setCatalog] = useState([]);
@@ -3514,7 +3514,7 @@ export function ConnectorsView({ conn, account, onAvatar }) {
     if (!p.oauth) { openCfg(p); return; }   // field-based connector: ask for keys first
     setBusy(p.id);
     try {
-      const d = await pluginConnect(undefined, p.id, true);
+      const d = await pluginConnect(undefined, p.id, true, returnBot ? { bot: returnBot, thread: returnThread } : null);
       if (d && d.url) await Linking.openURL(d.url);
       else await refresh();
     } catch (e) {

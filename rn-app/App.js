@@ -501,7 +501,7 @@ function ZbRoot() {
 
   if (screen === 'plugins') return (
     <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
-      <ConnectorsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+      <ConnectorsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} returnBot={(chat && chat.bot && chat.bot.id) || ''} returnThread={(chat && chat.threadId) || ''} />
       <NavDrawer {...drawerProps} />
       <BottomBar screen={screen} onGo={go} badge={navBadge} onMore={() => setMenuOpen(true)}
         bottomInset={Math.max(safeAreaInsets.bottom || 0, 48)} compact={compactNav} />
@@ -719,7 +719,7 @@ function ZbRoot() {
     );
     case 'connectors': return (
       <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
-        <ConnectorsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+        <ConnectorsView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} returnBot={(chat && chat.bot && chat.bot.id) || ''} returnThread={(chat && chat.threadId) || ''} />
         {menuBlock}
       </Shell>
     );
