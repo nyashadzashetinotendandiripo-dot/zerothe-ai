@@ -706,11 +706,16 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         if page and not eng.db.one("SELECT id FROM pages WHERE id=? AND owner=?", (page, owner)):
             return ToolResult("Summary Page not found in this account.", is_error=True)
         evidence = short(a.get("outcome_evidence", ""), 1200)
+        if eng.admin.meeting_recording_consent_required() and status in ("joined", "ended"):
+            if not (a.get("recording_consent") is True or int(row.get("consent_recorded") or 0)):
+                return ToolResult("Recording consent is required by administrator policy before marking this meeting joined/ended "
+                                  "with a transcript. Confirm participant consent, then retry with recording_consent=true.", is_error=True)
         if status == "ended" and not (transcript or page or evidence or a.get("notes")):
             return ToolResult("Ending a meeting requires captured notes, a transcript file, a summary Page or evidence.", is_error=True)
-        eng.db.execute("UPDATE meetings SET status=?,approval_id=?,transcript_file_id=?,summary_page_id=?,notes=?,outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
+        eng.db.execute("UPDATE meetings SET status=?,approval_id=?,transcript_file_id=?,summary_page_id=?,notes=?,outcome_evidence=?,consent_recorded=?,updated_at=? WHERE id=? AND owner=?",
                         (status, short(a.get("approval_id", ""), 120) or str(row.get("approval_id") or ""), transcript, page,
-                         short(a.get("notes", ""), 4000) or str(row.get("notes") or ""), evidence, now(), mid, owner))
+                         short(a.get("notes", ""), 4000) or str(row.get("notes") or ""), evidence,
+                         1 if (a.get("recording_consent") is True or int(row.get("consent_recorded") or 0)) else 0, now(), mid, owner))
         created_page = ""
         if status == "ended" and transcript and not page:
             # Build the report from the attached transcript instead of asking
@@ -740,7 +745,8 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
     add("meeting_session_update", "Update a meeting join request after approval/join/end. Attach only owner-scoped transcript files or summary Pages. An ended state requires captured notes, a transcript, a Page or evidence.",
         {"meeting_id": s("Meeting request ID"), "status": s("requested | awaiting_approval | joined | ended | failed | cancelled"),
          "approval_id": s("User approval ID"), "notes": s("Live notes or decisions"), "transcript_file_id": s("Owner-scoped transcript file ID"),
-         "summary_page_id": s("Owner-scoped summary Page ID"), "outcome_evidence": s("Visible attendance/recording evidence")}, ["meeting_id", "status"], meeting_session_update,
+         "summary_page_id": s("Owner-scoped summary Page ID"), "outcome_evidence": s("Visible attendance/recording evidence"),
+         "recording_consent": {"type": "boolean", "description": "True only when participant recording consent was confirmed"}}, ["meeting_id", "status"], meeting_session_update,
         risk=lambda a: Risk("write", f"Update meeting {a.get('meeting_id')} to {a.get('status')}", {"evidence": short(a.get("outcome_evidence", ""), 300)}),
         label=lambda a: f"Update meeting: {a.get('status')}")
 

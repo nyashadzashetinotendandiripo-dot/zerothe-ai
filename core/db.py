@@ -291,7 +291,7 @@ CREATE TABLE IF NOT EXISTS meetings(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', provider TEXT DEFAULT '', title TEXT DEFAULT '',
   join_url TEXT DEFAULT '', starts_at TEXT DEFAULT '', status TEXT DEFAULT 'requested', approval_id TEXT DEFAULT '',
   transcript_file_id TEXT DEFAULT '', summary_page_id TEXT DEFAULT '', notes TEXT DEFAULT '',
-  outcome_evidence TEXT DEFAULT '', created_at REAL, updated_at REAL
+  outcome_evidence TEXT DEFAULT '', consent_recorded INTEGER DEFAULT 0, created_at REAL, updated_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_owner_time ON meetings(owner, created_at);
 CREATE TABLE IF NOT EXISTS local_computers(
@@ -444,7 +444,8 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("routines", "stale_after_minutes", "INTEGER DEFAULT 0"),
               ("bots", "net_proxy", "TEXT DEFAULT ''"),
              ("routines", "needs_retest", "INTEGER DEFAULT 0"),
-             ("pages", "share_token_hash", "TEXT DEFAULT ''")]
+             ("pages", "share_token_hash", "TEXT DEFAULT ''"),
+             ("meetings", "consent_recorded", "INTEGER DEFAULT 0")]
 
 
 def new_id(n: int = 12) -> str:

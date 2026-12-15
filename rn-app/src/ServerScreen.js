@@ -91,7 +91,14 @@ function Governance() {
       approval_defaults: { default_mode: (policy.approval_defaults || {}).default_mode || 'ask',
         always_ask_categories: (policy.approval_defaults || {}).always_ask_categories || [] },
       network_policy: { mode: (policy.network_policy || {}).mode || 'open', allow: csv(allow), deny: csv(deny),
-        block_private: !((policy.network_policy || {}).block_private === false) },
+        block_private: !((policy.network_policy || {}).block_private === false),
+        ...(policy.network_policy && policy.network_policy.proxy_enabled !== undefined ? { proxy_enabled: policy.network_policy.proxy_enabled } : {}),
+        ...(policy.network_policy && policy.network_policy.proxy_allow ? { proxy_allow: policy.network_policy.proxy_allow } : {}) },
+      // Preserve governance sections this screen does not edit; the API replaces
+      // the whole override, so omitting them would silently delete saved policy.
+      ...(policy.team_policy ? { team_policy: policy.team_policy } : {}),
+      ...(policy.meeting_policy ? { meeting_policy: policy.meeting_policy } : {}),
+      ...(policy.local_policy ? { local_policy: policy.local_policy } : {}),
     };
     try { await api('/api/admin/policy', { method: 'PUT', body: JSON.stringify(payload) }); setMsg('Policy saved and enforced.'); await load(); }
     catch (e) { setErr(String(e.message || e)); }
