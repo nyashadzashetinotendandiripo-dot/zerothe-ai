@@ -1,0 +1,13 @@
+{
+  "id": "nowpayments",
+  "name": "NOWPayments (crypto)",
+  "version": "1.0.0",
+  "description": "Crypto invoices via NOWPayments (fee per payment, account is free). Create an invoice and check payment status.",
+  "help": "Create a free account, copy your API key from Settings > API Keys, paste it below. There is no monthly fee; NOWPayments takes a small % of each completed payment. Use their sandbox key for free testing.",
+  "entry": "plugin.py",
+  "setup_url": "https://account.nowpayments.io/api-keys",
+  "setup_label": "NOWPayments API keys",
+  "fields": [
+    {"key": "api_key", "label": "API key", "secret": true, "required": true}
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "id": "paynow",
+  "name": "PayNow (EcoCash / OneMoney / card)",
+  "version": "1.0.0",
+  "description": "Zimbabwe payments via PayNow: EcoCash, OneMoney and bank cards in USD/ZiG. Create a payment and poll its status.",
+  "help": "PayNow is the standard Zimbabwe gateway: one integration gives customers EcoCash, OneMoney and card options. Register as a merchant at paynow.co.zw, copy your Integration ID and Integration Key from the merchant dashboard, and paste them below. EcoCash has no public direct API for individuals — PayNow is the supported route.",
+  "entry": "plugin.py",
+  "setup_url": "https://www.paynow.co.zw/",
+  "setup_label": "PayNow merchant signup",
+  "fields": [
+    {"key": "integration_id", "label": "Integration ID", "secret": false, "required": true},
+    {"key": "integration_key", "label": "Integration Key", "secret": true, "required": true},
+    {"key": "result_url", "label": "Result URL (webhook, optional here)", "secret": false, "required": false},
+    {"key": "return_url", "label": "Return URL (customer lands here after paying)", "secret": false, "required": false}
+  ]
+}
