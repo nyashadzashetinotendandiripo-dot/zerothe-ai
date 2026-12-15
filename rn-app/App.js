@@ -550,7 +550,7 @@ function ZbRoot() {
         {menuBlock}
       </Shell>
     );
-    case 'inbox': case 'approvals': return (
+    case 'inbox': return (
       <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <InboxView bots={bots} apps={apps} decide={(a, ap) => decideApp(a, ap, false)} onScreen={(bid) => takeScreen(bid)} onGoView={pushScreen} onOpenThread={openThreadBy} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
