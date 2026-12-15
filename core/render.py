@@ -126,6 +126,8 @@ def inspect(path: Path) -> dict:
             return {"kind": "pdf", "pages": None}
     if suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
         return {"kind": "image"}
+    if suffix in (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"):
+        return {"kind": "video"}
     if suffix == ".docx":
         try:
             return {"kind": "docx", "text": docx_text(path)}

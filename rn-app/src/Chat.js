@@ -461,7 +461,7 @@ class ChatBoundary extends React.Component {
   }
 }
 
-function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: propsBotName, onSwitch, onBack, onEvent, onMenu, modalOpenRef, onNewChat, onThreadsRefresh }) {
+function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: propsBotName, onSwitch, onBack, onGoSkills, onEvent, onMenu, modalOpenRef, onNewChat, onThreadsRefresh }) {
   const ins = useSafeAreaInsets();
   // The app passes the active bot separately from the minimal thread object.
   // Keep one authoritative ID for browser takeover and screen input requests.
@@ -501,6 +501,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [browserErr, setBrowserErr] = useState('');
   const [browserText, setBrowserText] = useState('');
   const [browserTextBusy, setBrowserTextBusy] = useState(false);
+  const [teachOpen, setTeachOpen] = useState(false);
+  const [teachName, setTeachName] = useState('');
+  const [teachGoal, setTeachGoal] = useState('');
+  const [teachState, setTeachState] = useState('idle');
+  const [teachBusy, setTeachBusy] = useState(false);
+  const [teachError, setTeachError] = useState('');
+  const [teachRecordingId, setTeachRecordingId] = useState('');
+  const [teachSkill, setTeachSkill] = useState(null);
   const browserOpenRef = useRef(false);                            // takeover view still open
   const [attachOpen, setAttachOpen] = useState(false);              // photo/file chooser sheet
   const [markupTarget, setMarkupTarget] = useState(null);
@@ -1208,6 +1216,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     browserOpenRef.current = true;
   };
   const stopBrowserScreen = async () => {
+    if (teachState === 'recording' || teachState === 'paused') await finishTeaching();
     browserOpenRef.current = false;
     setBrowserOpen(false);
     try { await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'handback' }) }); } catch (e) { /* best effort */ }
@@ -1233,6 +1242,55 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     try {
       await api('/api/host/key', { method: 'POST', body: JSON.stringify({ key: String(key || '').toLowerCase() }) });
     } catch (e) { setBrowserErr(String(e.message || e)); }
+  };
+
+  const startTeaching = async () => {
+    if (!activeBotId || !teachName.trim() || !teachGoal.trim() || teachBusy) return;
+    setTeachBusy(true); setTeachError('');
+    try {
+      setTeachRecordingId(''); setTeachSkill(null);
+      const started = await api('/api/bots/' + encodeURIComponent(activeBotId) + '/record', {
+        method: 'POST', body: JSON.stringify({ action: 'start', name: teachName.trim() })
+      });
+      if (!started || !started.id) throw new Error('The server did not start a recording.');
+      setTeachRecordingId(started.id);
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/record', {
+        method: 'POST', body: JSON.stringify({ action: 'note', text: 'Intended outcome: ' + teachGoal.trim() })
+      });
+      setTeachState('recording'); setTeachOpen(false);
+    } catch (e) { setTeachError(String(e && e.message || e)); }
+    finally { setTeachBusy(false); }
+  };
+  const pauseTeaching = async (paused) => {
+    if (!activeBotId || teachBusy) return;
+    setTeachBusy(true); setTeachError('');
+    try {
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/record', {
+        method: 'POST', body: JSON.stringify({ action: 'pause', paused })
+      });
+      setTeachState(paused ? 'paused' : 'recording');
+    } catch (e) { setTeachError(String(e && e.message || e)); }
+    finally { setTeachBusy(false); }
+  };
+  const finishTeaching = async () => {
+    if (!activeBotId || teachBusy) return;
+    setTeachBusy(true); setTeachError(''); setTeachState('drafting');
+    let recordingId = teachRecordingId;
+    try {
+      if (!recordingId) {
+        const recording = await api('/api/bots/' + encodeURIComponent(activeBotId) + '/record', {
+          method: 'POST', body: JSON.stringify({ action: 'stop' })
+        });
+        recordingId = recording && recording.id;
+        if (!recordingId) throw new Error('The recording did not return a reviewable ID.');
+        setTeachRecordingId(recordingId);
+      }
+      const skill = await api('/api/recordings/' + encodeURIComponent(recordingId) + '/draft_skill', {
+        method: 'POST', body: JSON.stringify({ name: teachName.trim() })
+      });
+      setTeachSkill(skill); setTeachState('ready'); setTeachOpen(true);
+    } catch (e) { setTeachError(String(e && e.message || e)); setTeachState(recordingId ? 'stopped' : 'recording'); }
+    finally { setTeachBusy(false); }
   };
 
   // The VNC canvas swallows the phone keyboard, so text and special keys are
@@ -1911,6 +1969,30 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
           <View style={[st.fullBar, { paddingTop: (ins?.top || 0) + 8 }]}>
             <Text style={st.fullT}>{controlling ? 'Browser Â· you are driving' : 'Browser Â· follow along'}</Text>
             <View style={{ flex: 1 }} />
+            {teachState === 'recording' || teachState === 'paused' ? (
+              <>
+                <Text style={{ color: teachState === 'recording' ? '#b42318' : MUTED, fontSize: 12, fontWeight: '800', marginRight: 8 }}>
+                  {teachState === 'recording' ? '● Recording' : 'Paused'}
+                </Text>
+                <Pressable onPress={() => pauseTeaching(teachState === 'recording')} disabled={teachBusy} style={[st.fullBtn, { marginRight: 6 }]}>
+                  <Text style={st.fullBtnT}>{teachState === 'recording' ? 'Pause' : 'Resume'}</Text>
+                </Pressable>
+                <Pressable onPress={finishTeaching} disabled={teachBusy} style={[st.fullBtn, { backgroundColor: '#1769e0', borderColor: '#1769e0', marginRight: 6 }]}>
+                  <Text style={[st.fullBtnT, { color: '#fff' }]}>{teachBusy ? 'Saving…' : 'Finish teaching'}</Text>
+                </Pressable>
+              </>
+            ) : teachState === 'stopped' ? (
+              <>
+                <Text style={{ color: MUTED, fontSize: 12, fontWeight: '800', marginRight: 8 }}>Recording saved</Text>
+                <Pressable onPress={finishTeaching} disabled={teachBusy} style={[st.fullBtn, { backgroundColor: '#1769e0', borderColor: '#1769e0', marginRight: 6 }]}>
+                  <Text style={[st.fullBtnT, { color: '#fff' }]}>{teachBusy ? 'Drafting…' : 'Retry draft'}</Text>
+                </Pressable>
+              </>
+            ) : (
+              <Pressable onPress={() => { setTeachError(''); setTeachOpen(true); }} style={[st.fullBtn, { marginRight: 6 }]}>
+                <Text style={st.fullBtnT}>Teach a task</Text>
+              </Pressable>
+            )}
             <Pressable onPress={stopBrowserScreen} hitSlop={8} style={[st.fullBtn, { backgroundColor: '#00a884', borderColor: '#00a884' }]}>
               <Text style={[st.fullBtnT, { color: '#fff' }]}>Hand back to Bot</Text>
             </Pressable>
@@ -1965,6 +2047,34 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         </View>
       )}
       
+      <Modal visible={teachOpen} transparent animationType="fade" onRequestClose={() => setTeachOpen(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(12,18,32,0.58)', justifyContent: 'center', padding: 18 }}>
+          <View style={{ backgroundColor: BG, borderRadius: 22, padding: 20, maxWidth: 520, width: '100%', alignSelf: 'center', gap: 12 }}>
+            <Text style={{ color: TEXT, fontSize: 20, fontWeight: '900' }}>{teachState === 'ready' ? 'Draft skill created' : 'Teach this Bot a task'}</Text>
+            {teachState === 'ready' ? (
+              <>
+                <Text style={{ color: MUTED, fontSize: 14, lineHeight: 20 }}>{teachSkill?.name || teachName} is saved as a draft. Review and test it in Skills before enabling it in a routine.</Text>
+                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                  <Pressable onPress={() => { setTeachOpen(false); setTeachState('idle'); setTeachSkill(null); setTeachRecordingId(''); }} style={st.fullBtn}><Text style={st.fullBtnT}>Later</Text></Pressable>
+                  <Pressable onPress={() => { setTeachOpen(false); setTeachState('idle'); setTeachSkill(null); setTeachRecordingId(''); if (onGoSkills) onGoSkills(); }} style={[st.fullBtn, { backgroundColor: '#1769e0', borderColor: '#1769e0' }]}><Text style={[st.fullBtnT, { color: '#fff' }]}>Review in Skills</Text></Pressable>
+                </View>
+              </>
+            ) : (
+              <>
+                <Text style={{ color: MUTED, fontSize: 13, lineHeight: 19 }}>Describe the outcome, then demonstrate the steps in the browser. The generated skill stays a draft until you review and test it.</Text>
+                <TextInput value={teachName} onChangeText={setTeachName} placeholder="Task name" placeholderTextColor={MUTED} style={{ color: TEXT, backgroundColor: '#f1f3f8', borderRadius: 12, padding: 12 }} maxLength={100} />
+                <TextInput value={teachGoal} onChangeText={setTeachGoal} placeholder="What should the Bot accomplish?" placeholderTextColor={MUTED} style={{ color: TEXT, backgroundColor: '#f1f3f8', borderRadius: 12, padding: 12, minHeight: 86, textAlignVertical: 'top' }} multiline maxLength={1000} />
+                {!!teachError && <Text style={{ color: '#b42318', fontSize: 12 }}>{teachError}</Text>}
+                <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 2 }}>
+                  <Pressable onPress={() => setTeachOpen(false)} style={st.fullBtn}><Text style={st.fullBtnT}>Cancel</Text></Pressable>
+                  <Pressable onPress={startTeaching} disabled={teachBusy || !teachName.trim() || !teachGoal.trim()} style={[st.fullBtn, { backgroundColor: '#1769e0', borderColor: '#1769e0', opacity: teachBusy || !teachName.trim() || !teachGoal.trim() ? 0.55 : 1 }]}><Text style={[st.fullBtnT, { color: '#fff' }]}>{teachBusy ? 'Starting…' : 'Start recording'}</Text></Pressable>
+                </View>
+              </>
+            )}
+          </View>
+        </View>
+      </Modal>
+
       {filePrev && (
         <View style={st.scrimM} onStartShouldSetResponder={() => true}>
           <View style={[st.sheet, { paddingBottom: 16 + (ins?.bottom || 0) }]}>
@@ -2052,6 +2162,15 @@ function FilePreviewBody({ f }) {
   }
   if (kind === 'image') {
     return <Image style={st.filePrevImg} source={{ uri: f.url }} />;
+  }
+  if (kind === 'video') {
+    return <View style={{ height: 240, borderRadius: 14, overflow: 'hidden', backgroundColor: '#0b1020' }}>
+      <WebView source={{ uri: f.url }} style={{ flex: 1, backgroundColor: '#0b1020' }} javaScriptEnabled domStorageEnabled
+        allowsInlineMediaPlayback mediaPlaybackRequiresUserAction setSupportMultipleWindows={false}
+        allowsFullscreenVideo originWhitelist={['https://*', 'http://*']}
+        onError={() => setErr('Video playback is unavailable in this viewer. Download the file to open it in a video player.')} />
+      {!!err && <Text style={st.fpNote}>{err}</Text>}
+    </View>;
   }
   return (
     <View style={st.filePrevDoc}>
@@ -2226,9 +2345,9 @@ const buildStyles = () => StyleSheet.create({
   histT: { color: TEXT, fontSize: 14.5, flex: 1 },
 
   fullScr: { position: 'absolute', inset: 0, backgroundColor: '#000' },
-  fullBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingTop: 40, paddingBottom: 8, backgroundColor: BG, gap: 12 },
-  fullT: { color: TEXT, fontSize: 15, fontWeight: '800' },
-  fullBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
+  fullBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', paddingHorizontal: 10, paddingTop: 40, paddingBottom: 8, backgroundColor: BG, gap: 6 },
+  fullT: { color: TEXT, fontSize: 15, fontWeight: '800', flexShrink: 1 },
+  fullBtn: { minWidth: 34, minHeight: 34, paddingHorizontal: 9, borderRadius: 17, backgroundColor: PANEL, alignItems: 'center', justifyContent: 'center' },
   fullBtnT: { color: TEXT, fontSize: 13, fontWeight: '600', lineHeight: 15 },
   fullX: { color: TEXT, fontSize: 15, fontWeight: '700' },
   fullErr: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20, gap: 8 },

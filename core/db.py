@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS threads(
 CREATE INDEX IF NOT EXISTS idx_threads_bot ON threads(bot_id, updated_at);
 CREATE TABLE IF NOT EXISTS groups(
   id TEXT PRIMARY KEY, name TEXT, goal TEXT DEFAULT '', lead_bot TEXT DEFAULT '', owner TEXT DEFAULT '',
-  members TEXT DEFAULT '[]', thread_id TEXT, kind TEXT DEFAULT 'group', created_at REAL
+  members TEXT DEFAULT '[]', roles TEXT DEFAULT '{}', thread_id TEXT, kind TEXT DEFAULT 'group', created_at REAL
 );
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, author TEXT, role TEXT,
@@ -112,6 +112,12 @@ CREATE TABLE IF NOT EXISTS triggers(
   enabled INTEGER DEFAULT 1, fire_count INTEGER DEFAULT 0, created_at REAL, last_fired_at REAL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_triggers_bot ON triggers(bot_id);
+CREATE TABLE IF NOT EXISTS trigger_deliveries(
+  trigger_id TEXT NOT NULL, event_key TEXT NOT NULL, received_at REAL NOT NULL,
+  status TEXT DEFAULT 'queued', thread_id TEXT DEFAULT '', error TEXT DEFAULT '',
+  PRIMARY KEY(trigger_id,event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_trigger_deliveries_time ON trigger_deliveries(received_at);
 CREATE TABLE IF NOT EXISTS usage(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, bot_id TEXT, turn_id TEXT, profile TEXT, model TEXT,
   input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0
@@ -207,7 +213,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs(
 CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_bot ON scheduled_jobs(bot_id);
 CREATE TABLE IF NOT EXISTS files(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', name TEXT DEFAULT '', path TEXT DEFAULT '',
-  size INTEGER DEFAULT 0, mime TEXT DEFAULT '', created_at REAL
+  size INTEGER DEFAULT 0, mime TEXT DEFAULT '', pinned INTEGER DEFAULT 0, created_at REAL
 );
 CREATE TABLE IF NOT EXISTS pages(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', title TEXT NOT NULL,
@@ -226,6 +232,47 @@ CREATE TABLE IF NOT EXISTS contacts(
 CREATE TABLE IF NOT EXISTS invoices(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', client TEXT DEFAULT '', amount REAL DEFAULT 0,
   status TEXT DEFAULT 'draft', created_at REAL
+);
+CREATE TABLE IF NOT EXISTS purchase_orders(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', order_number TEXT DEFAULT '', supplier TEXT DEFAULT '',
+  amount REAL DEFAULT 0, currency TEXT DEFAULT 'USD', status TEXT DEFAULT 'open', source_file_id TEXT DEFAULT '', created_at REAL
+);
+CREATE TABLE IF NOT EXISTS quotes(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', customer TEXT DEFAULT '',
+  total REAL DEFAULT 0, currency TEXT DEFAULT 'USD', items TEXT DEFAULT '[]', sources TEXT DEFAULT '[]',
+  expires_at TEXT DEFAULT '', status TEXT DEFAULT 'draft', created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_quotes_owner_time ON quotes(owner, created_at);
+CREATE TABLE IF NOT EXISTS candidates(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', name TEXT DEFAULT '', email TEXT DEFAULT '',
+  profile_url TEXT DEFAULT '', source_url TEXT DEFAULT '', evidence TEXT DEFAULT '', fit_score INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'review', contacted_at REAL DEFAULT 0, outcome TEXT DEFAULT '', created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_owner_email ON candidates(owner, lower(email)) WHERE email!='';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_owner_profile ON candidates(owner, lower(profile_url)) WHERE profile_url!='';
+CREATE TABLE IF NOT EXISTS sales_leads(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', contact_name TEXT DEFAULT '', email TEXT DEFAULT '',
+  company TEXT DEFAULT '', source_url TEXT DEFAULT '', signal TEXT DEFAULT '', evidence TEXT DEFAULT '', score INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'review', draft_id TEXT DEFAULT '', outcome TEXT DEFAULT '', created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_leads_owner_email ON sales_leads(owner, lower(email)) WHERE email!='';
+CREATE TABLE IF NOT EXISTS support_cases(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', provider TEXT DEFAULT '', ticket_id TEXT DEFAULT '',
+  title TEXT DEFAULT '', issue TEXT DEFAULT '', evidence TEXT DEFAULT '', draft_response TEXT DEFAULT '', status TEXT DEFAULT 'review',
+  resolution TEXT DEFAULT '', knowledge_url TEXT DEFAULT '', created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_support_cases_owner_provider_ticket ON support_cases(owner, lower(provider), lower(ticket_id)) WHERE ticket_id!='';
+CREATE TABLE IF NOT EXISTS purchases(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', title TEXT DEFAULT '', seller TEXT DEFAULT '',
+  source_url TEXT DEFAULT '', items TEXT DEFAULT '[]', currency TEXT DEFAULT 'USD', total REAL DEFAULT 0,
+  status TEXT DEFAULT 'review', order_id TEXT DEFAULT '', outcome_evidence TEXT DEFAULT '', carrier TEXT DEFAULT '',
+  tracking_url TEXT DEFAULT '', eta TEXT DEFAULT '', created_at REAL, updated_at REAL
+);
+CREATE TABLE IF NOT EXISTS travel_plans(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', kind TEXT DEFAULT '', title TEXT DEFAULT '',
+  source_url TEXT DEFAULT '', starts_at TEXT DEFAULT '', ends_at TEXT DEFAULT '', party_size INTEGER DEFAULT 1,
+  currency TEXT DEFAULT 'USD', total REAL DEFAULT 0, details TEXT DEFAULT '{}', status TEXT DEFAULT 'review',
+  confirmation_id TEXT DEFAULT '', outcome_evidence TEXT DEFAULT '', created_at REAL, updated_at REAL
 );
 CREATE TABLE IF NOT EXISTS expenses(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', category TEXT DEFAULT '', amount REAL DEFAULT 0,
@@ -283,6 +330,7 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("turns", "last_checkin_at", "REAL DEFAULT 0"),
               ("engineering_releases", "bundle_path", "TEXT DEFAULT ''"),
               ("engineering_tasks", "last_check_output", "TEXT DEFAULT ''"),
+              ("triggers", "provider", "TEXT DEFAULT 'token'"),
               ("bots", "avatar", "TEXT DEFAULT ''"),
               ("bots", "label", "TEXT DEFAULT ''"),
               ("bots", "pinned", "INTEGER DEFAULT 0"),
@@ -292,6 +340,7 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("threads", "mcp_context", "TEXT DEFAULT ''"),
               ("device_jobs", "owner", "TEXT DEFAULT ''"),
               ("groups", "owner", "TEXT DEFAULT ''"),
+              ("groups", "roles", "TEXT DEFAULT '{}'"),
               ("usage", "owner", "TEXT DEFAULT ''"),
               ("mcp_servers", "owner", "TEXT DEFAULT ''"),
               ("mcp_servers", "auth_mode", "TEXT DEFAULT 'none'"),
@@ -308,12 +357,26 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("notifications", "owner", "TEXT DEFAULT ''"),
               ("engineering_tasks", "thread_id", "TEXT DEFAULT ''"),
               ("files", "sha256", "TEXT DEFAULT ''"),
+              ("files", "pinned", "INTEGER DEFAULT 0"),
+              ("files", "bot_id", "TEXT DEFAULT ''"),
               ("files", "kind", "TEXT DEFAULT 'binary'"),
               ("files", "status", "TEXT DEFAULT 'stored'"),
               ("files", "preview", "TEXT DEFAULT ''"),
               ("files", "processing_error", "TEXT DEFAULT ''"),
               ("files", "source", "TEXT DEFAULT 'upload'"),
               ("files", "updated_at", "REAL DEFAULT 0"),
+              ("invoices", "currency", "TEXT DEFAULT 'USD'"),
+              ("invoices", "invoice_number", "TEXT DEFAULT ''"),
+              ("invoices", "due_date", "TEXT DEFAULT ''"),
+              ("invoices", "line_items", "TEXT DEFAULT '[]'"),
+              ("invoices", "source_file_id", "TEXT DEFAULT ''"),
+              ("invoices", "po_number", "TEXT DEFAULT ''"),
+              ("invoices", "match_result", "TEXT DEFAULT ''"),
+              ("expenses", "merchant", "TEXT DEFAULT ''"),
+              ("expenses", "currency", "TEXT DEFAULT 'USD'"),
+              ("expenses", "expense_date", "TEXT DEFAULT ''"),
+              ("expenses", "receipt_file_id", "TEXT DEFAULT ''"),
+              ("expenses", "status", "TEXT DEFAULT 'review'"),
               ("scheduled_jobs", "thread_id", "TEXT DEFAULT ''"),
               ("scheduled_jobs", "run_at", "REAL DEFAULT 0"),
               ("scheduled_jobs", "kind", "TEXT DEFAULT 'cron'" ),

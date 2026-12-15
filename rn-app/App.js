@@ -468,6 +468,7 @@ function ZbRoot() {
         onNewChat={() => newChatFor(chat.bot)}
         onThreadsRefresh={refreshThreads}
         onBack={() => { popScreen(); }}
+        onGoSkills={() => pushScreen('skills')}
         onEvent={chatHandler}
         onMenu={() => setMenuOpen(true)}
         modalOpenRef={modalOpenRef}

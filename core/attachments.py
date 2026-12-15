@@ -18,6 +18,8 @@ import json
 import mimetypes
 import os
 import re
+import shutil
+import subprocess
 import time
 import zipfile
 import xml.etree.ElementTree as ET
@@ -40,6 +42,7 @@ TEXT_EXTS = {
     ".cfg", ".sh", ".bat", ".ps1", ".sql", ".rst", ".tex", ".env", ".env.example",
 }
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"}
 
 
 class AttachmentError(ValueError):
@@ -80,6 +83,8 @@ def classify(raw: bytes, name: str, declared: str = "") -> tuple[str, str]:
         return "image", "image/webp"
     if ext in IMAGE_EXTS or mime.startswith("image/"):
         return "image", mime if mime.startswith("image/") else "application/octet-stream"
+    if ext in VIDEO_EXTS or mime.startswith("video/"):
+        return "video", mime if mime.startswith("video/") else (mimetypes.guess_type(name)[0] or "video/mp4")
     if ext == ".docx" or mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         return "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     if ext in (".xlsx", ".xlsm") or "spreadsheetml" in mime:
@@ -310,6 +315,26 @@ def inspect(path: Path, *, kind: str | None = None, mime: str = "") -> dict[str,
                 out["preview"] = ocr
             elif state.startswith("unavailable"):
                 out["status"] = "needs_ocr"
+            return out
+        if kind == "video":
+            ffprobe = shutil.which("ffprobe")
+            if ffprobe:
+                try:
+                    proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_name,width,height",
+                                           "-of", "json", str(path)], capture_output=True, text=True, timeout=8, check=False)
+                    if proc.returncode == 0:
+                        meta = json.loads(proc.stdout or "{}")
+                        streams = meta.get("streams") or []
+                        video_stream = next((x for x in streams if x.get("width") and x.get("height")), {})
+                        duration = float((meta.get("format") or {}).get("duration") or 0)
+                        out.update({"duration_seconds": max(0, duration), "width": video_stream.get("width"),
+                                    "height": video_stream.get("height"), "codec": str(video_stream.get("codec_name") or "")[:40]})
+                        out["preview"] = f"Video · {duration:.1f} seconds · {video_stream.get('width', '?')}×{video_stream.get('height', '?')}" if duration else "Video attachment"
+                        return out
+                except Exception:
+                    pass
+            out["status"] = "stored"
+            out["preview"] = "Video attached. Frame analysis is available when ffmpeg is installed on the server."
             return out
         if kind == "text":
             raw = path.read_bytes()[:MAX_PREVIEW_BYTES]

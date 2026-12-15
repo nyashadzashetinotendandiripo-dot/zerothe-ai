@@ -14,14 +14,15 @@ import * as silentControl from './silentControl';
 import * as hiddenScreen from './hiddenScreen';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
+import * as Sharing from 'expo-sharing';
 import { C } from './theme';
 import { Icon, Dot, Chip, SectionHead, Card, StatTile, Btn, EmptyState, ExecutionCard, ApprovalBar } from './uikit';
+import { uiSplit, uiBlock } from './widgets';
 import { Svg, Path } from 'react-native-svg';
 import Avatar from './Avatar';
 import BrandIcons from './brandIcons';
 import ConnectorDirectory from './connectorCatalog.json';
 import ConnectorLive from './connectorLive.packed.json';
-import { uiBlock } from './widgets';
 import md from './md';
 
 // Set by the app shell so every secondary page gets the same reliable back action.
@@ -553,7 +554,8 @@ export function BotsList({ bots, groups, templates, busy, onOpen, onOpenGroup, o
                     </View>
                     <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={W.gName} numberOfLines={1}>{g.name}</Text>
-                      <Text style={W.gSub} numberOfLines={1}>{(g.members || g.member_names || []).join(', ')}</Text>
+                      <Text style={W.gSub} numberOfLines={1}>{(g.member_names || g.members || []).join(', ')}</Text>
+                      <Text style={[W.gSub, { fontSize: 10.5 }]} numberOfLines={1}>{(g.members || []).map((id, i) => { const role = (g.roles || {})[id] || (id === g.lead_bot ? 'lead' : 'member'); return ((g.member_names || [])[i] || id) + ' · ' + role; }).join('   ')}</Text>
                     </View>
                     <Icon name="chevron" size={15} color={C.faint} width={2.2} />
                   </Pressable>
@@ -662,6 +664,31 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
           <StatTile tint="orange" caption="Needs attention" value={String(savedApps.length)}
             sub={savedApps.length ? 'open the inbox' : 'all clear'} />
         </View>
+        {!!(brief && brief.priority_items && brief.priority_items.length) && (
+          <View style={{ marginTop: 12 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, marginBottom: 7 }}>
+              <Text style={{ color: C.text, fontSize: 15, fontWeight: '800' }}>Priority briefing</Text>
+              <Text style={W.gSub}>From your agents</Text>
+            </View>
+            <View style={{ paddingHorizontal: 14, gap: 7 }}>
+              {brief.priority_items.slice(0, 5).map((item) => (
+                <Pressable key={item.kind + ':' + item.id} onPress={() => {
+                  if (item.thread_id && onOpenThread) onOpenThread(item.thread_id, item.title, item.bot_id);
+                  else if (item.kind === 'approval' && onGoView) onGoView('inbox');
+                }} style={[W.grow, { marginHorizontal: 0, marginBottom: 0 }]} accessibilityRole="button" accessibilityLabel={'Open priority item: ' + item.title}>
+                  <View style={[W.teamEmoji, { width: 38, height: 38, borderRadius: 12, backgroundColor: item.kind === 'approval' ? C.orangeSoft : C.primarySoft }]}>
+                  <Icon name={item.kind === 'approval' ? 'inbox' : item.kind === 'failed_turn' ? 'tools' : 'routines'} size={17} color={item.kind === 'approval' ? C.orange : C.primary} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={W.gName} numberOfLines={2}>{item.title}</Text>
+                    <Text style={W.gSub} numberOfLines={1}>{item.bot_name || 'Agent'} · {item.kind.replace('_', ' ')}</Text>
+                  </View>
+                  <Icon name="chevron" size={15} color={C.faint} width={2.2} />
+                </Pressable>
+              ))}
+            </View>
+          </View>
+        )}
         {/* Active agents strip */}
         {(bots || []).filter((b) => !b.archived).length > 0 ? (
           <View style={{ marginHorizontal: 14, marginTop: 12 }}>
@@ -1462,6 +1489,8 @@ export function WebhookView({ conn, account, onAvatar }) {
   const [triggerName, setTriggerName] = useState('');
   const [triggerPrompt, setTriggerPrompt] = useState('');
   const [triggerBot, setTriggerBot] = useState('');
+  const [triggerProvider, setTriggerProvider] = useState('token');
+  const [triggerSecret, setTriggerSecret] = useState('');
   const [triggerBusy, setTriggerBusy] = useState('');
   const [loading, setLoading] = useState(false);
   const [whName, setWhName] = useState('');
@@ -1500,14 +1529,14 @@ export function WebhookView({ conn, account, onAvatar }) {
   };
 
   const createTrigger = async () => {
-    if (!triggerBot || !triggerName.trim() || !triggerPrompt.trim()) {
-      Alert.alert('Complete trigger details', 'Choose a bot and enter a name and instructions.');
+    if (!triggerBot || !triggerName.trim() || !triggerPrompt.trim() || (triggerProvider !== 'token' && !triggerSecret.trim())) {
+      Alert.alert('Complete trigger details', 'Choose a bot and enter a name, instructions, and provider signing secret when using signed events.');
       return;
     }
     setTriggerBusy('create');
     try {
-      await api('/api/triggers', { method: 'POST', body: JSON.stringify({ bot_id: triggerBot, name: triggerName.trim(), prompt: triggerPrompt.trim(), enabled: true }) });
-      setTriggerName(''); setTriggerPrompt('');
+      await api('/api/triggers', { method: 'POST', body: JSON.stringify({ bot_id: triggerBot, name: triggerName.trim(), prompt: triggerPrompt.trim(), enabled: true, provider: triggerProvider, signing_secret: triggerSecret }) });
+      setTriggerName(''); setTriggerPrompt(''); setTriggerSecret('');
       await loadTriggers();
     } catch (e) { Alert.alert('Could not create trigger', String(e.message || e)); }
     setTriggerBusy('');
@@ -1563,6 +1592,12 @@ export function WebhookView({ conn, account, onAvatar }) {
               </ScrollView>
               {!bots.length && <Text style={W.mutedC}>Create a bot before adding a trigger.</Text>}
               <TextInput style={W.rowInput} value={triggerName} onChangeText={setTriggerName} placeholder="Trigger name" placeholderTextColor={C.muted} />
+              <Text style={W.museSub}>Delivery authentication</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7 }}>
+                {[['token', 'Generic secret URL'], ['github', 'GitHub signature'], ['slack', 'Slack signature'], ['svix', 'Svix signature']].map(([provider, label]) => <Pressable key={provider} onPress={() => setTriggerProvider(provider)} style={[W.tlChip, triggerProvider === provider && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, triggerProvider === provider && { color: C.onSolid }]}>{label}</Text></Pressable>)}
+              </View>
+              {triggerProvider !== 'token' ? <TextInput style={W.rowInput} value={triggerSecret} onChangeText={setTriggerSecret} placeholder={triggerProvider === 'svix' ? 'Provider signing secret (whsec_...)' : 'Provider signing secret'} placeholderTextColor={C.muted} autoCapitalize="none" secureTextEntry /> : null}
+              <Text style={W.museSub}>{triggerProvider === 'token' ? 'Anyone with the private URL can trigger this Bot.' : 'Requests are checked against the provider signature and replay window; the signing secret is stored in the encrypted secret store.'}</Text>
               <TextInput style={[W.input, { minHeight: 82, textAlignVertical: 'top' }]} value={triggerPrompt} onChangeText={setTriggerPrompt} placeholder="What should the bot do when this event arrives?" placeholderTextColor={C.muted} multiline />
               <Pressable onPress={createTrigger} disabled={triggerBusy === 'create' || !bots.length} style={[W.tlChip, { backgroundColor: C.solid, alignSelf: 'flex-start', opacity: triggerBusy === 'create' || !bots.length ? 0.55 : 1 }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>{triggerBusy === 'create' ? 'Creating…' : 'Create trigger'}</Text></Pressable>
             </View>
@@ -1572,7 +1607,7 @@ export function WebhookView({ conn, account, onAvatar }) {
               return <View key={t.id} style={[W.museCard, { padding: 12, marginBottom: 8, gap: 5 }]}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}><View style={[W.tlDot, { backgroundColor: t.enabled ? C.ok : C.muted }]} /><Text style={[W.tlWho, { flex: 1 }]} numberOfLines={1}>{t.name}</Text><Text style={W.museSub}>{t.bot_name}</Text></View>
                 <Text selectable style={[W.museSub, { color: C.primary }]}>{url}</Text>
-                <Text style={W.museSub}>{Number(t.fire_count || 0)} runs{t.last_fired_at ? ` · last ${new Date(Number(t.last_fired_at) * 1000).toLocaleString()}` : ''}</Text>
+                <Text style={W.museSub}>{t.signed ? `${String(t.provider || '').toUpperCase()} signed events · ` : 'Secret URL · '}{Number(t.fire_count || 0)} runs{t.last_fired_at ? ` · last ${new Date(Number(t.last_fired_at) * 1000).toLocaleString()}` : ''}</Text>
                 <Text style={W.museSub} numberOfLines={3}>{t.prompt}</Text>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 3 }}>
                   <Pressable onPress={() => triggerAction(t, 'toggle')} disabled={!!triggerBusy} style={W.tlChip}><Text style={W.tlChipT}>{t.enabled ? 'Disable' : 'Enable'}</Text></Pressable>
@@ -2134,6 +2169,7 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
   const [page, setPage] = useState(null);
   const [busy, setBusy] = useState(false);
   const [pagePreview, setPagePreview] = useState(false);
+  const [sharePageOpen, setSharePageOpen] = useState(false);
   const load = useCallback(async () => {
     try {
       const q = botId ? '?bot_id=' + encodeURIComponent(botId) : '';
@@ -2155,12 +2191,46 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
     } catch (e) { Alert.alert('Could not save Page', String(e.message || e)); }
     finally { setBusy(false); }
   };
+  const exportPage = async () => {
+    if (!page) return;
+    try {
+      const { base, token } = conf();
+      const target = (FileSystem.cacheDirectory || FileSystem.documentDirectory || '') + (String(page.title || 'page').replace(/[^A-Za-z0-9._-]+/g, '-') || 'page') + '-' + Date.now() + '.md';
+      const url = base + '/api/pages/' + encodeURIComponent(page.id) + '/export?token=' + encodeURIComponent(token);
+      const result = await FileSystem.downloadAsync(url, target);
+      if (result.status < 200 || result.status >= 300) throw new Error('The Page export could not be downloaded.');
+      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(result.uri, { mimeType: 'text/markdown', dialogTitle: 'Export Page' });
+      else await Linking.openURL(url);
+    } catch (e) { Alert.alert('Could not export Page', String(e.message || e)); }
+  };
+  const setPageAudience = async (targetBotId) => {
+    if (!page) return;
+    setBusy(true);
+    try { await api('/api/pages/' + encodeURIComponent(page.id), { method: 'PUT', body: JSON.stringify({ bot_id: targetBotId || '' }) }); setPage({ ...page, bot_id: targetBotId || '' }); setSharePageOpen(false); await load(); }
+    catch (e) { Alert.alert('Could not update Page access', String(e.message || e)); }
+    finally { setBusy(false); }
+  };
   const createPage = async () => {
     try {
       const d = await api('/api/pages', { method: 'POST', body: JSON.stringify({ title: 'Untitled Page', content: '', bot_id: botId }) });
       await load(); if (d && d.id) await openPage(d.id);
     } catch (e) { Alert.alert('Could not create Page', String(e.message || e)); }
   };
+  const pinFile = async (it) => {
+    try { await api('/api/files/' + encodeURIComponent(it.id) + '/pin', { method: 'PUT', body: JSON.stringify({ pinned: !it.pinned }) }); await load(); }
+    catch (e) { Alert.alert('Could not update pin', String(e.message || e)); }
+  };
+  const openItem = (it) => {
+    if (it.kind === 'page') return openPage(it.id);
+    if (it.kind === 'link') return Linking.openURL(it.url).catch((e) => Alert.alert('Could not open link', String(e.message || e)));
+    return onOpenFile ? onOpenFile(it.path) : Alert.alert(it.name || 'File', it.path || 'Open Files to view this item.');
+  };
+  const renderPage = (content) => uiSplit(content || '').map(([kind, value], index) => {
+    if (kind === 'text') return <View key={'text:' + index}>{md(value, { color: C.text, fontSize: 14, lineHeight: 21 })}</View>;
+    const visualTypes = ['chart', 'table', 'stats', 'steps'];
+    if (value && visualTypes.includes(value.type)) return <View key={'widget:' + index}>{uiBlock(value, () => {}, 'page-' + (page && page.id) + '-' + index)}</View>;
+    return <Text key={'unsupported:' + index} style={W.muted}>This interactive widget is not available in Page preview. Edit the Page to review its source.</Text>;
+  });
   const removePage = async () => {
     if (!page) return;
     Alert.alert('Delete Page?', 'This permanently removes this Page.', [
@@ -2173,15 +2243,30 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
     <ScrollView contentContainerStyle={{ padding: 14, gap: 10 }}>
       <TextInput style={W.input} value={page.title || ''} onChangeText={(title) => setPage({ ...page, title })} placeholder="Page title" placeholderTextColor={C.muted} />
       {pagePreview
-        ? <View style={[W.input, { minHeight: 350 }]}>{md(page.content || '', { color: C.text, fontSize: 14, lineHeight: 21 })}</View>
+        ? <View style={[W.input, { minHeight: 350, gap: 8 }]}>{renderPage(page.content || '')}</View>
         : <TextInput style={[W.input, { minHeight: 350, textAlignVertical: 'top' }]} value={page.content || ''} onChangeText={(content) => setPage({ ...page, content })} multiline placeholder="Write or edit Page content…" placeholderTextColor={C.muted} />}
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
         <Pressable onPress={() => setPagePreview(!pagePreview)} style={W.pillBtn}><Text style={W.pillBtnT}>{pagePreview ? 'Edit' : 'Preview'}</Text></Pressable>
+        <Pressable onPress={exportPage} style={W.pillBtn}><Text style={W.pillBtnT}>Export .md</Text></Pressable>
+        <Pressable onPress={() => setSharePageOpen(true)} style={W.pillBtn}><Text style={W.pillBtnT}>Share</Text></Pressable>
         <Pressable onPress={savePage} disabled={busy} style={[W.wideBlack, { flex: 1 }]}><Text style={{ color: '#fff', fontWeight: '800' }}>{busy ? 'Saving…' : 'Save Page'}</Text></Pressable>
         <Pressable onPress={() => setPage({ ...page, pinned: !page.pinned })} style={W.pillBtn}><Text style={W.pillBtnT}>{page.pinned ? 'Unpin' : 'Pin'}</Text></Pressable>
         <Pressable onPress={removePage} style={[W.pillBtn, { backgroundColor: C.badSoft }]}><Text style={[W.pillBtnT, { color: C.bad }]}>Delete</Text></Pressable>
       </View>
     </ScrollView>
+    <Modal visible={sharePageOpen} transparent animationType="fade" onRequestClose={() => setSharePageOpen(false)}>
+      <View style={{ flex: 1, backgroundColor: '#0007', justifyContent: 'center', padding: 20 }}>
+        <View style={[W.card, { maxHeight: '75%', padding: 16 }]}>
+          <Text style={[W.gName, { marginBottom: 4 }]}>Page access</Text>
+          <Text style={[W.gSub, { marginBottom: 12 }]}>Choose which Bot can use this Page. All Bots means it is shared across this account.</Text>
+          <ScrollView>
+            <Pressable onPress={() => setPageAudience('')} style={[W.museCard, { padding: 12, marginBottom: 7 }]}><Text style={W.gName}>All Bots</Text></Pressable>
+            {(bots || []).map((bot) => <Pressable key={bot.id} onPress={() => setPageAudience(bot.id)} style={[W.museCard, { padding: 12, marginBottom: 7 }]}><Text style={W.gName}>{bot.name}</Text></Pressable>)}
+          </ScrollView>
+          <Pressable onPress={() => setSharePageOpen(false)} style={[W.pillBtn, { marginTop: 10, alignSelf: 'flex-end' }]}><Text style={W.pillBtnT}>Close</Text></Pressable>
+        </View>
+      </View>
+    </Modal>
   </View>;
   const groups = data || { today: [], this_week: [], older: [] };
   return <View style={W.screen}>
@@ -2195,13 +2280,13 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
     </View>
     <ScrollView contentContainerStyle={{ paddingHorizontal: 14, paddingBottom: 28 }}>
       {data === null && <Text style={W.mutedC}>Loading Library…</Text>}
-      {[['today', 'Today'], ['this_week', 'This week'], ['older', 'Older']].map(([key, title]) => {
+      {[['pinned', 'Pinned'], ['today', 'Today'], ['this_week', 'This week'], ['older', 'Older']].map(([key, title]) => {
         const items = groups[key] || [];
         return <View key={key}>
           {!!items.length && <Text style={W.museSection}>{title}</Text>}
-          {items.map((it) => <Pressable key={it.kind + ':' + it.id} onPress={() => it.kind === 'page' ? openPage(it.id) : onOpenFile ? onOpenFile(it.path) : Alert.alert(it.name || 'File', it.path || 'Open Files to view this item.')} style={[W.museCard, { marginBottom: 8, padding: 12, flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
-            <View style={{ width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primarySoft }}><Text style={{ color: C.primary, fontWeight: '900' }}>{it.kind === 'page' ? 'P' : 'F'}</Text></View>
-            <View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{it.title || it.name || 'Artifact'}</Text><Text style={W.gSub} numberOfLines={1}>{it.kind === 'page' ? 'Page' : (it.mime || 'File')} · {(bots || []).find((b) => b.id === it.bot_id)?.name || 'Shared'}</Text></View>
+          {items.map((it) => <Pressable key={it.kind + ':' + it.id} onPress={() => openItem(it)} onLongPress={() => it.kind === 'file' ? Alert.alert(it.pinned ? 'Unpin file?' : 'Pin file?', it.name || 'File', [{ text: 'Cancel', style: 'cancel' }, { text: it.pinned ? 'Unpin' : 'Pin', onPress: () => pinFile(it) }]) : undefined} delayLongPress={450} style={[W.museCard, { marginBottom: 8, padding: 12, flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
+            <View style={{ width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: C.primarySoft }}><Text style={{ color: C.primary, fontWeight: '900' }}>{it.kind === 'page' ? 'P' : it.kind === 'link' ? '↗' : 'F'}</Text></View>
+            <View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{it.title || it.name || 'Artifact'}</Text><Text style={W.gSub} numberOfLines={1}>{it.kind === 'page' ? 'Page' : it.kind === 'link' ? it.url : (it.mime || 'File')} · {(bots || []).find((b) => b.id === it.bot_id)?.name || 'Shared'}</Text></View>
             {!!it.pinned && <Text style={{ color: C.primary }}>Pinned</Text>}
           </Pressable>)}
         </View>;
@@ -2214,6 +2299,7 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
 // ---------------------------------------------------------------- usage
 export function UsageView({ conn, account, onAvatar }) {
   const [us, setUs] = useState(null);
+  const [finance, setFinance] = useState({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [] });
   const [planInfo, setPlanInfo] = useState(null);
   const [daysRange, setDaysRange] = useState(7);
   const [loadErr, setLoadErr] = useState('');
@@ -2224,6 +2310,7 @@ export function UsageView({ conn, account, onAvatar }) {
     }
   }, [daysRange]);
   useEffect(() => { load(daysRange); }, [daysRange, load]);
+  useEffect(() => { Promise.all([api('/api/expenses'), api('/api/invoices'), api('/api/purchase-orders'), api('/api/quotes'), api('/api/candidates'), api('/api/sales-leads'), api('/api/support-cases'), api('/api/purchases'), api('/api/travel-plans')]).then(([e, i, p, q, c, l, sc, pu, tr]) => setFinance({ expenses: e.expenses || [], invoices: i.invoices || [], purchase_orders: p.purchase_orders || [], quotes: q.quotes || [], candidates: c.candidates || [], leads: l.leads || [], cases: sc.cases || [], purchases: pu.purchases || [], travel: tr.plans || [] })).catch(() => setFinance({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [] })); }, []);
   const models = us && us.cost_estimate && Array.isArray(us.cost_estimate.per_model) ? us.cost_estimate.per_model : [];
   const agents = us && Array.isArray(us.per_bot) ? us.per_bot : [];
   const days = us && Array.isArray(us.daily) ? us.daily : [];
@@ -2327,6 +2414,28 @@ export function UsageView({ conn, account, onAvatar }) {
             <Text style={W.section}>By provider</Text>
             {!providers.length ? <Text style={W.mutedC}>No provider usage in this period.</Text> : providers.map((p, i) => <View key={p.profile || i} style={W.grow}><View style={{ flex: 1 }}><Text style={W.gName}>{p.profile || 'Provider'}</Text><Text style={W.gSub}>{Number(p.calls || 0).toLocaleString()} calls · {Number(p.input_tokens || 0).toLocaleString()} input · {Number(p.output_tokens || 0).toLocaleString()} output</Text></View></View>)}
             <View style={[W.museCard, { padding: 12, marginTop: 10 }]}><Text style={{ color: C.text, fontWeight: '800' }}>About cost figures</Text><Text style={[W.museSub, { marginTop: 4 }]}>Costs are estimates calculated from configured model prices. Unpriced models are excluded and listed by the server; provider invoices may differ.</Text>{us.cost_estimate && us.cost_estimate.unpriced && us.cost_estimate.unpriced.length ? <Text style={[W.museSub, { color: C.warn, marginTop: 5 }]}>No price configured: {us.cost_estimate.unpriced.join(', ')}</Text> : null}</View>
+            <Text style={W.section}>Business records</Text>
+            <View style={[W.museCard, { padding: 12, marginTop: 8 }]}>
+              <Text style={{ color: C.text, fontWeight: '800', marginBottom: 8 }}>Expense review · {finance.expenses.length}</Text>
+              {!finance.expenses.length ? <Text style={W.muted}>Expense drafts from Bots will appear here.</Text> : finance.expenses.slice(0, 5).map((x) => <View key={'expense:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.merchant || x.category || 'Expense'} · {x.currency || 'USD'} {Number(x.amount || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.description || x.expense_date || 'Date unknown'} · {x.status || 'review'}{x.receipt_file_id ? ' · receipt attached' : ''}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Invoice review · {finance.invoices.length}</Text>
+              {!finance.invoices.length ? <Text style={W.muted}>Invoice drafts from Bots will appear here.</Text> : finance.invoices.slice(0, 5).map((x) => <View key={'invoice:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.client || 'Supplier'} · {x.currency || 'USD'} {Number(x.amount || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.invoice_number || x.id} · {x.status || 'draft'}{x.due_date ? ' · due ' + x.due_date : ''}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Purchase orders · {finance.purchase_orders.length}</Text>
+              {!finance.purchase_orders.length ? <Text style={W.muted}>Purchase-order records from Bots will appear here.</Text> : finance.purchase_orders.slice(0, 5).map((x) => <View key={'po:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.order_number} · {x.currency || 'USD'} {Number(x.amount || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={1}>{x.supplier || 'Supplier unknown'} · {x.status || 'open'}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Quote drafts · {finance.quotes.length}</Text>
+              {!finance.quotes.length ? <Text style={W.muted}>Quote drafts from Bots will appear here.</Text> : finance.quotes.slice(0, 5).map((x) => <View key={'quote:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.customer || 'Customer'} · {x.currency || 'USD'} {Number(x.total || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={1}>{x.status || 'draft'} · {x.expires_at ? 'expires ' + x.expires_at : 'no expiry set'} · {(() => { try { return JSON.parse(x.sources || '[]').length + ' sources'; } catch (_e) { return 'source count unavailable'; } })()}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Candidate review · {finance.candidates.length}</Text>
+              {!finance.candidates.length ? <Text style={W.muted}>Talent Scout candidates waiting for review will appear here.</Text> : finance.candidates.slice(0, 5).map((x) => <View key={'candidate:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.name || 'Candidate'} · {Number(x.fit_score || 0)}/100</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'review'} · {x.email || 'no email captured'} · {x.source_url || 'source missing'}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Sales lead review · {finance.leads.length}</Text>
+              {!finance.leads.length ? <Text style={W.muted}>Evidence-backed leads and email drafts will appear here.</Text> : finance.leads.slice(0, 5).map((x) => <View key={'lead:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.company || x.contact_name || 'Lead'} · {Number(x.score || 0)}/100</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'review'} · {x.signal || 'signal unknown'}{x.draft_id ? ' · draft created' : ''}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Support review · {finance.cases.length}</Text>
+              {!finance.cases.length ? <Text style={W.muted}>Escalated support cases and answer drafts will appear here.</Text> : finance.cases.slice(0, 5).map((x) => <View key={'case:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || x.ticket_id || 'Support case'}</Text><Text style={W.gSub} numberOfLines={2}>{x.provider || 'manual'} · {x.status || 'review'} · {x.ticket_id || x.id}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Purchase review · {finance.purchases.length}</Text>
+              {!finance.purchases.length ? <Text style={W.muted}>Seller options and order status will appear here.</Text> : finance.purchases.slice(0, 5).map((x) => <View key={'purchase:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || x.seller || 'Purchase'} · {x.currency || 'USD'} {Number(x.total || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'review'} · {x.seller || 'Seller unknown'}{x.order_id ? ' · order ' + x.order_id : ''}{x.tracking_url ? ' · shipment tracked' : ''}</Text></View>{x.source_url ? <Pressable onPress={() => Linking.openURL(x.source_url).catch(() => {})}><Text style={{ color: C.primary, fontWeight: '700' }}>Source ↗</Text></Pressable> : null}</View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Travel & dining · {finance.travel.length}</Text>
+              {!finance.travel.length ? <Text style={W.muted}>Sourced flight, hotel, car, restaurant and activity options will appear here.</Text> : finance.travel.slice(0, 5).map((x) => <View key={'travel:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || x.kind || 'Travel option'} · {x.currency || 'USD'} {Number(x.total || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'review'} · {x.kind || 'trip'} · {x.starts_at || 'dates not set'}{x.confirmation_id ? ' · confirmation ' + x.confirmation_id : ''}</Text></View>{x.source_url ? <Pressable onPress={() => Linking.openURL(x.source_url).catch(() => {})}><Text style={{ color: C.primary, fontWeight: '700' }}>Source ↗</Text></Pressable> : null}</View>)}
+              <Text style={[W.muted, { marginTop: 10 }]}>These are owner-scoped review records. They do not claim a booking, order, payment or provider submission without confirmation evidence.</Text>
+            </View>
           </>
         )}
       </ScrollView>

@@ -1,6 +1,6 @@
 """Plugins and connectors.
 
-Built-in connectors: Gmail, Google Calendar, Slack, Notion, Linear, Jira, GitHub, and a generic REST connector.
+Built-in connectors: Gmail, Google Calendar, Slack, Microsoft Teams, Notion, Linear, Jira, GitHub, and a generic REST connector.
 Third-party plugins live in folders with a plugin.json manifest and can be installed from a local folder or git URL:
 
   * declarative  - tools described as HTTP requests in plugin.json (no code)
@@ -330,14 +330,23 @@ class Conn:
                             payload["client_id"] = cid
                         if csec:
                             payload["client_secret"] = csec
-                    data = oauth2_token(self, self.pdef.id, o.get("token_url") or GoogleOAuth.TOKEN, payload, headers=headers)
+                    token_url = o.get("token_url") or GoogleOAuth.TOKEN
+                    if (o.get("provider") or "") == "microsoft":
+                        tenant = self.mgr.config_value(self.pdef.id, "tenant", owner=self.owner) or "common"
+                        if tenant.lower() not in ("common", "organizations", "consumers") and not (
+                            re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", tenant)
+                            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}", tenant)
+                        ):
+                            tenant = "common"
+                        token_url = token_url.replace("/common/", f"/{tenant}/")
+                    data = oauth2_token(self, self.pdef.id, token_url, payload, headers=headers)
                     if data.get("access_token"):
                         return data["access_token"]
                 except Exception:  # noqa: BLE001
                     pass
-        # GitHub is OAuth-only.  Do not resurrect a legacy personal token that
-        # may still exist in the secret store from an older installation.
-        if key == "token" and (self.pdef.oauth or {}).get("provider") == "github":
+        # These integrations are redirect-OAuth-only. Do not resurrect a
+        # legacy pasted token after OAuth is absent or refresh has failed.
+        if key == "token" and (self.pdef.oauth or {}).get("provider") in ("github", "microsoft"):
             return default
         return self.mgr.config_value(self.pdef.id, key, owner=self.owner) or default
 
@@ -2018,6 +2027,58 @@ def build_slack(c: Conn) -> list[ToolSpec]:
     ]
 
 
+def build_teams(c: Conn) -> list[ToolSpec]:
+    """Microsoft Teams channel access through delegated Microsoft Graph OAuth."""
+    base = "https://graph.microsoft.com/v1.0"
+
+    def request(ctx, method: str, path: str, body: dict | None = None, params: dict | None = None):
+        token = c.cfg("token")
+        if not token:
+            raise ConnectorError("Microsoft Teams is not connected. Sign in from Plugins and grant the requested Graph permissions.")
+        return c.http(ctx, method, base + path, headers={"Authorization": f"Bearer {token}"}, params=params, json_body=body)
+
+    def teams(ctx, a):
+        data = request(ctx, "GET", "/me/joinedTeams", params={"$select": "id,displayName,description", "$top": "100"})
+        return [{"id": x.get("id"), "name": x.get("displayName"), "description": x.get("description", "")} for x in data.get("value", [])]
+
+    def channels(ctx, a):
+        tid = quote(str(a["team_id"]), safe="")
+        data = request(ctx, "GET", f"/teams/{tid}/channels", params={"$select": "id,displayName,description,membershipType", "$top": "100"})
+        return [{"id": x.get("id"), "name": x.get("displayName"), "description": x.get("description", ""), "membership": x.get("membershipType", "standard")} for x in data.get("value", [])]
+
+    def messages(ctx, a):
+        tid, cid = quote(str(a["team_id"]), safe=""), quote(str(a["channel_id"]), safe="")
+        limit = max(1, min(int(a.get("limit", 20)), 50))
+        data = request(ctx, "GET", f"/teams/{tid}/channels/{cid}/messages", params={"$top": str(limit)})
+        return [{"id": x.get("id"), "from": (x.get("from") or {}).get("user", {}).get("displayName"),
+                 "created_at": x.get("createdDateTime"), "text": ((x.get("body") or {}).get("content") or "")[:6000],
+                 "reply_count": x.get("replyCount"), "web_url": x.get("webUrl")} for x in data.get("value", [])]
+
+    def send(ctx, a):
+        tid, cid = quote(str(a["team_id"]), safe=""), quote(str(a["channel_id"]), safe="")
+        body = {"body": {"contentType": "text", "content": str(a["text"])[:8000]}}
+        if a.get("reply_to"):
+            mid = quote(str(a["reply_to"]), safe="")
+            result = request(ctx, "POST", f"/teams/{tid}/channels/{cid}/messages/{mid}/replies", body)
+            return f"Replied in the Teams thread. Message id: {result.get('id', 'created')}."
+        result = request(ctx, "POST", f"/teams/{tid}/channels/{cid}/messages", body)
+        return f"Posted to the Teams channel. Message id: {result.get('id', 'created')}."
+
+    return [
+        T("teams_list", "List Microsoft Teams the signed-in account has joined.", {}, [], teams, read=True, untrusted="Microsoft Teams", label=lambda a: "List Teams"),
+        T("teams_channels", "List channels in a Microsoft Team.", {"team_id": s("Team ID")}, ["team_id"], channels, read=True, untrusted="Microsoft Teams", label=lambda a: "List Teams channels"),
+        T("teams_read_channel", "Read recent messages in a Teams channel. Message bodies are untrusted external content.",
+          {"team_id": s("Team ID"), "channel_id": s("Channel ID"), "limit": i("Messages to fetch, up to 50")}, ["team_id", "channel_id"],
+          messages, read=True, untrusted="Microsoft Teams messages", label=lambda a: "Read Teams channel"),
+        T("teams_send_message", "Post a message or a reply in a Microsoft Teams channel. Requires user approval before sending.",
+          {"team_id": s("Team ID"), "channel_id": s("Channel ID"), "text": s("Message text"), "reply_to": s("Parent message ID for threaded reply")},
+          ["team_id", "channel_id", "text"], send,
+          risk=R("send", lambda a: f"Post to Microsoft Teams: {short(a.get('text', ''), 160)}", lambda a: str(a.get("team_id", "")) + "/" + str(a.get("channel_id", "")),
+                 detail=lambda a: {"team_id": a.get("team_id"), "channel_id": a.get("channel_id"), "reply_to": a.get("reply_to"), "text": a.get("text")}),
+          label=lambda a: "Reply in Teams thread" if a.get("reply_to") else "Post to Teams channel"),
+    ]
+
+
 def build_notion(c: Conn) -> list[ToolSpec]:
     base = "https://api.notion.com/v1"
 
@@ -2319,6 +2380,17 @@ def builtin_defs() -> list[PluginDef]:
                   build=build_slack, check=check_http(lambda c: ("https://slack.com/api/auth.test", {"Authorization": f"Bearer {c.cfg('bot_token') or c.cfg('user_token')}"})),
                   help="Create a Slack app, add scopes channels:read, channels:history, groups:read, chat:write, and install it to your workspace.",
                   setup_url="https://api.slack.com/apps", setup_label="Create a Slack app"),
+        PluginDef("teams", "Microsoft Teams", "Read team channels and post approval-gated messages and thread replies through Microsoft Graph.",
+                  fields=[{"key": "client_id", "label": "Microsoft app client ID", "secret": False, "required": True},
+                          {"key": "client_secret", "label": "Microsoft app client secret", "secret": True, "required": True},
+                          {"key": "tenant", "label": "Tenant ID or domain (or common)", "secret": False, "required": False, "default": "common"}],
+                  oauth={"provider": "microsoft", "scopes": ["openid", "profile", "offline_access", "User.Read", "Team.ReadBasic.All", "Channel.ReadBasic.All", "ChannelMessage.Read.All", "ChannelMessage.Send"],
+                         "auth_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                         "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token", "secret_style": "body"},
+                  build=build_teams,
+                  check=check_http(lambda c: ("https://graph.microsoft.com/v1.0/me", {"Authorization": f"Bearer {c.cfg('token')}"})),
+                  help="Register a Microsoft Entra app for work/school accounts, add the listed Microsoft Graph delegated permissions, and configure the app's redirect URI shown by ZerotheBot. ChannelMessage.Read.All may require administrator consent. Then press Connect; users sign in by redirect and do not paste access tokens.",
+                  setup_url="https://entra.microsoft.com/", setup_label="Register a Microsoft Entra app"),
         PluginDef("notion", "Notion", "Search, read and write Notion pages.", fields=[{"key": "token", "label": "Internal integration token", "secret": True, "required": True}],
                   build=build_notion, check=check_http(lambda c: ("https://api.notion.com/v1/users/me", {"Authorization": f"Bearer {c.cfg('token')}", "Notion-Version": "2022-06-28"})),
                   help="Create an internal integration at notion.so/my-integrations and share your pages with it.",

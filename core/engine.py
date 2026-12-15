@@ -33,7 +33,7 @@ from .routines import Routines
 from .search import Search
 from .settings import Admin, Settings, plugin_allowed
 from .skills import Skills
-from .templates import TEAM_PRESET, template as get_template
+from .templates import COMMON_STYLE, TEAM_PRESET, template as get_template
 from .threads import Threads
 from .tooling import ToolSpec
 from .tools_builtin import builtin_tools
@@ -501,7 +501,8 @@ class Engine:
         t = get_template(tid)
         if not t:
             raise ValueError("Unknown template.")
-        bot = self.bots.create(name or t["name"], job=t["job"], instructions=t["instructions"], emoji=t["emoji"], approval_mode=t["approval_mode"], template=tid, owner=owner)
+        bot = self.bots.create(name or t["name"], job=t["job"], instructions=t["instructions"].rstrip() + "\n\n" + COMMON_STYLE,
+                               emoji=t["emoji"], approval_mode=t["approval_mode"], template=tid, owner=owner)
         for g in t["grants"]:
             pass   # access is requested by the Bot and approved by the user; nothing is pre-granted
         self.threads.main_thread(bot["id"], owner=owner)

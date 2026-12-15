@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import hashlib
+import json
 import math
 import os
 import re
@@ -120,10 +121,13 @@ RECORDER_JS = r"""
   addEventListener('change', e => { const el = e.target; const d = desc(el);
     const autocomplete = el.getAttribute('autocomplete') || '';
     const privatePhone = d.type === 'tel' || /(^|\s)tel([\s-]|$)/i.test(autocomplete) || /phone|mobile|telephone/i.test(d.label);
+    const privateEmail = d.type === 'email' || /email|e-mail|username|user name/i.test([d.label, d.name, d.id, autocomplete].join(' '));
     const privateCode = autocomplete.toLowerCase() === 'one-time-code' || /verification|one[ -]?time|otp|security code|auth code|\bpin\b/i.test([d.label, d.name, d.id, autocomplete].join(' '));
-    const secret = d.type === 'password' || /^cc-/i.test(autocomplete) || privatePhone || privateCode;
+    const privatePayment = /^cc-/i.test(autocomplete) || /card number|credit card|cvv|cvc|security code/i.test([d.label, d.name, d.id].join(' '));
+    const privateIdentity = /first name|last name|full name|street address|home address|postal code|zip code|date of birth|birth date/i.test([d.label, d.name, d.id, autocomplete].join(' '));
+    const secret = d.type === 'password' || privatePayment || privatePhone || privateCode;
     send(Object.assign({action: d.tag === 'select' ? 'select' : (d.type === 'checkbox' || d.type === 'radio' ? 'toggle' : 'type'),
-      value: secret ? (privatePhone ? '<private: phone number>' : (privateCode ? '<secret: verification code>' : '<secret: user typed it>')) : String(el.value || '').slice(0, 200)}, d)); }, true);
+      value: secret ? (privatePhone ? '<private: phone number>' : (privateCode ? '<secret: verification code>' : '<secret: payment or credential input>')) : (privateEmail ? '<private: email or username>' : (privateIdentity ? '<private: personal information>' : String(el.value || '').slice(0, 200)))}, d)); }, true);
   addEventListener('keydown', e => { if (['Enter', 'Escape', 'Tab'].includes(e.key)) send(Object.assign({action: 'press', key: e.key}, desc(e.target))); }, true);
   addEventListener('submit', e => send(Object.assign({action: 'submit'}, desc(e.target))), true);
 })();
@@ -169,6 +173,7 @@ class Screen:
     # -- page management ------------------------------------------------------
     async def ensure_page(self):
         ctx = await self.host._context(self.owner, self.bot_id)
+        await self.host.apply_shared_session(ctx, self.owner, self.bot_id)
         if not self._page_is_usable(self.page, ctx):
             self.pages = [p for p in self.pages if self._page_is_usable(p, ctx)]
             if self.pages:
@@ -196,6 +201,8 @@ class Screen:
         page.on("close", lambda *_: self._closed(page))
         page.on("crash", lambda *_: self._crashed(page))
         page.on("response", self._response)
+        page.on("console", self._console)
+        page.on("pageerror", self._page_error)
         page.on("download", lambda d: asyncio.ensure_future(self._download(d)))
         page.on("framenavigated", lambda f: self._navigated(page, f))
 
@@ -236,6 +243,40 @@ class Screen:
                 self.last_status = resp.status
         except Exception:
             pass
+
+    def _console(self, message) -> None:
+        """Keep a small, redacted console trail while a user records a repro."""
+        if self.recording is None:
+            return
+        try:
+            level = str(message.type or "log").lower()
+            if level not in ("error", "warning", "warn"):
+                return
+            text = str(message.text or "")[:1500]
+        except Exception:
+            return
+        text = re.sub(r"(?i)(authorization\s*:\s*bearer|(?:api[_-]?key|password|passwd|token|secret)\s*[:=])\s*\S+",
+                      r"\1 [REDACTED]", text)
+        try:
+            from . import secrets
+            text = secrets.redact(text)
+        except Exception:
+            pass
+        text = re.sub(r"https?://[^\s?#]+\?[^\s#]+", lambda m: m.group(0).split("?", 1)[0] + "?[REDACTED]", text)
+        self._record({"action": "console", "level": level, "text": text})
+
+    def _page_error(self, error) -> None:
+        if self.recording is None:
+            return
+        text = str(error or "")[:1500]
+        text = re.sub(r"(?i)(authorization\s*:\s*bearer|(?:api[_-]?key|password|passwd|token|secret)\s*[:=])\s*\S+",
+                      r"\1 [REDACTED]", text)
+        try:
+            from . import secrets
+            text = secrets.redact(text)
+        except Exception:
+            pass
+        self._record({"action": "page_error", "text": text})
 
     async def _dialog(self, d) -> None:
         self.last_dialog = f"A {d.type} dialog appeared: \"{d.message[:200]}\" (it was {'accepted' if d.type in ('alert', 'beforeunload') else 'dismissed'})"
@@ -280,6 +321,15 @@ class Screen:
         rec = self.recording
         if rec is None or rec.get("paused"):
             return
+        step = dict(step)
+        for key in ("pageUrl", "url", "href", "formAction"):
+            value = step.get(key)
+            if isinstance(value, str) and value.startswith(("http://", "https://")):
+                try:
+                    parsed = urlparse(value)
+                    step[key] = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+                except Exception:
+                    step[key] = value.split("?", 1)[0].split("#", 1)[0]
         steps = rec["steps"]
         if steps and steps[-1].get("action") == step.get("action") == "navigate" and steps[-1].get("url") == step.get("url"):
             return
@@ -807,6 +857,9 @@ class BrowserHost:
         self._contexts: dict[str, Any] = {}
         self._cdp_browsers: dict[str, Any] = {}
         self._chrome_processes: dict[str, subprocess.Popen] = {}
+        self._shared_sessions: dict[str, dict] = {}
+        self._shared_session_loaded: set[str] = set()
+        self._shared_session_applied: dict[int, str] = {}
         self._ctx: Any = None
         self._ctx_lock: asyncio.Lock | None = None
         self.screens: dict[str, Screen] = {}
@@ -837,6 +890,100 @@ class BrowserHost:
         except concurrent.futures.TimeoutError as e:
             fut.cancel()
             raise BrowserError("The browser operation timed out.") from e
+
+    async def share_session(self, owner: str, source_bot_id: str, target_bot_id: str, domains: list[str]) -> dict:
+        """Securely snapshot selected authenticated origins for one same-owner Bot handoff."""
+        owner = str(owner or "").strip().lower()
+        target_bot_id = str(target_bot_id or "").strip()
+        source_bot_id = str(source_bot_id or "").strip()
+        clean_domains = sorted({str(x).strip().lower().lstrip(".") for x in domains if str(x).strip()})[:5]
+        if not owner or not source_bot_id or not target_bot_id or source_bot_id == target_bot_id or not clean_domains:
+            raise BrowserError("Choose a different Bot and one to five exact website domains to share.")
+        screen = self.screen(source_bot_id, owner=owner)
+        page = await screen.ensure_page()
+        current_host = (urlparse(page.url).hostname or "").lower()
+        if urlparse(page.url).scheme != "https" or current_host not in clean_domains:
+            raise BrowserError("The current page must be HTTPS and its exact hostname must be listed before its session can be shared.")
+        ctx = page.context
+        state = await ctx.storage_state()
+        cookies = []
+        for cookie in state.get("cookies", []):
+            domain = str(cookie.get("domain") or "").lower().lstrip(".")
+            if domain in clean_domains:
+                cookies.append(cookie)
+        origins = []
+        for entry in state.get("origins", []):
+            origin = str(entry.get("origin") or "")
+            host = (urlparse(origin).hostname or "").lower()
+            if urlparse(origin).scheme == "https" and host in clean_domains:
+                origins.append(entry)
+        transfer = {"created_at": time.time(), "expires_at": time.time() + 7 * 24 * 60 * 60,
+                    "domains": clean_domains, "cookies": cookies[:500], "origins": origins[:20]}
+        serialized = json.dumps(transfer, separators=(",", ":"))
+        if len(serialized) > 1_000_000:
+            raise BrowserError("This site's login state is too large to share safely (1 MB limit).")
+        profile = str(self.profile_key_for_owner(owner) if self.profile_key_for_owner else owner).strip().lower() or "legacy"
+        from . import secrets as secret_store
+        key = f"browser-session-transfer:{profile}:{target_bot_id}"
+        secret_store.set_secret(key, serialized)
+        cache_id = profile + "::" + target_bot_id
+        self._shared_sessions[cache_id] = transfer
+        self._shared_session_loaded.add(cache_id)
+        return {"ok": True, "target_bot_id": target_bot_id, "domains": clean_domains,
+                "cookie_count": len(cookies), "origin_count": len(origins), "expires_at": transfer["expires_at"]}
+
+    async def apply_shared_session(self, context: Any, owner: str, bot_id: str) -> None:
+        owner = str(owner or "").strip().lower()
+        bot_id = str(bot_id or "").strip()
+        profile = str(self.profile_key_for_owner(owner) if self.profile_key_for_owner else owner).strip().lower() or "legacy"
+        cache_id = profile + "::" + bot_id
+        if cache_id not in self._shared_session_loaded:
+            from . import secrets as secret_store
+            raw = secret_store.get_secret(f"browser-session-transfer:{profile}:{bot_id}")
+            transfer = None
+            if raw:
+                try:
+                    transfer = json.loads(raw)
+                    if float(transfer.get("expires_at") or 0) <= time.time():
+                        secret_store.delete_secret(f"browser-session-transfer:{profile}:{bot_id}")
+                        transfer = None
+                except Exception:
+                    transfer = None
+            self._shared_sessions[cache_id] = transfer or {}
+            self._shared_session_loaded.add(cache_id)
+        transfer = self._shared_sessions.get(cache_id) or {}
+        version = hashlib.sha256(json.dumps(transfer, sort_keys=True).encode()).hexdigest() if transfer else ""
+        context_id = id(context)
+        if not version or self._shared_session_applied.get(context_id) == version:
+            return
+        cookies = transfer.get("cookies") or []
+        if cookies:
+            await context.add_cookies(cookies)
+        origin_data = {str(x.get("origin") or ""): {str(item.get("name") or ""): str(item.get("value") or "")
+                        for item in (x.get("localStorage") or []) if item.get("name")}
+                      for x in (transfer.get("origins") or []) if x.get("origin")}
+        if origin_data:
+            payload = json.dumps(origin_data, separators=(",", ":"))
+            script = "(() => { const all = " + payload + "; const values = all[location.origin]; if (!values) return; " \
+                     "for (const [k,v] of Object.entries(values)) { try { localStorage.setItem(k,v); } catch (_) {} } })();"
+            await context.add_init_script(script)
+            for page in context.pages:
+                try:
+                    await page.evaluate("values => { for (const [k,v] of Object.entries(values[location.origin] || {})) { try { localStorage.setItem(k,v); } catch (_) {} } }", origin_data)
+                except Exception:
+                    pass
+        self._shared_session_applied[context_id] = version
+
+    async def revoke_shared_session(self, owner: str, bot_id: str) -> None:
+        """Remove an unexpired browser handoff when its target Bot is deleted."""
+        owner = str(owner or "").strip().lower()
+        bot_id = str(bot_id or "").strip()
+        profile = str(self.profile_key_for_owner(owner) if self.profile_key_for_owner else owner).strip().lower() or "legacy"
+        cache_id = profile + "::" + bot_id
+        self._shared_sessions.pop(cache_id, None)
+        self._shared_session_loaded.discard(cache_id)
+        from . import secrets as secret_store
+        secret_store.delete_secret(f"browser-session-transfer:{profile}:{bot_id}")
 
     async def _context(self, owner: str = "", bot_id: str = ""):
         if self._ctx_lock is None:
@@ -1028,7 +1175,8 @@ class BrowserHost:
         bot_id = self._page_owner.get(id(page))
         scr = self.screens.get(bot_id or "")
         if scr and scr.recording is not None:
-            scr._record({k: v for k, v in data.items() if v not in (None, "")})
+            clean = {k: v for k, v in data.items() if v not in (None, "")}
+            scr._record(clean)
 
     def screen(self, bot_id: str, owner: str | None = None) -> Screen:
         owner = str(owner if owner is not None else (self.owner_for_bot(bot_id) if self.owner_for_bot else "") or "").strip().lower()

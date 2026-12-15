@@ -5,7 +5,7 @@ import Svg, { Rect, Circle, Line } from 'react-native-svg';
 import { C } from './theme';
 import * as SecureStore from 'expo-secure-store';
 
-const TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'app'];
+const TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'purchase', 'shipment', 'travel', 'app'];
 const MAX = 4;
 const FENCE = /```ui[ \t]*\r?\n([\s\S]*?)```/g;
 
@@ -41,6 +41,9 @@ function validateBlock(value) {
   if (d.type === 'stats') d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 4).map((x) => ({ label: text(x && x.label, 80), value: text(x && x.value, 80) }));
   if (d.type === 'calculator') { d.title = text(d.title); d.expression = text(d.expression, 200); }
   if (d.type === 'cards') { d.title = text(d.title); d.cards = (Array.isArray(d.cards) ? d.cards : []).slice(0, 5).map((x) => ({ title: text(x && x.title, 120), price: text(x && x.price, 80), why: text(x && x.why, 300), specs: text(x && x.specs, 300), image: /^https:\/\//i.test(String(x && x.image || '')) ? text(x.image, 2048) : '', url: /^https:\/\//i.test(String(x && x.url || '')) ? text(x.url, 2048) : '' })); d.actions = (Array.isArray(d.actions) ? d.actions : []).slice(0, 4).map((x) => ({ label: text(x && x.label, 80), reply: text(x && x.reply, 1000), open: /^https:\/\//i.test(String(x && x.open || '')) ? text(x.open, 2048) : '' })); }
+  if (d.type === 'purchase') { d.title = text(d.title || 'Purchase status', 120); d.status = ['awaiting_approval','placed','cancelled','failed','expired','unknown'].includes(d.status) ? d.status : 'unknown'; for (const k of ['seller','currency','subtotal','tax','shipping','total','payment_method','order_id','delivery']) d[k] = text(d[k], 160); d.url = /^https:\/\//i.test(String(d.url || '')) ? text(d.url, 2048) : ''; d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 8).map((x) => ({ name: text(x && x.name, 160), quantity: text(x && x.quantity, 40), price: text(x && x.price, 80) })); d.actions = (Array.isArray(d.actions) ? d.actions : []).slice(0, 3).map((x) => ({ label: text(x && x.label, 80), reply: text(x && x.reply, 1000) })); }
+  if (d.type === 'shipment') { d.title = text(d.title || 'Shipment', 120); for (const k of ['status','carrier','tracking_number','eta','last_update']) d[k] = text(d[k], 160); d.url = /^https:\/\//i.test(String(d.url || '')) ? text(d.url, 2048) : ''; d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 8).map((x) => text(x, 160)); }
+  if (d.type === 'travel') { d.title = text(d.title || 'Travel options', 120); d.kind = ['flight','hotel','car','restaurant','activity'].includes(d.kind) ? d.kind : 'other'; d.status = ['research','awaiting_approval','booked','cancelled','failed','expired'].includes(d.status) ? d.status : 'research'; d.confirmation = text(d.confirmation, 160); d.options = (Array.isArray(d.options) ? d.options : []).slice(0, 5).filter((x) => x && typeof x === 'object').map((x) => ({ title: text(x.title, 140), provider: text(x.provider, 100), price: text(x.price, 100), dates: text(x.dates, 160), details: text(x.details, 300), url: /^https:\/\//i.test(String(x.url || '')) ? text(x.url, 2048) : '', image: /^https:\/\//i.test(String(x.image || '')) ? text(x.image, 2048) : '' })); d.actions = (Array.isArray(d.actions) ? d.actions : []).slice(0, 3).map((x) => ({ label: text(x && x.label, 80), reply: text(x && x.reply, 1000) })); }
   if (d.type === 'app') { d.title = text(d.title, 120); d.description = text(d.description, 300); d.components = (Array.isArray(d.components) ? d.components : []).slice(0, 12).map(validateBlock).filter((x) => x && x.type !== 'app'); }
   return d;
 }
@@ -349,6 +352,67 @@ function Cards({ d, reply }) {
   );
 }
 
+const purchaseStatus = {
+  awaiting_approval: ['Needs approval', C.warn], placed: ['Placed', C.ok], cancelled: ['Cancelled', C.muted],
+  failed: ['Failed', C.bad], expired: ['Expired', C.bad], unknown: ['Status unconfirmed', C.muted],
+};
+
+function Purchase({ d, reply }) {
+  const status = purchaseStatus[d.status] || purchaseStatus.unknown;
+  const fields = [['Subtotal', d.subtotal], ['Tax', d.tax], ['Shipping', d.shipping]];
+  return <View style={[st.card, st.col]}>
+    <View style={[st.row, { justifyContent: 'space-between', flexWrap: 'wrap' }]}>
+      <Text style={[st.h2, { flex: 1 }]}>{d.title}</Text>
+      <View style={[st.statusPill, { backgroundColor: status[1] + '20' }]}><Text style={{ color: status[1], fontSize: 11.5, fontWeight: '800' }}>{status[0]}</Text></View>
+    </View>
+    {!!d.seller && <Text style={st.cap}>{d.seller}{d.order_id ? ` · Order ${d.order_id}` : ''}</Text>}
+    {(d.items || []).map((item, i) => <View key={i} style={[st.row, { justifyContent: 'space-between' }]}><Text style={[st.txt, { flex: 1 }]} numberOfLines={2}>{item.quantity ? `${item.quantity} × ` : ''}{item.name}</Text><Text style={st.cap}>{item.price}</Text></View>)}
+    {fields.filter(([, value]) => value).map(([label, value]) => <View key={label} style={[st.row, { justifyContent: 'space-between' }]}><Text style={st.cap}>{label}</Text><Text style={st.cap}>{value}</Text></View>)}
+    {!!d.total && <View style={[st.row, { justifyContent: 'space-between', borderTopWidth: 1, borderTopColor: C.line, paddingTop: 7 }]}><Text style={st.h2}>Total {d.currency}</Text><Text style={[st.h2, { color: C.text }]}>{d.total}</Text></View>}
+    {!!d.payment_method && <Text style={st.cap}>Payment method: {d.payment_method}</Text>}
+    {!!d.delivery && <Text style={st.cap}>Delivery: {d.delivery}</Text>}
+    {d.url ? <Pressable onPress={() => Linking.openURL(d.url)}><Text style={st.cardLink}>Open seller or order details ↗</Text></Pressable> : null}
+    {d.status === 'unknown' && <Text style={[st.cap, { color: C.warn }]}>The provider has not confirmed the final order state.</Text>}
+    {(d.actions || []).length ? <View style={st.col}>{d.actions.map((action, i) => <Btn key={i} label={action.label} primary={i === 0} onPress={() => reply(action.reply || action.label)} />)}</View> : null}
+  </View>;
+}
+
+function Shipment({ d }) {
+  return <View style={[st.card, st.col]}>
+    <View style={st.row}><View style={[st.shipIcon]}><Text style={{ color: C.primary, fontSize: 17, fontWeight: '900' }}>↗</Text></View><View style={{ flex: 1 }}><Text style={st.h2}>{d.title}</Text><Text style={st.cap}>{d.carrier || 'Carrier'} · {d.status || 'Status unconfirmed'}</Text></View></View>
+    {!!d.tracking_number && <Text style={st.txt}>Tracking: {d.tracking_number}</Text>}
+    {!!d.eta && <Text style={st.cap}>Estimated delivery: {d.eta}</Text>}
+    {!!d.last_update && <Text style={st.cap}>Last update: {d.last_update}</Text>}
+    {(d.items || []).length ? <Text style={st.cap}>Items: {d.items.join(', ')}</Text> : null}
+    {d.url ? <Pressable onPress={() => Linking.openURL(d.url)}><Text style={st.cardLink}>Track shipment ↗</Text></Pressable> : null}
+  </View>;
+}
+
+const travelStatus = { research: ['Options to review', C.primary], awaiting_approval: ['Needs approval', C.warn], booked: ['Provider confirmed', C.ok], cancelled: ['Cancelled', C.muted], failed: ['Booking failed', C.bad], expired: ['Expired', C.bad] };
+function Travel({ d, reply }) {
+  const status = travelStatus[d.status] || travelStatus.research;
+  return <View style={[st.card, st.col]}>
+    <View style={[st.row, { justifyContent: 'space-between', flexWrap: 'wrap' }]}>
+      <View style={{ flex: 1 }}><Text style={st.h2}>{d.title}</Text><Text style={st.cap}>{String(d.kind || 'trip').replace(/^./, (x) => x.toUpperCase())} · {d.options.length} sourced option{d.options.length === 1 ? '' : 's'}</Text></View>
+      <View style={[st.statusPill, { backgroundColor: status[1] + '20' }]}><Text style={{ color: status[1], fontSize: 11.5, fontWeight: '800' }}>{status[0]}</Text></View>
+    </View>
+    {d.options.map((item, i) => <View key={i} style={{ borderTopWidth: 1, borderTopColor: C.line, paddingTop: 9, marginTop: 3, gap: 4 }}>
+      <View style={st.row}>
+        {item.image ? <Image source={{ uri: item.image }} style={{ width: 48, height: 48, borderRadius: 10, backgroundColor: C.line }} /> : null}
+        <View style={{ flex: 1 }}><Text style={st.txt} numberOfLines={2}>{item.title || 'Option ' + (i + 1)}</Text><Text style={st.cap}>{item.provider}</Text></View>
+        {!!item.price && <Text style={[st.txt, { fontWeight: '800' }]}>{item.price}</Text>}
+      </View>
+      {!!item.dates && <Text style={st.cap}>{item.dates}</Text>}
+      {!!item.details && <Text style={st.cap}>{item.details}</Text>}
+      {!!item.url && <Pressable onPress={() => Linking.openURL(item.url)}><Text style={st.cardLink}>Open provider details ↗</Text></Pressable>}
+    </View>)}
+    {!d.options.length && <Text style={st.cap}>No sourced options were included.</Text>}
+    {!!d.confirmation && <Text style={[st.txt, { color: C.ok, fontWeight: '700' }]}>Provider confirmation: {d.confirmation}</Text>}
+    {d.status !== 'booked' && <Text style={[st.cap, { color: C.warn }]}>Options are research only until the provider confirms a reservation.</Text>}
+    {(d.actions || []).length ? <View style={st.col}>{d.actions.map((action, i) => <Btn key={i} label={action.label} primary={i === 0} onPress={() => reply(action.reply || action.label)} />)}</View> : null}
+  </View>;
+}
+
 function AppPreview({ d, reply, stateKey, onSaveSpace }) {
   const components = Array.isArray(d.components) ? d.components.slice(0, 12) : [];
   return <View style={[st.card, st.col]}>
@@ -362,7 +426,7 @@ function AppPreview({ d, reply, stateKey, onSaveSpace }) {
   </View>;
 }
 
-const RENDER = { buttons: Buttons, form: Form, table: Table, chart: Chart, steps: Steps, stats: Stats, calculator: Calc, cards: Cards, app: AppPreview };
+const RENDER = { buttons: Buttons, form: Form, table: Table, chart: Chart, steps: Steps, stats: Stats, calculator: Calc, cards: Cards, purchase: Purchase, shipment: Shipment, travel: Travel, app: AppPreview };
 
 export function uiBlock(d, reply, stateKey, onSaveSpace) {
   if (d && typeof d === 'object' && TYPES.indexOf(d.type) >= 0) {
@@ -417,5 +481,7 @@ const st = StyleSheet.create({
   cardP: { color: C.ok, fontSize: 14, fontWeight: '800', marginTop: 1 },
   cardWhy: { color: C.text, fontSize: 12.5, marginTop: 4, opacity: .92 },
   cardSpecs: { color: C.muted, fontSize: 12, marginTop: 3 },
+  statusPill: { borderRadius: 999, paddingHorizontal: 9, paddingVertical: 5 },
+  shipIcon: { width: 34, height: 34, borderRadius: 12, backgroundColor: C.primarySoft, alignItems: 'center', justifyContent: 'center' },
   note: { color: C.muted, fontStyle: 'italic', marginVertical: 4 },
 });

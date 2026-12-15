@@ -9,6 +9,7 @@ import hashlib
 import hmac
 from html import escape
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -26,7 +27,7 @@ import httpx
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
 from core import APP_NAME, VERSION, attachments as attachments_mod, backup as backup_mod, commands, packages, paths, push, secrets, skills as skills_mod
 from core import auth as auth_mod
@@ -49,11 +50,12 @@ from core.search import SearchError, search_web as live_web_search
 from core.secrets import SecretStoreError
 from core.settings import PROVIDER_PRESETS
 from core.templates import TEMPLATES
+from core.triggers import TriggerError
 
 from .system_router import register as register_system_routes
 
 SECRET_PREFIXES = ("provider:", "plugin:", "mcp:", "ntfy:")
-SPACE_BLOCK_TYPES = {"buttons", "form", "table", "chart", "steps", "stats", "calculator", "cards"}
+SPACE_BLOCK_TYPES = {"buttons", "form", "table", "chart", "steps", "stats", "calculator", "cards", "purchase", "shipment", "travel"}
 
 
 def clean_space_components(value: Any) -> list[dict[str, Any]]:
@@ -443,6 +445,15 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         # so delete their dependent records explicitly as well.
         bot_rows = eng.db.query("SELECT id FROM bots WHERE owner=?", (user,))
         bot_ids = [str(r["id"]) for r in bot_rows]
+        for bot_id in bot_ids:
+            try:
+                eng.computer.browser.call(eng.computer.browser.revoke_shared_session, user, bot_id, timeout=10)
+            except Exception:
+                pass
+        trigger_ids = [str(r["id"]) for r in eng.db.query("SELECT id FROM triggers WHERE bot_id IN (" + ",".join("?" for _ in bot_ids) + ")", bot_ids)] if bot_ids else []
+        if trigger_ids:
+            marks = ",".join("?" for _ in trigger_ids)
+            eng.db.execute(f"DELETE FROM trigger_deliveries WHERE trigger_id IN ({marks})", trigger_ids)
         thread_rows = eng.db.query("SELECT id FROM threads WHERE owner=?", (user,))
         thread_ids = [str(r["id"]) for r in thread_rows]
         if bot_ids:
@@ -453,6 +464,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                                ("routine_runs", "bot_id"), ("recordings", "bot_id"), ("triggers", "bot_id"),
                                ("notifications", "bot_id"), ("engineering_bots", "bot_id")):
                 eng.db.execute(f"DELETE FROM {table} WHERE {col} IN ({marks})", bot_ids)
+            eng.db.execute(f"DELETE FROM handoffs WHERE from_bot IN ({marks}) OR to_bot IN ({marks})", [*bot_ids, *bot_ids])
+            eng.db.execute(f"DELETE FROM followups WHERE bot_id IN ({marks})", bot_ids)
             eng.db.execute(f"DELETE FROM bots WHERE id IN ({marks})", bot_ids)
         if thread_ids:
             thread_ids = list(dict.fromkeys(thread_ids))
@@ -462,7 +475,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             eng.db.execute(f"DELETE FROM threads WHERE id IN ({marks})", thread_ids)
         for table in ("api_keys", "usage", "mcp_servers", "notifications", "goals", "spaces", "push_tokens",
                       "community_templates", "swarms", "workflows", "webhooks", "email_templates", "scheduled_jobs",
-                      "files", "project_tasks", "contacts", "invoices", "expenses", "time_entries",
+                      "groups", "files", "project_tasks", "contacts", "candidates", "sales_leads", "support_cases", "purchases", "travel_plans", "invoices", "purchase_orders", "quotes", "expenses", "time_entries",
                       "approval_workflows", "audit_logs", "exports", "backups", "engineering_tasks"):
             try:
                 eng.db.execute(f"DELETE FROM {table} WHERE owner=?", (user,))
@@ -604,6 +617,10 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if not eng.bots.get(bot_id, owner=user):
             raise HTTPException(404, "No such Bot.")
         eng.turns.stop_bot(bot_id)
+        try:
+            eng.computer.browser.call(eng.computer.browser.revoke_shared_session, user, bot_id, timeout=20)
+        except Exception:
+            pass
         eng.computer.browser.drop_screen(bot_id)
         mailbox_cleanup = []
         for mailbox in eng.db.query("SELECT * FROM bot_mailboxes WHERE bot_id=? AND owner=? AND status NOT IN ('deleted','deleting')", (bot_id, user)):
@@ -1292,16 +1309,33 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def briefing(request: Request) -> dict:
         user = current_user(request)
         d = eng.digest.build("today")
+        owned_bots = eng.bots.list(owner=user)
+        owned_ids = {str(b["id"]) for b in owned_bots}
         goals = [g for g in eng.goals.list(user if not auth_mod.is_admin(user) else None) if g.get("status") == "active"]
+        items: list[dict] = []
+        if owned_ids:
+            marks = ",".join("?" for _ in owned_ids)
+            ids = tuple(owned_ids)
+            bot_names = {str(b["id"]): str(b.get("name") or "Bot") for b in owned_bots}
+            for row in eng.db.query(f"SELECT id,bot_id,thread_id,summary,category,created_at FROM approvals WHERE status='pending' AND bot_id IN ({marks}) ORDER BY created_at LIMIT 10", ids):
+                items.append({"kind": "approval", "id": row["id"], "title": row.get("summary") or "Approval requested", "bot_id": row.get("bot_id"), "bot_name": bot_names.get(str(row.get("bot_id")), "Bot"), "thread_id": row.get("thread_id"), "created_at": row.get("created_at"), "priority": 0})
+            for row in eng.db.query(f"SELECT id,bot_id,thread_id,note,due_at FROM followups WHERE status='open' AND bot_id IN ({marks}) ORDER BY due_at LIMIT 10", ids):
+                items.append({"kind": "followup", "id": row["id"], "title": row.get("note") or "Scheduled follow-up", "bot_id": row.get("bot_id"), "bot_name": bot_names.get(str(row.get("bot_id")), "Bot"), "thread_id": row.get("thread_id"), "created_at": row.get("due_at"), "priority": 1})
+            for row in eng.db.query(f"SELECT id,from_bot,to_bot,title,status,updated_at,thread_id FROM handoffs WHERE status IN ('open','blocked') AND (from_bot IN ({marks}) OR to_bot IN ({marks})) ORDER BY updated_at LIMIT 10", ids + ids):
+                bid = row.get("to_bot") if row.get("to_bot") in owned_ids else row.get("from_bot")
+                items.append({"kind": "handoff", "id": row["id"], "title": (row.get("status") or "open").title() + " handoff · " + str(row.get("title") or "Work needs follow-up"), "bot_id": bid, "bot_name": bot_names.get(str(bid), "Bot"), "thread_id": row.get("thread_id"), "created_at": row.get("updated_at"), "priority": 1 if row.get("status") == "blocked" else 2})
+            for row in eng.db.query(f"SELECT id,bot_id,thread_id,status,error,started_at FROM turns WHERE status IN ('error','limit') AND started_at>=? AND bot_id IN ({marks}) ORDER BY started_at DESC LIMIT 5", (time.time() - 86400, *ids)):
+                items.append({"kind": "failed_turn", "id": row["id"], "title": "Task needs recovery · " + str(row.get("error") or row.get("status") or "failed")[:150], "bot_id": row.get("bot_id"), "bot_name": bot_names.get(str(row.get("bot_id")), "Bot"), "thread_id": row.get("thread_id"), "created_at": row.get("started_at"), "priority": 1})
+        items.sort(key=lambda x: (x.get("priority", 9), -(float(x.get("created_at") or 0))))
         try:
-            unread = int(eng.db.scalar("SELECT COUNT(*) FROM notifications WHERE read=0", (), 0))
+            unread = int(eng.db.scalar("SELECT COUNT(*) FROM notifications WHERE read=0 AND owner=?", (user,), 0))
         except Exception:  # noqa: BLE001
             unread = 0
         return {"headline": eng.digest.headline(d), "waiting": d.get("waiting", 0),
                 "totals": d.get("totals", {}), "bots": d.get("bots", [])[:6],
                 "goals": [{"id": g["id"], "title": g["title"], "progress": g.get("progress", ""),
                            "bot_name": g.get("bot_name"), "emoji": g.get("bot_emoji")} for g in goals[:6]],
-                "unread": unread}
+                "unread": unread, "priority_items": items[:12]}
 
     # ------------------------------------------------------------------ push tokens
     @app.post("/api/push/register", dependencies=[api])
@@ -1387,11 +1421,21 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     @app.post("/api/groups", dependencies=[api])
     def groups_create(request: Request, body: dict = Body(...)) -> dict:
-        return eng.messaging.create_group(body["name"], body.get("members", []), body.get("lead", ""), body.get("goal", ""), owner=current_user(request))
+        try:
+            return eng.messaging.create_group(body["name"], body.get("members", []), body.get("lead", ""), body.get("goal", ""),
+                                               owner=current_user(request), roles=body.get("roles") if isinstance(body.get("roles"), dict) else None)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.put("/api/groups/{gid}", dependencies=[api])
     def groups_update(request: Request, gid: str, body: dict = Body(...)) -> dict:
-        return eng.messaging.update_group(gid, owner=current_user(request), **body)
+        try:
+            patch = {key: body[key] for key in ("name", "goal", "members", "lead_bot", "roles") if key in body}
+            return eng.messaging.update_group(gid, owner=current_user(request), **patch)
+        except KeyError as exc:
+            raise HTTPException(404, "No such group.") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.delete("/api/groups/{gid}", dependencies=[api])
     def groups_delete(request: Request, gid: str) -> dict:
@@ -1709,18 +1753,26 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     @app.get("/api/bots/{bot_id}/screen.jpg")
     def screen_jpg(bot_id: str, request: Request, q: int = 60) -> Response:
-        auth(request)
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
         scr = eng.computer.browser.screen(bot_id)
         data, _ = eng.computer.browser.call(scr.screenshot, False, max(20, min(q, 90)), False, timeout=30)
         url = scr.page.url if scr.page is not None and not scr.page.is_closed() else ""
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Page-Url": base64.b64encode(url.encode()).decode()})
 
     @app.post("/api/bots/{bot_id}/screen/input", dependencies=[api])
-    def screen_input(bot_id: str, body: dict = Body(...)) -> dict:
+    def screen_input(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
         return eng.computer.browser.call(eng.computer.browser.screen(bot_id).user_input, body, timeout=40)
 
     @app.post("/api/bots/{bot_id}/takeover", dependencies=[api])
-    def takeover(bot_id: str, body: dict = Body(...)) -> dict:
+    def takeover(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
         action = body.get("action")
         comp = eng.computer
         if action == "start":
@@ -1860,7 +1912,10 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             raise HTTPException(503, "This Bot's page could not be refreshed. Recover its computer and retry.") from exc
 
     @app.post("/api/bots/{bot_id}/record", dependencies=[api])
-    def record(bot_id: str, body: dict = Body(...)) -> dict:
+    def record(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
         comp = eng.computer
         a = body.get("action")
         if a == "start":
@@ -2167,8 +2222,11 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         bot_id = str(body.get("bot_id") or "")
         if not eng.bots.get(bot_id, owner=user):
             raise HTTPException(404, "No such Bot.")
-        return eng.triggers.create(bot_id, body.get("name", "Trigger"), body.get("prompt", ""),
-                                   bool(body.get("enabled", True)))
+        try:
+            return eng.triggers.create(bot_id, body.get("name", "Trigger"), body.get("prompt", ""),
+                                      bool(body.get("enabled", True)), body.get("provider", "token"), body.get("signing_secret", ""))
+        except TriggerError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.put("/api/triggers/{tid}", dependencies=[api])
     def triggers_update(request: Request, tid: str, body: dict = Body(...)) -> dict:
@@ -2197,19 +2255,21 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     @app.post("/api/hooks/{token}")
     async def hooks_fire(token: str, request: Request) -> dict:
-        """Public webhook: authenticated by the secret token in the URL, not a session cookie."""
+        """Public webhook: a secret URL for generic triggers, provider HMAC for signed triggers."""
         payload: dict = {}
+        raw = await request.body()
+        if len(raw) > 2_000_000:
+            raise HTTPException(413, "Webhook payload exceeds the 2 MB limit.")
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                payload = parsed if isinstance(parsed, dict) else {"data": parsed}
+            except ValueError:
+                payload = {"raw": raw.decode("utf-8", "replace")[:4000]}
         try:
-            raw = await request.body()
-            if raw:
-                try:
-                    parsed = json.loads(raw)
-                    payload = parsed if isinstance(parsed, dict) else {"data": parsed}
-                except ValueError:
-                    payload = {"raw": raw.decode("utf-8", "replace")[:4000]}
-        except Exception:  # noqa: BLE001
-            payload = {}
-        return eng.triggers.fire(token, payload)
+            return eng.triggers.fire(token, payload, raw_body=raw, headers=dict(request.headers))
+        except TriggerError as exc:
+            raise HTTPException(401, str(exc)) from exc
 
     @app.get("/api/connectors/health", dependencies=[api])
     def connectors_health(request: Request) -> dict:
@@ -5599,6 +5659,16 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         except (OSError, ValueError, HTTPException) as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.put("/api/files/{fid}/pin", dependencies=[api])
+    def file_pin(request: Request, fid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT id FROM files WHERE id=? AND owner=?", (fid, user))
+        if not row:
+            raise HTTPException(404, "No such file record.")
+        pinned = 1 if body.get("pinned") else 0
+        eng.db.execute("UPDATE files SET pinned=? WHERE id=? AND owner=?", (pinned, fid, user))
+        return {"ok": True, "pinned": bool(pinned)}
+
     @app.delete("/api/files/{fid}", dependencies=[api])
     def file_delete(request: Request, fid: str) -> dict:
         user = current_user(request)
@@ -5648,6 +5718,20 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             raise HTTPException(404, "No such page.")
         return row
 
+    @app.get("/api/pages/{pid}/export", dependencies=[api])
+    def pages_export(request: Request, pid: str) -> Response:
+        user = current_user(request)
+        row = eng.db.one("SELECT title,content,content_type FROM pages WHERE id=? AND owner=?", (pid, user))
+        if not row:
+            raise HTTPException(404, "No such page.")
+        title = str(row.get("title") or "Page")[:200]
+        content = str(row.get("content") or "")
+        if row.get("content_type") not in ("markdown", "text", "md"):
+            content = json.dumps({"title": title, "content_type": row.get("content_type"), "content": content}, ensure_ascii=False, indent=2)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-._")[:80] or "page"
+        return PlainTextResponse(f"# {title}\n\n{content}\n", media_type="text/markdown; charset=utf-8",
+                                 headers={"Content-Disposition": f'attachment; filename="{safe_name}.md"', "Cache-Control": "private, no-store"})
+
     @app.put("/api/pages/{pid}", dependencies=[api])
     def pages_update(request: Request, pid: str, body: dict = Body(...)) -> dict:
         user = current_user(request)
@@ -5689,11 +5773,25 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             pages = eng.db.query("SELECT id,title,content_type,pinned,bot_id,updated_at,'page' AS kind FROM pages WHERE owner=? AND (bot_id=? OR COALESCE(bot_id,'')='') ORDER BY pinned DESC, updated_at DESC LIMIT 100", (user, bot_id))
         else:
             pages = eng.db.query("SELECT id,title,content_type,pinned,bot_id,updated_at,'page' AS kind FROM pages WHERE owner=? ORDER BY pinned DESC, updated_at DESC LIMIT 100", (user,))
-        files = eng.db.query("SELECT id,name,path,size,mime,created_at AS updated_at,'file' AS kind FROM files WHERE owner=? ORDER BY created_at DESC LIMIT 100", (user,))
-        items = sorted([*pages, *files], key=lambda x: x.get("updated_at") or 0, reverse=True)
+        files = eng.db.query("SELECT id,name,path,size,mime,pinned,bot_id,COALESCE(updated_at,created_at) AS updated_at,'file' AS kind FROM files WHERE owner=? ORDER BY pinned DESC,updated_at DESC LIMIT 100", (user,))
+        page_rows = eng.db.query("SELECT id,title,content,pinned,bot_id,updated_at FROM pages WHERE owner=?" + (" AND (bot_id=? OR COALESCE(bot_id,'')='')" if bot_id else "") + " ORDER BY pinned DESC,updated_at DESC LIMIT 100", (user, bot_id) if bot_id else (user,))
+        links = []
+        seen_links = set()
+        for row in page_rows:
+            for match in re.finditer(r"https?://[^\s<>\]\[()]+", str(row.get("content") or ""), re.I):
+                url = match.group(0).rstrip(".,;:!?\"'")[:2048]
+                if url in seen_links:
+                    continue
+                seen_links.add(url)
+                links.append({"id": f"{row['id']}:{len(links)}", "page_id": row["id"], "title": row["title"], "url": url,
+                              "pinned": row["pinned"], "bot_id": row["bot_id"], "updated_at": row["updated_at"], "kind": "link"})
+        items = sorted([*pages, *files, *links], key=lambda x: (int(x.get("pinned") or 0), x.get("updated_at") or 0), reverse=True)
         now = time.time()
-        groups = {"today": [], "this_week": [], "older": []}
+        groups = {"pinned": [], "today": [], "this_week": [], "older": []}
         for item in items:
+            if item.get("pinned"):
+                groups["pinned"].append(item)
+                continue
             age = max(0.0, now - float(item.get("updated_at") or now))
             bucket = "today" if age < 86400 else ("this_week" if age < 7 * 86400 else "older")
             groups[bucket].append(item)
@@ -5775,13 +5873,34 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     @app.post("/api/invoices", dependencies=[api])
     def invoice_create(request: Request, body: dict = Body(...)) -> dict:
         user = current_user(request)
-        iid = str(int(time.time() * 1000))
+        try:
+            amount = float(body.get("amount", 0))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "Invoice amount must be numeric.") from exc
+        if not math.isfinite(amount) or not 0 < amount <= 100_000_000:
+            raise HTTPException(400, "Invoice amount must be greater than zero and within the supported limit.")
+        invoice_number = str(body.get("invoice_number") or "")[:100]
+        if invoice_number and eng.db.one("SELECT id FROM invoices WHERE owner=? AND lower(invoice_number)=lower(?) LIMIT 1", (user, invoice_number)):
+            raise HTTPException(409, "That invoice number already exists in your account.")
+        currency = str(body.get("currency") or "USD").upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise HTTPException(400, "Currency must be a three-letter ISO code.")
+        source_file_id = str(body.get("source_file_id") or "")
+        if source_file_id and not eng.db.one("SELECT id FROM files WHERE id=? AND owner=?", (source_file_id, user)):
+            raise HTTPException(404, "Source invoice file not found.")
+        iid = new_id(16)
         eng.db.insert("invoices", {
             "id": iid,
             "owner": user,
-            "client": str(body.get("client", "")),
-            "amount": float(body.get("amount", 0)),
-            "status": str(body.get("status", "draft")),
+            "client": str(body.get("client", body.get("supplier", "")))[:180],
+            "amount": amount,
+            "status": "draft",
+            "currency": currency,
+            "invoice_number": invoice_number,
+            "due_date": str(body.get("due_date") or "")[:32],
+            "line_items": json.dumps(body.get("line_items") if isinstance(body.get("line_items"), list) else [])[:12000],
+            "source_file_id": source_file_id,
+            "po_number": str(body.get("po_number") or "")[:100],
             "created_at": time.time(),
         })
         return {"ok": True, "invoice_id": iid}
@@ -5792,19 +5911,93 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         rows = eng.db.query("SELECT * FROM invoices WHERE owner=? ORDER BY created_at DESC", (user,))
         return {"invoices": rows}
 
+    @app.get("/api/purchase-orders", dependencies=[api])
+    def purchase_order_list(request: Request) -> dict:
+        user = current_user(request)
+        rows = eng.db.query("SELECT * FROM purchase_orders WHERE owner=? ORDER BY created_at DESC LIMIT 200", (user,))
+        return {"purchase_orders": rows}
+
+    @app.get("/api/quotes", dependencies=[api])
+    def quote_list(request: Request) -> dict:
+        user = current_user(request)
+        rows = eng.db.query("SELECT * FROM quotes WHERE owner=? ORDER BY created_at DESC LIMIT 200", (user,))
+        return {"quotes": rows}
+
+    @app.get("/api/candidates", dependencies=[api])
+    def candidate_list(request: Request, status: str = "all") -> dict:
+        user = current_user(request)
+        if status not in ("all", "review", "contacted", "skipped", "duplicate"):
+            raise HTTPException(400, "Unknown candidate status.")
+        rows = eng.db.query("SELECT * FROM candidates WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
+                            (user, status) if status != "all" else (user,))
+        return {"candidates": rows}
+
+    @app.get("/api/sales-leads", dependencies=[api])
+    def sales_leads_list(request: Request, status: str = "all") -> dict:
+        user = current_user(request)
+        if status not in ("all", "review", "drafted", "contacted", "skipped"):
+            raise HTTPException(400, "Unknown sales lead status.")
+        rows = eng.db.query("SELECT * FROM sales_leads WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
+                            (user, status) if status != "all" else (user,))
+        return {"leads": rows}
+
+    @app.get("/api/support-cases", dependencies=[api])
+    def support_cases_list(request: Request, status: str = "all") -> dict:
+        user = current_user(request)
+        if status not in ("all", "review", "needs_escalation", "resolved", "kb_draft", "closed"):
+            raise HTTPException(400, "Unknown support case status.")
+        rows = eng.db.query("SELECT * FROM support_cases WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
+                            (user, status) if status != "all" else (user,))
+        return {"cases": rows}
+
+    @app.get("/api/purchases", dependencies=[api])
+    def purchases_list(request: Request, status: str = "all") -> dict:
+        user = current_user(request)
+        if status not in ("all", "review", "awaiting_approval", "placed", "cancelled", "failed", "expired"):
+            raise HTTPException(400, "Unknown purchase status.")
+        rows = eng.db.query("SELECT * FROM purchases WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
+                            (user, status) if status != "all" else (user,))
+        return {"purchases": rows}
+
+    @app.get("/api/travel-plans", dependencies=[api])
+    def travel_plans_list(request: Request, status: str = "all") -> dict:
+        user = current_user(request)
+        if status not in ("all", "review", "awaiting_approval", "booked", "cancelled", "failed", "expired"):
+            raise HTTPException(400, "Unknown travel plan status.")
+        rows = eng.db.query("SELECT * FROM travel_plans WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
+                            (user, status) if status != "all" else (user,))
+        return {"plans": rows}
+
     # ============================================================================
     # PRIORITY: EXPENSE TRACKING
     # ============================================================================
     @app.post("/api/expenses", dependencies=[api])
     def expense_create(request: Request, body: dict = Body(...)) -> dict:
         user = current_user(request)
-        eid = str(int(time.time() * 1000))
+        try:
+            amount = float(body.get("amount", 0))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "Expense amount must be numeric.") from exc
+        if not math.isfinite(amount) or not 0 < amount <= 10_000_000:
+            raise HTTPException(400, "Expense amount must be greater than zero and within the supported limit.")
+        currency = str(body.get("currency") or "USD").upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise HTTPException(400, "Currency must be a three-letter ISO code.")
+        receipt_file_id = str(body.get("receipt_file_id") or "")
+        if receipt_file_id and not eng.db.one("SELECT id FROM files WHERE id=? AND owner=?", (receipt_file_id, user)):
+            raise HTTPException(404, "Receipt file not found.")
+        eid = new_id(16)
         eng.db.insert("expenses", {
             "id": eid,
             "owner": user,
-            "category": str(body.get("category", "")),
-            "amount": float(body.get("amount", 0)),
-            "description": str(body.get("description", "")),
+            "category": str(body.get("category", ""))[:80],
+            "amount": amount,
+            "description": str(body.get("description", ""))[:1000],
+            "merchant": str(body.get("merchant", ""))[:160],
+            "currency": currency,
+            "expense_date": str(body.get("expense_date") or "")[:32],
+            "receipt_file_id": receipt_file_id,
+            "status": "review",
             "created_at": time.time(),
         })
         return {"ok": True, "expense_id": eid}
