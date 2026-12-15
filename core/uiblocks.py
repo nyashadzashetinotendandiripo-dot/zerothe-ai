@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import re
 
-BLOCK_TYPES = ("buttons", "form", "table", "chart", "steps", "stats", "calculator", "cards", "purchase", "shipment", "travel", "app")
+BLOCK_TYPES = ("buttons", "form", "table", "chart", "steps", "stats", "calculator", "cards", "purchase", "shipment", "travel", "live", "map", "app")
 MAX_BLOCKS = 4
 
 _FENCE = re.compile(r"```ui[ \t]*\r?\n(.*?)```", re.DOTALL)
@@ -73,6 +73,8 @@ When the user would be helped by more than prose, compose parts of your reply as
 - purchase: {"type":"purchase","title":"Order status","status":"awaiting_approval|placed|cancelled|failed|expired|unknown","seller":"Store","items":[{"name":"Item","quantity":"1","price":"$20"}],"currency":"USD","subtotal":"$20","tax":"$2","shipping":"$5","total":"$27","payment_method":"Visa •••• 1234","order_id":"…","delivery":"…","url":"https://…","actions":[{"label":"Review checkout","reply":"Show the exact checkout details"}]} — order/checkout summary. Only show provider-confirmed status; never imply payment or order placement from a draft. Max 8 items.
 - shipment: {"type":"shipment","title":"Shipment","status":"In transit","carrier":"Carrier","tracking_number":"…","eta":"…","last_update":"…","items":["Item"],"url":"https://…"} — verified shipping status. Use only tracking information returned by the carrier/provider.
 - travel: {"type":"travel","title":"Trip options","kind":"flight|hotel|car|restaurant|activity","options":[{"title":"Option","provider":"Provider or venue","price":"USD 420 total","dates":"Dates and local times","details":"Cancellation, baggage, room or location facts","url":"https://…","image":"https://…"}],"status":"research|awaiting_approval|booked|cancelled|failed|expired","confirmation":"Provider booking reference, only when confirmed","actions":[{"label":"Compare option 1","reply":"..."}]} — sourced travel/dining shortlist or provider-confirmed reservation. Include only options actually found; keep research separate from booking and never imply a booking without confirmation evidence.
+- live: {"type": "live", "title": "Upcoming meetings", "source": "meetings|approvals|wallet|paidmedia", "refresh_seconds": 60} — a self-refreshing table fed by ZerotheBot's own live records (meetings, pending approvals, wallet payment expectations, paid-media metrics). Auto-refreshes on a timer (min 15s).
+- map: {"type": "map", "title": "Place", "lat": -17.825, "lng": 31.033, "label": "Harare"} — an OpenStreetMap preview centered on numeric coordinates. Only use coordinates you actually verified.
 - app: {"type": "app", "title": "Solar Planner", "description": "...", "components": [{"type": "form", ...}, {"type": "chart", ...}]} — an interactive mini-app assembled only from approved components above. Use up to 12 components. Never return HTML, JavaScript, CSS, or executable code; this is a structured native preview.
 
 Rules: valid JSON only (double quotes); short labels; at most 4 blocks per reply; app previews may contain registered components only; buttons/forms only send chat replies or open links — anything consequential (send, buy, delete, run, schedule) still goes through your tools and the user's approvals, never through a widget. Never generate executable markup or code as a UI block. For purchase/shipment blocks, use provider-confirmed values, state what remains unconfirmed, and never label a payment successful until its provider confirms it. When plain text answers best, use plain text.

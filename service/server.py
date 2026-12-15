@@ -685,6 +685,57 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             raise HTTPException(404, "No such Bot.")
         return {"mailbox": eng.agentmail.mailbox(user, bot_id), "configured": bool(secrets.get_secret("agentmail:api_key"))}
 
+    @app.get("/api/bots/{bot_id}/mailbox/aliases", dependencies=[api])
+    def bot_mailbox_aliases_list(request: Request, bot_id: str) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        rows = eng.db.query("SELECT id, alias_email, created_at FROM bot_email_aliases WHERE owner=? AND bot_id=? ORDER BY created_at", (user, bot_id))
+        return {"aliases": rows}
+
+    @app.post("/api/bots/{bot_id}/mailbox/aliases", dependencies=[api])
+    def bot_mailbox_alias_create(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        bot = eng.bots.get(bot_id, owner=user)
+        if not bot:
+            raise HTTPException(404, "No such Bot.")
+        mailbox = eng.agentmail.mailbox(user, bot_id)
+        if not mailbox or mailbox.get("status") != "active":
+            raise HTTPException(404, "This Bot has no active inbox. Create one first.")
+        local = str(body.get("local_part") or body.get("alias") or "").strip().lower()
+        local = local.split("@")[0]
+        if not re.fullmatch(r"[a-z0-9._%+-]{1,64}", local):
+            raise HTTPException(400, "Alias local part must be letters/digits and ._%+- (max 64).")
+        inbox_email = str(mailbox.get("email") or "")
+        domain = inbox_email.rsplit("@", 1)[-1] if "@" in inbox_email else ""
+        if not domain:
+            raise HTTPException(400, "Inbox address has no domain to derive aliases from.")
+        alias_email = f"{local}@{domain}"
+        # Best-effort provider-side alias registration; local routing record is
+        # authoritative for our webhook/Gmail triage either way.
+        try:
+            eng.agentmail._request("POST", f"inboxes/{quote(str(mailbox.get('inbox_id') or ''), safe='')}/aliases",
+                                   body={"address": alias_email})
+        except Exception:
+            pass
+        aid = new_id(16)
+        try:
+            eng.db.insert("bot_email_aliases", {"id": aid, "mailbox_id": mailbox.get("id") or "", "owner": user,
+                                                "bot_id": bot_id, "alias_email": alias_email, "created_at": time.time()})
+        except Exception:
+            raise HTTPException(409, "That alias already exists for this account.")
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "bot_email_alias_created",
+                                     "target": alias_email[:240], "details": json.dumps({"bot_id": bot_id}), "ip": "", "created_at": time.time()})
+        return {"ok": True, "id": aid, "alias_email": alias_email}
+
+    @app.delete("/api/bots/{bot_id}/mailbox/aliases/{alias_id}", dependencies=[api])
+    def bot_mailbox_alias_delete(request: Request, bot_id: str, alias_id: str) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        eng.db.execute("DELETE FROM bot_email_aliases WHERE id=? AND owner=? AND bot_id=?", (alias_id, user, bot_id))
+        return {"ok": True}
+
     @app.post("/api/bots/{bot_id}/mailbox", dependencies=[api])
     def bot_mailbox_create(request: Request, bot_id: str) -> dict:
         user = current_user(request)
@@ -2223,7 +2274,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         except Exception:
             pass
         try:
-            runtime = eng.computer.browser.displays.ensure(bot_id, host_mod.public_url())
+            runtime = eng.computer.browser.displays.ensure(eng.computer.browser.display_key_for(bot_id, user), host_mod.public_url())
             scr = eng.computer.browser.screen(bot_id, owner=user)
             eng.computer.browser.call(scr.ensure_page, timeout=45)
             if previous_url and previous_url not in ("about:blank", ""):
@@ -2242,7 +2293,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         bot = eng.bots.get(bot_id, owner=user)
         if not bot:
             raise HTTPException(404, "No such Bot.")
-        runtime = eng.computer.browser.displays.runtime(bot_id)
+        runtime = eng.computer.browser.displays.runtime(eng.computer.browser.display_key_for(bot_id, user))
         run_state = "stopped"
         if runtime:
             alive = all(p.poll() is None for p in runtime.processes)
@@ -2293,7 +2344,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                 if eng.computer.takeover_active(bot_id):
                     eng.computer.takeover_end(bot_id)
                 eng.computer.browser.drop_screen(bot_id)
-            runtime = eng.computer.browser.displays.ensure(bot_id, host_mod.public_url())
+            runtime = eng.computer.browser.displays.ensure(eng.computer.browser.display_key_for(bot_id, user), host_mod.public_url())
             screen = eng.computer.browser.screen(bot_id, owner=user)
             eng.computer.browser.call(screen.ensure_page, timeout=45)
             if previous_url and previous_url not in ("about:blank", ""):
@@ -6358,9 +6409,57 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         if "bot_id" in body:
             patch["bot_id"] = str(body["bot_id"] or "")
         if patch:
+            # Optimistic concurrency for collaborative editing: when the client
+            # sends expected_version, a mismatch means someone else saved first.
+            if body.get("expected_version") is not None:
+                try:
+                    expected = int(body["expected_version"])
+                except (TypeError, ValueError):
+                    expected = -1
+                if expected != int(row.get("version") or 1):
+                    raise HTTPException(409, "This Page changed since you opened it. Reload before saving so you do not overwrite a teammate.")
             patch["updated_at"] = time.time()
+            patch["version"] = int(row.get("version") or 1) + 1
             eng.db.update("pages", pid, patch)
-        return {"ok": True}
+            return {"ok": True, "version": patch["version"]}
+        return {"ok": True, "version": int(row.get("version") or 1)}
+
+    @app.post("/api/pages/{pid}/presence", dependencies=[api])
+    def pages_presence(request: Request, pid: str, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
+        if not eng.db.one("SELECT id FROM pages WHERE id=? AND owner=?", (pid, user)):
+            raise HTTPException(404, "No such page.")
+        if body.get("leaving"):
+            eng.db.execute("DELETE FROM page_presence WHERE page_id=? AND email=?", (pid, user))
+            return {"ok": True, "editors": []}
+        eng.db.execute("INSERT INTO page_presence(page_id,email,updated_at) VALUES(?,?,?) "
+                       "ON CONFLICT(page_id,email) DO UPDATE SET updated_at=excluded.updated_at", (pid, user, time.time()))
+        eng.db.execute("DELETE FROM page_presence WHERE updated_at<?", (time.time() - 90,))
+        rows = eng.db.query("SELECT email, updated_at FROM page_presence WHERE page_id=? ORDER BY updated_at DESC", (pid,))
+        return {"ok": True, "editors": [r["email"] for r in rows]}
+
+    @app.get("/api/live-data", dependencies=[api])
+    def live_data(request: Request, kind: str = "meetings") -> dict:
+        """Owner-scoped live rows for Page live widgets (polling source)."""
+        user = current_user(request)
+        kind = str(kind or "meetings").lower()
+        if kind == "meetings":
+            rows = eng.db.query("SELECT id,title,provider,starts_at,status,mode FROM meetings WHERE owner=? AND status IN ('requested','awaiting_approval','joined') ORDER BY starts_at LIMIT 20", (user,))
+            return {"kind": kind, "columns": ["Title", "Provider", "Starts", "Status"], "rows": [[r.get("title") or "", r.get("provider") or "", r.get("starts_at") or "", r.get("status") or ""] for r in rows]}
+        if kind == "approvals":
+            rows = eng.db.query("SELECT id,summary,category,bot_id FROM approvals WHERE status='pending' LIMIT 20")
+            owned = {b["id"] for b in eng.bots.list(owner=user)}
+            rows = [r for r in rows if str(r.get("bot_id")) in owned]
+            return {"kind": kind, "columns": ["Summary", "Category"], "rows": [[r.get("summary") or "", r.get("category") or ""] for r in rows]}
+        if kind == "wallet":
+            rows = eng.db.query("SELECT reference,expected_amount,network,status,created_at FROM wallet_payments WHERE owner=? ORDER BY created_at DESC LIMIT 20", (user,))
+            return {"kind": kind, "columns": ["Reference", "Amount USDT", "Network", "Status"], "rows": [[r.get("reference") or "", f"{float(r.get('expected_amount') or 0):g}", r.get("network") or "", r.get("status") or ""] for r in rows]}
+        if kind == "paidmedia":
+            from datetime import datetime, timezone
+            rows = eng.db.query("SELECT channel,spend,currency,cpa,conversions,roas,period FROM paid_media_metrics WHERE owner=? ORDER BY created_at DESC LIMIT 20", (user,))
+            return {"kind": kind, "columns": ["Channel", "Spend", "CPA", "Conv.", "ROAS", "Period"],
+                    "rows": [[r.get("channel") or "", f"{r.get('currency') or 'USD'} {float(r.get('spend') or 0):.2f}", f"{float(r.get('cpa') or 0):.2f}", str(r.get("conversions") or 0), f"{float(r.get('roas') or 0):.2f}", r.get("period") or ""] for r in rows]}
+        raise HTTPException(400, "Unknown live-data kind. Use meetings, approvals, wallet or paidmedia.")
 
     @app.delete("/api/pages/{pid}", dependencies=[api])
     def pages_delete(request: Request, pid: str) -> dict:
@@ -7111,7 +7210,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         if not eng.bots.get(bot_id, owner=current_user(request)):
             raise HTTPException(404, "No such Bot.")
         try:
-            return f":{eng.computer.browser.displays.display_for(bot_id)}"
+            return f":{eng.computer.browser.displays.display_for(eng.computer.browser.display_key_for(bot_id, current_user(request)))}"
         except Exception:
             return None
 

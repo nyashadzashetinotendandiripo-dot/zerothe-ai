@@ -884,6 +884,31 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         risk=lambda a: Risk("write", f"Capture meeting captions for {a.get('meeting_id')}"),
         label=lambda a: f"Capture captions: {a.get('meeting_id', '')}", screen=True)
 
+    def meeting_transcript_attach(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, mid = str(ctx.bot.get("owner") or ""), str(a["meeting_id"])
+        row = eng.db.one("SELECT * FROM meetings WHERE id=? AND owner=?", (mid, owner))
+        if not row:
+            return ToolResult("Meeting not found in this account.", is_error=True)
+        fid = str(a.get("transcript_file_id") or "")
+        frow = eng.db.one("SELECT id,name FROM files WHERE id=? AND owner=?", (fid, owner))
+        if not frow:
+            return ToolResult("Transcript file not found in this account. Transcribe the recording first with audio_transcribe_file.", is_error=True)
+        if eng.admin.meeting_recording_consent_required() and not int(row.get("consent_recorded") or 0) and a.get("recording_consent") is not True:
+            return ToolResult("Recording consent is required before attaching a transcript. Confirm consent, then retry with recording_consent=true.", is_error=True)
+        # Delegate to the session update so summary-Page auto-creation applies.
+        return meeting_session_update(ctx, {"meeting_id": mid, "status": "ended" if a.get("end_meeting") else str(row.get("status") or "joined"),
+                                            "transcript_file_id": fid, "recording_consent": a.get("recording_consent") is True,
+                                            "outcome_evidence": short(a.get("outcome_evidence") or f"Transcript attached from file {fid} ({frow.get('name')})", 1200)})
+
+    add("meeting_transcript_attach", "Attach a transcript text file (e.g. from audio_transcribe_file on the meeting recording, "
+        "or meeting_captions_capture) to a meeting and trigger the summary-Page flow. Consent-gated like session updates.",
+        {"meeting_id": s("Meeting request ID"), "transcript_file_id": s("Transcript text file ID"),
+         "recording_consent": {"type": "boolean", "description": "True only when participant recording consent was confirmed"},
+         "end_meeting": {"type": "boolean", "description": "End the meeting too (auto-creates summary Page)"},
+         "outcome_evidence": s("Evidence note")}, ["meeting_id", "transcript_file_id"], meeting_transcript_attach,
+        risk=lambda a: Risk("write", f"Attach transcript to meeting {a.get('meeting_id')}"),
+        label=lambda a: f"Attach transcript: {a.get('meeting_id', '')}")
+
 
     def request_takeover(ctx: ToolContext, a: dict) -> ToolResult:
         scr = br.screen(ctx.bot["id"])

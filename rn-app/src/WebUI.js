@@ -2206,6 +2206,7 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
   const [data, setData] = useState(null);
   const [botId, setBotId] = useState('');
   const [page, setPage] = useState(null);
+  const [editors, setEditors] = useState([]);
   const [busy, setBusy] = useState(false);
   const [pagePreview, setPagePreview] = useState(false);
   const [sharePageOpen, setSharePageOpen] = useState(false);
@@ -2217,6 +2218,20 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
     } catch (e) { setData({ today: [], this_week: [], older: [] }); Alert.alert('Library unavailable', String(e.message || e)); }
   }, [botId]);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!page || !page.id || pagePreview) return undefined;
+    const pid = page.id;
+    let alive = true;
+    const beat = async (leaving = false) => {
+      try {
+        const r = await api('/api/pages/' + encodeURIComponent(pid) + '/presence', { method: 'POST', body: JSON.stringify(leaving ? { leaving: true } : {}) });
+        if (alive && r && Array.isArray(r.editors)) setEditors(r.editors);
+      } catch (e) { /* presence is best-effort */ }
+    };
+    beat(false);
+    const t = setInterval(() => beat(false), 30000);
+    return () => { alive = false; clearInterval(t); beat(true); };
+  }, [page && page.id, pagePreview]);
   const openPage = async (id) => {
     try { setPage(await api('/api/pages/' + encodeURIComponent(id))); setPagePreview(false); }
     catch (e) { Alert.alert('Could not open Page', String(e.message || e)); }
@@ -2225,7 +2240,8 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
     if (!page) return;
     setBusy(true);
     try {
-      await api('/api/pages/' + encodeURIComponent(page.id), { method: 'PUT', body: JSON.stringify({ title: page.title, content: page.content, pinned: !!page.pinned }) });
+      const saved = await api('/api/pages/' + encodeURIComponent(page.id), { method: 'PUT', body: JSON.stringify({ title: page.title, content: page.content, pinned: !!page.pinned, expected_version: page.version || 1 }) });
+      if (saved && saved.version) setPage({ ...page, version: saved.version });
       setPage(null); await load();
     } catch (e) { Alert.alert('Could not save Page', String(e.message || e)); }
     finally { setBusy(false); }
@@ -2300,6 +2316,7 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
     <WebTopBar title="Edit Page" showBack onBack={() => setPage(null)} conn={conn} account={account} onAvatar={onAvatar} />
     <ScrollView contentContainerStyle={{ padding: 14, gap: 10 }}>
       <TextInput style={W.input} value={page.title || ''} onChangeText={(title) => setPage({ ...page, title })} placeholder="Page title" placeholderTextColor={C.muted} />
+      {!!editors.length && !pagePreview ? <Text style={W.gSub}>Also editing now: {editors.join(', ')}</Text> : null}
       {pagePreview
         ? <View style={[W.input, { minHeight: 350, gap: 8 }]}>{renderPage(page.content || '')}</View>
         : <TextInput style={[W.input, { minHeight: 350, textAlignVertical: 'top' }]} value={page.content || ''} onChangeText={(content) => setPage({ ...page, content })} multiline placeholder="Write or edit Page content…" placeholderTextColor={C.muted} />}

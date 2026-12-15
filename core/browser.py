@@ -1033,10 +1033,13 @@ class BrowserHost:
             profile_key = self.profile_key_for_owner(owner) if self.profile_key_for_owner else owner
             profile_key = str(profile_key or "").strip().lower()
             bot_id = str(bot_id or "").strip()
-            runtime = self.displays.runtime(bot_id) if bot_id else None
+            disp_key = self.display_key_for(bot_id, owner) if bot_id else profile_key
+            runtime = self.displays.runtime(disp_key) if bot_id else None
             comp = self.settings.get("computer", {})
             visible = bool(comp.get("visible", False)) or runtime is not None
-            context_key = (profile_key + "::bot:" + bot_id.lower()) if visible and bot_id else profile_key
+            # One shared context per account profile in BOTH modes: Bots share
+            # logins/cookies/files live, each keeping its own Screen/pages.
+            context_key = profile_key
             ctx = self._contexts.get(context_key)
             if ctx is not None:
                 try:
@@ -1091,7 +1094,7 @@ class BrowserHost:
                 if runtime is None and bot_id:
                     try:
                         from . import host as host_module
-                        runtime = self.displays.ensure(bot_id, host_module.public_url())
+                        runtime = self.displays.ensure(disp_key, host_module.public_url())
                     except Exception as e:
                         raise BrowserError(f"Could not create the Bot desktop: {e}") from e
                 env = dict(os.environ)
@@ -1136,6 +1139,7 @@ class BrowserHost:
                             "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage",
                             "--renderer-process-limit=4"]
                 try:
+                    self._enable_live_captions(profile_dir)
                     proc = subprocess.Popen(cdp_args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             start_new_session=(os.name != "nt"))
                     self._chrome_processes[context_key] = proc
@@ -1239,11 +1243,45 @@ class BrowserHost:
                 raise BrowserError("This Bot's browser session belongs to a different account.")
             return scr
 
+    def _enable_live_captions(self, profile_dir) -> None:
+        """Best-effort: turn on Chrome Live Captions in the persistent profile
+        so meeting audio playing in the browser gets on-screen captions that
+        meeting_captions_capture can harvest from page text."""
+        try:
+            prefs_path = Path(profile_dir) / "Default" / "Preferences"
+            prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            prefs: dict = {}
+            if prefs_path.is_file():
+                try:
+                    prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+                except Exception:
+                    prefs = {}
+            caps = prefs.setdefault("captions", {})
+            glob = caps.setdefault("global", {})
+            if glob.get("enabled") is not True:
+                glob["enabled"] = True
+                prefs_path.write_text(json.dumps(prefs), encoding="utf-8")
+        except Exception:
+            pass
+
+    def display_key_for(self, bot_id: str, owner: str = "") -> str:
+        """Owner-shared computer key: every Bot of one account shares ONE
+        visible desktop + browser profile (separate tabs/screens per Bot),
+        matching the one-computer model. Legacy-profile owners key by Bot."""
+        if not owner and self.owner_for_bot:
+            try:
+                owner = self.owner_for_bot(bot_id) or ""
+            except Exception:
+                owner = ""
+        pk = self.profile_key_for_owner(owner) if self.profile_key_for_owner else owner
+        pk = str(pk or "").strip().lower()
+        return pk or f"bot:{bot_id}"
+
     def status(self) -> dict:
         out = {}
         for bid, s in self.screens.items():
             alive = s.page is not None and not s.page.is_closed()
-            runtime = self.displays.runtime(bid)
+            runtime = self.displays.runtime(self.display_key_for(bid, s.owner))
             out[bid] = {"bot_id": bid, "open": alive, "url": s.page.url if alive else "", "takeover": s.takeover,
                         "takeover_reason": s.takeover_reason, "recording": s.recording is not None, "busy": s.busy,
                         "computer": ({"state": "ready", "display": runtime.display, "cdp_port": runtime.cdp_port,
@@ -1252,13 +1290,20 @@ class BrowserHost:
 
     def drop_screen(self, bot_id: str) -> None:
         scr = self.screens.pop(bot_id, None)
+        owner = str(getattr(scr, "owner", "") or "") if scr else ""
         if scr:
             try:
                 self.call(scr.close, timeout=10)
             except Exception:
                 pass
+        # The desktop is shared per account: only stop it when no other Bot
+        # screen of the same owner remains.
         try:
-            self.displays.stop(bot_id)
+            key = self.display_key_for(bot_id, owner)
+            still_open = any(self.display_key_for(bid, str(getattr(s, "owner", "") or "")) == key
+                             for bid, s in self.screens.items())
+            if not still_open:
+                self.displays.stop(key)
         except Exception:
             pass
 

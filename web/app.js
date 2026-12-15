@@ -95,7 +95,7 @@
   // Markdown plus fenced ```ui JSON widgets. Protocol: core/uiblocks.py; the desktop
   // renders these natively in ui/blocks.py — this is the phone port of the same seven
   // components. Block actions can only send a chat reply or open a link.
-  const UI_TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'purchase', 'shipment', 'travel', 'app'];
+  const UI_TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'purchase', 'shipment', 'travel', 'live', 'map', 'app'];
   const UI_MAX = 4;
   const UI_FENCE = /```ui[ \t]*\r?\n([\s\S]*?)```/g;
 
@@ -343,7 +343,40 @@
     return '<div class="ui ui-cards ui-travel">' + out.join('') + '</div>';
   }
 
-  const UI_RENDER = { buttons: uiButtons, form: uiForm, table: uiTable, chart: uiChart, steps: uiSteps, stats: uiStats, calculator: uiCalc, cards: uiCards, purchase: uiPurchase, shipment: uiShipment, travel: uiTravel, app: uiApp };
+  function uiLive(d) {
+    const source = ['meetings', 'approvals', 'wallet', 'paidmedia'].includes(d.source) ? d.source : 'meetings';
+    const refresh = Math.max(15, Math.min(600, Number(d.refresh_seconds) || 60));
+    const id = 'live-' + Math.random().toString(36).slice(2, 10);
+    setTimeout(async () => {
+      const paint = async () => {
+        const el = document.getElementById(id);
+        if (!el || !document.body.contains(el)) { return; }
+        try {
+          const data = await api('/api/live-data?kind=' + encodeURIComponent(source));
+          const cur = document.getElementById(id);
+          if (!cur) return;
+          cur.innerHTML = uiTable({ caption: (esc(d.title || 'Live')) + ' · refreshes ' + refresh + 's', columns: data.columns || [], rows: data.rows || [] });
+        } catch (e) { /* keep last paint */ }
+      };
+      paint();
+      const t = setInterval(paint, refresh * 1000);
+      const el0 = document.getElementById(id);
+      if (el0) el0.dataset.liveTimer = String(t);
+    }, 0);
+    return '<div class="ui ui-live" id="' + id + '"><div class="ui-cap">' + esc(d.title || 'Live data') + ' — loading…</div></div>';
+  }
+
+  function uiMap(d) {
+    const lat = Number(d.lat), lng = Number(d.lng);
+    if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return '<div class="ui-note">Map unavailable — invalid coordinates.</div>';
+    const bbox = encodeURIComponent(`${lng - 0.01},${lat - 0.01},${lng + 0.01},${lat + 0.01}`);
+    const uri = `https://www.openstreetmap.org/export/embed.html?bbox=${bbox}&layer=mapnik&marker=${encodeURIComponent(lat + ',' + lng)}`;
+    return '<div class="ui ui-map">' + (d.title ? `<div class="ui-h2">${esc(d.title)}</div>` : '')
+      + `<iframe title="map" src="${esc(uri)}" style="width:100%;height:220px;border:0;border-radius:10px" loading="lazy"></iframe>`
+      + `<div class="ui-cap">${esc(d.label || '')} ${lat.toFixed(4)}, ${lng.toFixed(4)} · © OpenStreetMap</div></div>`;
+  }
+
+  const UI_RENDER = { buttons: uiButtons, form: uiForm, table: uiTable, chart: uiChart, steps: uiSteps, stats: uiStats, calculator: uiCalc, cards: uiCards, purchase: uiPurchase, shipment: uiShipment, travel: uiTravel, live: uiLive, map: uiMap, app: uiApp };
 
   function uiBlock(data) {
     if (data && typeof data === 'object' && UI_TYPES.indexOf(data.type) >= 0) {

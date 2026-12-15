@@ -222,6 +222,15 @@ CREATE TABLE IF NOT EXISTS files(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', name TEXT DEFAULT '', path TEXT DEFAULT '',
   size INTEGER DEFAULT 0, mime TEXT DEFAULT '', pinned INTEGER DEFAULT 0, created_at REAL
 );
+CREATE TABLE IF NOT EXISTS bot_email_aliases(
+  id TEXT PRIMARY KEY, mailbox_id TEXT DEFAULT '', owner TEXT DEFAULT '', bot_id TEXT DEFAULT '',
+  alias_email TEXT DEFAULT '', created_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_email_aliases_addr ON bot_email_aliases(owner, lower(alias_email));
+CREATE TABLE IF NOT EXISTS page_presence(
+  page_id TEXT DEFAULT '', email TEXT DEFAULT '', updated_at REAL DEFAULT 0,
+  PRIMARY KEY(page_id, email)
+);
 CREATE TABLE IF NOT EXISTS pages(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', title TEXT NOT NULL,
   content TEXT DEFAULT '', content_type TEXT DEFAULT 'markdown', pinned INTEGER DEFAULT 0,
@@ -460,7 +469,8 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
              ("projects", "owner", "TEXT DEFAULT ''"),
              ("projects", "description", "TEXT DEFAULT ''"),
              ("projects", "status", "TEXT DEFAULT ''"),
-             ("projects", "created_at", "REAL DEFAULT 0")]
+             ("projects", "created_at", "REAL DEFAULT 0"),
+             ("pages", "version", "INTEGER DEFAULT 1")]
 
 
 def new_id(n: int = 12) -> str:

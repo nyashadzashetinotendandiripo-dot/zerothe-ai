@@ -85,6 +85,13 @@ class EntrypointsSafetyTests(unittest.TestCase):
         self.assertIn("needs_retest", cols)
         cols_p = {r[1] for r in self.db.conn.execute("PRAGMA table_info(pages)")}
         self.assertIn("share_token_hash", cols_p)
+        self.assertIn("version", cols_p)
+        names = {r["name"] for r in self.db.query("SELECT name FROM sqlite_master WHERE type='table'")}
+        for t in ("wallet_payments", "bot_email_aliases", "page_presence"):
+            self.assertIn(t, names)
+        cols_m = {r[1] for r in self.db.conn.execute("PRAGMA table_info(meetings)")}
+        self.assertIn("consent_recorded", cols_m)
+        self.assertIn("mode", cols_m)
 
 
 if __name__ == "__main__":

@@ -264,7 +264,10 @@ class Routines:
         bot = self.engine.bots.get(r["bot_id"])
         owner = str((bot or {}).get("owner") or "")
         missing: list[str] = []
+        stale: list[str] = []
         states: list[dict] = []
+        stale_minutes = int(r.get("stale_after_minutes") or 0)
+        last_success = self._connector_last_success() if stale_minutes > 0 else {}
         for source in sources if isinstance(sources, list) else []:
             key = str(source).strip()
             if key.startswith("plugin:"):
@@ -273,8 +276,17 @@ class Routines:
                 configured = bool(info.get("configured"))
                 allowed = bool(info.get("allowed", True))
                 state = "ready" if configured and allowed else "disabled_by_policy" if not allowed else "needs_auth"
+                # Universal freshness gate: a configured connector whose last
+                # successful call is older than the routine's stale window is
+                # treated as stale — the run follows the no-data policy instead
+                # of silently working from old data.
+                if configured and allowed and stale_minutes > 0:
+                    ls = last_success.get(name)
+                    if ls is not None and (now() - float(ls)) > stale_minutes * 60:
+                        state = "stale"
+                        stale.append(key)
                 states.append({"source": key, "status": state})
-                if not (configured and allowed):
+                if not (configured and allowed) or state == "stale":
                     missing.append(key)
             elif key.startswith("mcp:"):
                 name = key.split(":", 1)[1]
@@ -286,11 +298,32 @@ class Routines:
                     missing.append(key)
             else:
                 states.append({"source": key, "status": "declared"})
-        return {"routine_id": rid, "ok": not missing, "missing": missing, "sources": states,
+        return {"routine_id": rid, "ok": not missing, "missing": missing, "stale": stale, "sources": states,
                 "approval_boundary": r.get("approval_boundary") or "ask_for_writes",
                 "no_data_policy": r.get("no_data_policy") or "report",
                 "needs_retest": int(r.get("needs_retest") or 0),
                 "stale_after_minutes": int(r.get("stale_after_minutes") or 0)}
+
+    def _connector_last_success(self) -> dict:
+        """Latest successful-call timestamps per connector from health telemetry."""
+        out: dict[str, float] = {}
+        try:
+            import sqlite3
+            from . import paths as _paths
+            db = _paths.workspace_dir() / ".zerothebot" / "connectors" / "runtime.sqlite3"
+            if not db.is_file():
+                return out
+            con = sqlite3.connect(str(db))
+            try:
+                con.row_factory = sqlite3.Row
+                for r in con.execute("SELECT connector, last_success FROM connector_health"):
+                    if r["last_success"]:
+                        out[str(r["connector"])] = float(r["last_success"])
+            finally:
+                con.close()
+        except Exception:
+            return out
+        return out
 
     # -- execution ----------------------------------------------------------------
     def run_now(self, rid: str, test: bool = False) -> None:

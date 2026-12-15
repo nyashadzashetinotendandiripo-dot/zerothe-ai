@@ -4,8 +4,10 @@ import { Text, View, TextInput, Pressable, ScrollView, StyleSheet, Image, Linkin
 import Svg, { Rect, Circle, Line } from 'react-native-svg';
 import { C } from './theme';
 import * as SecureStore from 'expo-secure-store';
+import { WebView } from 'react-native-webview';
+import { api } from './session';
 
-const TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'purchase', 'shipment', 'travel', 'app'];
+const TYPES = ['buttons', 'form', 'table', 'chart', 'steps', 'stats', 'calculator', 'cards', 'purchase', 'shipment', 'travel', 'live', 'map', 'app'];
 const MAX = 4;
 const FENCE = /```ui[ \t]*\r?\n([\s\S]*?)```/g;
 
@@ -44,6 +46,8 @@ function validateBlock(value) {
   if (d.type === 'purchase') { d.title = text(d.title || 'Purchase status', 120); d.status = ['awaiting_approval','placed','cancelled','failed','expired','unknown'].includes(d.status) ? d.status : 'unknown'; for (const k of ['seller','currency','subtotal','tax','shipping','total','payment_method','order_id','delivery']) d[k] = text(d[k], 160); d.url = /^https:\/\//i.test(String(d.url || '')) ? text(d.url, 2048) : ''; d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 8).map((x) => ({ name: text(x && x.name, 160), quantity: text(x && x.quantity, 40), price: text(x && x.price, 80) })); d.actions = (Array.isArray(d.actions) ? d.actions : []).slice(0, 3).map((x) => ({ label: text(x && x.label, 80), reply: text(x && x.reply, 1000) })); }
   if (d.type === 'shipment') { d.title = text(d.title || 'Shipment', 120); for (const k of ['status','carrier','tracking_number','eta','last_update']) d[k] = text(d[k], 160); d.url = /^https:\/\//i.test(String(d.url || '')) ? text(d.url, 2048) : ''; d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 8).map((x) => text(x, 160)); }
   if (d.type === 'travel') { d.title = text(d.title || 'Travel options', 120); d.kind = ['flight','hotel','car','restaurant','activity'].includes(d.kind) ? d.kind : 'other'; d.status = ['research','awaiting_approval','booked','cancelled','failed','expired'].includes(d.status) ? d.status : 'research'; d.confirmation = text(d.confirmation, 160); d.options = (Array.isArray(d.options) ? d.options : []).slice(0, 5).filter((x) => x && typeof x === 'object').map((x) => ({ title: text(x.title, 140), provider: text(x.provider, 100), price: text(x.price, 100), dates: text(x.dates, 160), details: text(x.details, 300), url: /^https:\/\//i.test(String(x.url || '')) ? text(x.url, 2048) : '', image: /^https:\/\//i.test(String(x.image || '')) ? text(x.image, 2048) : '' })); d.actions = (Array.isArray(d.actions) ? d.actions : []).slice(0, 3).map((x) => ({ label: text(x && x.label, 80), reply: text(x && x.reply, 1000) })); }
+  if (d.type === 'live') { d.title = text(d.title); d.source = ['meetings', 'approvals', 'wallet', 'paidmedia'].includes(d.source) ? d.source : 'meetings'; const rs = Number(d.refresh_seconds); d.refresh_seconds = Number.isFinite(rs) ? Math.max(15, Math.min(600, Math.round(rs))) : 60; }
+  if (d.type === 'map') { const lat = Number(d.lat), lng = Number(d.lng); if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null; d.lat = lat; d.lng = lng; d.label = text(d.label, 120); d.title = text(d.title); }
   if (d.type === 'app') { d.title = text(d.title, 120); d.description = text(d.description, 300); d.components = (Array.isArray(d.components) ? d.components : []).slice(0, 12).map(validateBlock).filter((x) => x && x.type !== 'app'); }
   return d;
 }
@@ -426,7 +430,40 @@ function AppPreview({ d, reply, stateKey, onSaveSpace }) {
   </View>;
 }
 
-const RENDER = { buttons: Buttons, form: Form, table: Table, chart: Chart, steps: Steps, stats: Stats, calculator: Calc, cards: Cards, purchase: Purchase, shipment: Shipment, travel: Travel, app: AppPreview };
+function LiveTable({ d }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  const source = d.source || 'meetings';
+  const refresh = Math.max(15, Math.min(600, Number(d.refresh_seconds) || 60));
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try { const r = await api('/api/live-data?kind=' + encodeURIComponent(source)); if (alive) { setData(r); setErr(''); } }
+      catch (e) { if (alive) setErr(String(e.message || e)); }
+    };
+    load();
+    const t = setInterval(load, refresh * 1000);
+    return () => { alive = false; clearInterval(t); };
+  }, [source, refresh]);
+  if (err && !data) return <View style={st.card}><Text style={st.lbl}>Live data unavailable: {err}</Text></View>;
+  if (!data) return <View style={st.card}><Text style={st.lbl}>{d.title || 'Live data'} — loading…</Text></View>;
+  return <Table d={{ caption: (d.title || 'Live') + ' · refreshes ' + refresh + 's', columns: data.columns || [], rows: data.rows || [] }} stateKey={source} />;
+}
+
+function MapView({ d }) {
+  const lat = Number(d.lat), lng = Number(d.lng);
+  const bbox = `${lng - 0.01}%2C${lat - 0.01}%2C${lng + 0.01}%2C${lat + 0.01}`;
+  const uri = `https://www.openstreetmap.org/export/embed.html?bbox=${bbox}&layer=mapnik&marker=${lat}%2C${lng}`;
+  return (
+    <View style={st.card}>
+      {!!d.title && <Text style={st.h2}>{d.title}</Text>}
+      <WebView source={{ uri }} style={{ width: '100%', height: 220, borderRadius: 10, overflow: 'hidden' }} javaScriptEnabled domStorageEnabled={false} />
+      <Text style={st.cap}>{d.label ? d.label + ' · ' : ''}{lat.toFixed(4)}, {lng.toFixed(4)} · © OpenStreetMap</Text>
+    </View>
+  );
+}
+
+const RENDER = { buttons: Buttons, form: Form, table: Table, chart: Chart, steps: Steps, stats: Stats, calculator: Calc, cards: Cards, purchase: Purchase, shipment: Shipment, travel: Travel, live: LiveTable, map: MapView, app: AppPreview };
 
 export function uiBlock(d, reply, stateKey, onSaveSpace) {
   if (d && typeof d === 'object' && TYPES.indexOf(d.type) >= 0) {
