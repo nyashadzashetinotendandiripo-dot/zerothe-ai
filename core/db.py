@@ -294,6 +294,42 @@ CREATE TABLE IF NOT EXISTS meetings(
   outcome_evidence TEXT DEFAULT '', created_at REAL, updated_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_owner_time ON meetings(owner, created_at);
+CREATE TABLE IF NOT EXISTS local_computers(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', name TEXT DEFAULT '', platform TEXT DEFAULT '',
+  token_hash TEXT DEFAULT '', permission TEXT DEFAULT 'ask', status TEXT DEFAULT 'active',
+  last_seen REAL DEFAULT 0, created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_local_computers_owner_name ON local_computers(owner, lower(name));
+CREATE TABLE IF NOT EXISTS local_pair_codes(
+  code TEXT PRIMARY KEY, owner TEXT DEFAULT '', name TEXT DEFAULT '', expires_at REAL DEFAULT 0,
+  used INTEGER DEFAULT 0, created_at REAL
+);
+CREATE TABLE IF NOT EXISTS local_computer_commands(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', computer_id TEXT DEFAULT '', bot_id TEXT DEFAULT '',
+  command TEXT DEFAULT '', cwd TEXT DEFAULT '', timeout_seconds INTEGER DEFAULT 60,
+  status TEXT DEFAULT 'queued', exit_code INTEGER, stdout TEXT DEFAULT '', stderr TEXT DEFAULT '',
+  created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_local_commands_queue ON local_computer_commands(computer_id, status, created_at);
+CREATE TABLE IF NOT EXISTS teammate_members(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', member TEXT DEFAULT '', role TEXT DEFAULT 'collaborator',
+  status TEXT DEFAULT 'active', created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_teammate_members_owner_member ON teammate_members(owner, lower(member));
+CREATE TABLE IF NOT EXISTS teammate_threads(
+  id TEXT PRIMARY KEY, pair_key TEXT DEFAULT '', owner TEXT DEFAULT '', member TEXT DEFAULT '',
+  created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_teammate_threads_pair ON teammate_threads(pair_key);
+CREATE TABLE IF NOT EXISTS teammate_messages(
+  id TEXT PRIMARY KEY, thread_id TEXT DEFAULT '', author TEXT DEFAULT '', text TEXT DEFAULT '', created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_teammate_messages_thread ON teammate_messages(thread_id, created_at);
+CREATE TABLE IF NOT EXISTS bot_shares(
+  id TEXT PRIMARY KEY, bot_id TEXT DEFAULT '', owner TEXT DEFAULT '', member TEXT DEFAULT '',
+  role TEXT DEFAULT 'collaborator', created_at REAL, updated_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_shares_bot_member ON bot_shares(bot_id, lower(member));
 CREATE TABLE IF NOT EXISTS expenses(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', category TEXT DEFAULT '', amount REAL DEFAULT 0,
   description TEXT DEFAULT '', created_at REAL
@@ -405,7 +441,8 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
               ("routines", "source_connectors", "TEXT DEFAULT '[]'"),
               ("routines", "approval_boundary", "TEXT DEFAULT 'ask_for_writes'"),
               ("routines", "no_data_policy", "TEXT DEFAULT 'report'"),
-              ("routines", "stale_after_minutes", "INTEGER DEFAULT 0")]
+              ("routines", "stale_after_minutes", "INTEGER DEFAULT 0"),
+              ("bots", "net_proxy", "TEXT DEFAULT ''")]
 
 
 def new_id(n: int = 12) -> str:

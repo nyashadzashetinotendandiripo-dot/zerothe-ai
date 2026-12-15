@@ -287,6 +287,13 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             return owner
         return ""
 
+    def bot_role(user: str, bot_id: str) -> str:
+        """The caller's access to a Bot: owner | manager | collaborator | ''."""
+        try:
+            return eng.bots.role_for(bot_id, user)
+        except Exception:
+            return ""
+
     def require_admin(request: Request) -> str:
         """Return the current user's email if they are an admin, else raise 403."""
         user = current_user(request)
@@ -609,13 +616,21 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     @app.put("/api/bots/{bot_id}", dependencies=[api])
     def bots_update(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
         user = current_user(request)
+        role = bot_role(user, bot_id)
+        if not role:
+            raise HTTPException(404, "No such Bot.")
+        if role == "collaborator":
+            raise HTTPException(403, "Collaborators can use this Bot but cannot change its settings.")
         return eng.bots.update(bot_id, owner=user, **body)
 
     @app.delete("/api/bots/{bot_id}", dependencies=[api])
     def bots_delete(request: Request, bot_id: str) -> dict:
         user = current_user(request)
-        if not eng.bots.get(bot_id, owner=user):
+        role = bot_role(user, bot_id)
+        if not role:
             raise HTTPException(404, "No such Bot.")
+        if role != "owner":
+            raise HTTPException(403, "Only the Bot owner can delete it.")
         eng.turns.stop_bot(bot_id)
         try:
             eng.computer.browser.call(eng.computer.browser.revoke_shared_session, user, bot_id, timeout=20)
@@ -1611,6 +1626,301 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         owner = current_user(request)
         eng.db.execute("UPDATE device_jobs SET status='error', result='cancelled', done_at=? "
                        "WHERE owner=? AND status IN ('pending','claimed')", (time.time(), owner))
+        return {"ok": True}
+
+    # ------------------------------------------------------- local computers (user's own machine)
+    # The paired companion runs on the user's computer, never on the hosted
+    # desktop. Pairing uses a short-lived code; the long-lived token is stored
+    # hashed and is only accepted together with this API's bearer auth.
+    def _computer_token_hash(raw: str) -> str:
+        return hashlib.sha256(("zt-local:" + raw).encode()).hexdigest()
+
+    def _computer_from_request(request: Request) -> dict:
+        raw = (request.headers.get("x-computer-token") or "").strip()
+        if not raw:
+            raise HTTPException(401, "A local computer token is required.")
+        row = eng.db.one("SELECT * FROM local_computers WHERE token_hash=?", (_computer_token_hash(raw),))
+        if not row or row.get("status") != "active":
+            raise HTTPException(401, "That local computer token is not valid.")
+        return row
+
+    @app.post("/api/local-computers/pair-code", dependencies=[api])
+    def local_pair_code(request: Request, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
+        if not eng.admin.local_computers_enabled():
+            raise HTTPException(403, "Local computer pairing is disabled by the administrator.")
+        name = str(body.get("name") or "").strip()[:80]
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        raw = "".join(alphabet[b % len(alphabet)] for b in os.urandom(8))
+        ts = time.time()
+        eng.db.execute("DELETE FROM local_pair_codes WHERE expires_at < ?", (ts - 3600,))
+        eng.db.insert("local_pair_codes", {"code": raw, "owner": user, "name": name,
+                                           "expires_at": ts + 600, "used": 0, "created_at": ts})
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "local_pair_code_created",
+                                      "target": name[:120], "details": "{}",
+                                      "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                      "created_at": ts})
+        return {"code": raw, "expires_at": ts + 600, "expires_in": 600}
+
+    @app.post("/api/local-computers/register", dependencies=[api])
+    def local_register(request: Request, body: dict = Body(...)) -> dict:
+        if not eng.admin.local_computers_enabled():
+            raise HTTPException(403, "Local computer pairing is disabled by the administrator.")
+        code = str(body.get("code") or "").strip().upper()
+        row = eng.db.one("SELECT * FROM local_pair_codes WHERE code=?", (code,))
+        if not row or row.get("used") or float(row.get("expires_at") or 0) < time.time():
+            raise HTTPException(400, "That pairing code is invalid or expired. Generate a new one in the app.")
+        name = str(body.get("name") or row.get("name") or "My computer").strip()[:80] or "My computer"
+        platform = str(body.get("platform") or "")[:80]
+        raw_token = os.urandom(24).hex()
+        ts = time.time()
+        existing = eng.db.one("SELECT id FROM local_computers WHERE owner=? AND lower(name)=lower(?)",
+                              (row["owner"], name))
+        if existing:
+            cid = existing["id"]
+            eng.db.update("local_computers", cid, {"platform": platform, "token_hash": _computer_token_hash(raw_token),
+                                                   "status": "active", "last_seen": ts, "updated_at": ts})
+        else:
+            cid = new_id()
+            eng.db.insert("local_computers", {"id": cid, "owner": row["owner"], "name": name, "platform": platform,
+                                               "token_hash": _computer_token_hash(raw_token), "permission": "ask",
+                                               "status": "active", "last_seen": ts, "created_at": ts, "updated_at": ts})
+        eng.db.execute("UPDATE local_pair_codes SET used=1 WHERE code=?", (code,))
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": row["owner"], "action": "local_computer_paired",
+                                      "target": name[:120], "details": json.dumps({"platform": platform}),
+                                      "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                      "created_at": ts})
+        return {"computer_id": cid, "name": name, "token": raw_token}
+
+    @app.get("/api/local-computers", dependencies=[api])
+    def local_list(request: Request) -> dict:
+        user = current_user(request)
+        rows = eng.db.query("SELECT id, name, platform, permission, status, last_seen, created_at FROM local_computers "
+                            "WHERE owner=? ORDER BY name", (user,))
+        now_ts = time.time()
+        return {"computers": [dict(r, online=bool((r.get("last_seen") or 0) > now_ts - 90)) for r in rows]}
+
+    @app.put("/api/local-computers/{cid}/permission", dependencies=[api])
+    def local_permission(request: Request, cid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        permission = str(body.get("permission") or "ask").lower()
+        if permission not in ("ask", "always", "never"):
+            raise HTTPException(400, "Permission must be ask, always, or never.")
+        if permission == "always" and not eng.admin.local_allow_always():
+            raise HTTPException(403, "The administrator does not allow Always permission for local computers.")
+        if not eng.db.one("SELECT id FROM local_computers WHERE id=? AND owner=?", (cid, user)):
+            raise HTTPException(404, "No such local computer.")
+        eng.db.update("local_computers", cid, {"permission": permission, "updated_at": time.time()})
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "local_computer_permission_changed",
+                                      "target": cid, "details": json.dumps({"permission": permission}),
+                                      "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                      "created_at": time.time()})
+        return {"ok": True, "permission": permission}
+
+    @app.delete("/api/local-computers/{cid}", dependencies=[api])
+    def local_delete(request: Request, cid: str) -> dict:
+        user = current_user(request)
+        eng.db.execute("DELETE FROM local_computers WHERE id=? AND owner=?", (cid, user))
+        eng.db.execute("DELETE FROM local_computer_commands WHERE computer_id=? AND status IN ('queued','claimed')", (cid,))
+        return {"ok": True}
+
+    @app.get("/api/local-computer/pull", dependencies=[api])
+    def local_pull(request: Request) -> dict:
+        comp = _computer_from_request(request)
+        ts = time.time()
+        eng.db.update("local_computers", comp["id"], {"last_seen": ts, "updated_at": ts})
+        for _ in range(5):
+            row = eng.db.one("SELECT * FROM local_computer_commands WHERE computer_id=? AND status='queued' "
+                             "ORDER BY created_at LIMIT 1", (comp["id"],))
+            if not row:
+                return {"job": None}
+            eng.db.execute("UPDATE local_computer_commands SET status='claimed', updated_at=? "
+                           "WHERE id=? AND status='queued'", (ts, row["id"]))
+            cur = eng.db.one("SELECT * FROM local_computer_commands WHERE id=?", (row["id"],))
+            if cur and cur["status"] == "claimed":
+                return {"job": {"id": cur["id"], "command": cur["command"], "cwd": cur["cwd"],
+                                "timeout_seconds": int(cur["timeout_seconds"] or 60)}}
+        return {"job": None}
+
+    @app.post("/api/local-computer/done", dependencies=[api])
+    def local_done(request: Request, body: dict = Body(...)) -> dict:
+        comp = _computer_from_request(request)
+        jid = str(body.get("id") or "").strip()
+        row = eng.db.one("SELECT id FROM local_computer_commands WHERE id=? AND computer_id=? AND status='claimed'",
+                         (jid, comp["id"]))
+        if not row:
+            raise HTTPException(404, "No claimed command with that ID belongs to this computer.")
+        failed = bool(body.get("error"))
+        try:
+            code = int(body.get("exit_code") if body.get("exit_code") is not None else (-1 if failed else 0))
+        except (TypeError, ValueError):
+            code = -1
+        ts = time.time()
+        eng.db.execute("UPDATE local_computer_commands SET status=?, exit_code=?, stdout=?, stderr=?, updated_at=? "
+                       "WHERE id=? AND computer_id=? AND status='claimed'",
+                       ("error" if failed else "done", code, str(body.get("stdout") or "")[:200_000],
+                        str(body.get("stderr") or body.get("error") or "")[:50_000], ts, jid, comp["id"]))
+        return {"ok": True}
+
+    # ------------------------------------------------------------- team roles and private chats
+    def _team_member(user: str, member: str) -> dict | None:
+        return eng.db.one("SELECT * FROM teammate_members WHERE owner=? AND lower(member)=lower(?)",
+                          (user, (member or "").strip().lower()))
+
+    @app.get("/api/team/members", dependencies=[api])
+    def team_members(request: Request) -> dict:
+        user = current_user(request)
+        rows = eng.db.query("SELECT id, member, role, status, created_at FROM teammate_members WHERE owner=? "
+                            "ORDER BY member", (user,))
+        return {"members": rows, "me": user}
+
+    @app.post("/api/team/members", dependencies=[api])
+    def team_member_create(request: Request, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not eng.admin.team_sharing_enabled():
+            raise HTTPException(403, "Team sharing is disabled by the administrator.")
+        member = str(body.get("member") or "").strip().lower()
+        role = str(body.get("role") or "collaborator").lower()
+        if "@" not in member or len(member) > 254:
+            raise HTTPException(400, "A teammate email address is required.")
+        if member == user.lower():
+            raise HTTPException(400, "That is your own account.")
+        if role not in ("manager", "collaborator"):
+            raise HTTPException(400, "Role must be manager or collaborator.")
+        ts = time.time()
+        existing = _team_member(user, member)
+        if existing:
+            eng.db.update("teammate_members", existing["id"], {"role": role, "status": "active", "updated_at": ts})
+            mid = existing["id"]
+        else:
+            cap = eng.admin.team_max_members()
+            if cap is not None:
+                count = int(eng.db.scalar("SELECT COUNT(*) FROM teammate_members WHERE owner=?", (user,), 0) or 0)
+                if count >= cap:
+                    raise HTTPException(400, f"Team size limit reached ({cap} members).")
+            mid = new_id()
+            eng.db.insert("teammate_members", {"id": mid, "owner": user, "member": member, "role": role,
+                                                "status": "active", "created_at": ts, "updated_at": ts})
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": user, "action": "team_member_added",
+                                      "target": member[:200], "details": json.dumps({"role": role}),
+                                      "ip": str(getattr(request.client, "host", "") if request.client else "")[:80],
+                                      "created_at": ts})
+        return {"id": mid, "member": member, "role": role, "status": "active"}
+
+    @app.put("/api/team/members/{mid}", dependencies=[api])
+    def team_member_patch(request: Request, mid: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT * FROM teammate_members WHERE id=? AND owner=?", (mid, user))
+        if not row:
+            raise HTTPException(404, "No such team member.")
+        patch: dict[str, Any] = {"updated_at": time.time()}
+        if body.get("role"):
+            role = str(body["role"]).lower()
+            if role not in ("manager", "collaborator"):
+                raise HTTPException(400, "Role must be manager or collaborator.")
+            patch["role"] = role
+        if body.get("status"):
+            status = str(body["status"]).lower()
+            if status not in ("active", "suspended"):
+                raise HTTPException(400, "Status must be active or suspended.")
+            patch["status"] = status
+        eng.db.update("teammate_members", mid, patch)
+        if patch.get("status") == "suspended":
+            eng.db.execute("DELETE FROM bot_shares WHERE owner=? AND lower(member)=lower(?)", (user, row["member"]))
+        return {"ok": True, **{k: v for k, v in patch.items() if k != "updated_at"}}
+
+    @app.delete("/api/team/members/{mid}", dependencies=[api])
+    def team_member_delete(request: Request, mid: str) -> dict:
+        user = current_user(request)
+        row = eng.db.one("SELECT member FROM teammate_members WHERE id=? AND owner=?", (mid, user))
+        if not row:
+            raise HTTPException(404, "No such team member.")
+        eng.db.execute("DELETE FROM teammate_members WHERE id=? AND owner=?", (mid, user))
+        eng.db.execute("DELETE FROM bot_shares WHERE owner=? AND lower(member)=lower(?)", (user, row["member"]))
+        return {"ok": True}
+
+    @app.get("/api/team/chats", dependencies=[api])
+    def team_chats(request: Request) -> dict:
+        user = current_user(request)
+        rows = eng.db.query("SELECT * FROM teammate_threads WHERE lower(owner)=lower(?) OR lower(member)=lower(?) "
+                            "ORDER BY updated_at DESC", (user, user))
+        out = []
+        for r in rows:
+            other = r["member"] if (r["owner"] or "").lower() == user.lower() else r["owner"]
+            last = eng.db.one("SELECT text, author, created_at FROM teammate_messages WHERE thread_id=? "
+                              "ORDER BY created_at DESC LIMIT 1", (r["id"],)) or {}
+            out.append({"id": r["id"], "member": other, "last": last.get("text") or "",
+                        "last_author": last.get("author") or "", "updated_at": r.get("updated_at") or 0})
+        return {"chats": out}
+
+    @app.get("/api/team/chats/{member}/messages", dependencies=[api])
+    def team_chat_messages(request: Request, member: str) -> dict:
+        user = current_user(request)
+        if not _team_member(user, member) and not _team_member(member, user):
+            raise HTTPException(404, "No shared team relationship with that person.")
+        a, b = sorted([user.lower(), member.strip().lower()])
+        th = eng.db.one("SELECT * FROM teammate_threads WHERE pair_key=?", (a + "::" + b,))
+        if not th:
+            return {"messages": []}
+        rows = eng.db.query("SELECT id, author, text, created_at FROM teammate_messages WHERE thread_id=? "
+                            "ORDER BY created_at", (th["id"],))
+        return {"messages": rows}
+
+    @app.post("/api/team/chats/{member}/messages", dependencies=[api])
+    def team_chat_send(request: Request, member: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        m = _team_member(user, member)
+        if not (m and m.get("status") == "active"):
+            reverse = _team_member(member, user)
+            if not (reverse and reverse.get("status") == "active"):
+                raise HTTPException(404, "That person is not an active team member.")
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "A message is required.")
+        a, b = sorted([user.lower(), member.strip().lower()])
+        key = a + "::" + b
+        th = eng.db.one("SELECT * FROM teammate_threads WHERE pair_key=?", (key,))
+        ts = time.time()
+        if not th:
+            tid = new_id()
+            eng.db.insert("teammate_threads", {"id": tid, "pair_key": key, "owner": a, "member": b,
+                                               "created_at": ts, "updated_at": ts})
+            th = eng.db.one("SELECT * FROM teammate_threads WHERE id=?", (tid,)) or {}
+        mid = new_id()
+        eng.db.insert("teammate_messages", {"id": mid, "thread_id": th["id"], "author": user,
+                                            "text": text[:8000], "created_at": ts})
+        eng.db.update("teammate_threads", th["id"], {"updated_at": ts})
+        eng.events.publish("team", change="message", owner=user, member=member)
+        return {"id": mid, "ok": True}
+
+    @app.get("/api/bots/{bot_id}/shares", dependencies=[api])
+    def bot_shares_get(request: Request, bot_id: str) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        return {"shares": eng.bots.shares(bot_id), "role": bot_role(user, bot_id)}
+
+    @app.post("/api/bots/{bot_id}/share", dependencies=[api])
+    def bot_share_post(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not eng.admin.team_sharing_enabled():
+            raise HTTPException(403, "Team sharing is disabled by the administrator.")
+        member = str(body.get("member") or "").strip().lower()
+        m = _team_member(user, member)
+        if not m or m.get("status") != "active":
+            raise HTTPException(400, "Add that person to the team before sharing a Bot.")
+        try:
+            return eng.bots.share(bot_id, user, member, str(body.get("role") or m.get("role") or "collaborator"))
+        except BotError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/api/bots/{bot_id}/share/{member}", dependencies=[api])
+    def bot_share_delete(request: Request, bot_id: str, member: str) -> dict:
+        user = current_user(request)
+        try:
+            eng.bots.unshare(bot_id, user, member)
+        except BotError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
 
     # --------------------------------------------------------------- memory
@@ -4421,7 +4731,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         eng.admin.reload()
         policy = eng.settings.get("admin.policy_override", {}) or {}
         return {"configured": policy, "effective": eng.admin.summary(),
-                "managed_sections": ["connectors", "providers", "network", "approvals", "limits"],
+                "managed_sections": ["connectors", "providers", "network", "approvals", "limits", "teams", "meetings", "local_computers"],
                 "deployment_file_is_hard_ceiling": bool(eng.admin.path), "owner": owner}
 
     @app.put("/api/admin/policy", dependencies=[api])
@@ -4434,7 +4744,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         owner = require_admin(request)
         allowed_fields = {"allowed_plugins", "allowed_mcp_servers", "allowed_providers",
                           "allow_plugin_install", "allow_remote_mode", "approval_defaults",
-                          "max_steps", "weekly_token_limit", "network_policy"}
+                          "max_steps", "weekly_token_limit", "network_policy",
+                          "team_policy", "meeting_policy", "local_policy"}
         unknown = sorted(set(body) - allowed_fields)
         if unknown:
             raise HTTPException(400, "Unsupported governance field(s): " + ", ".join(unknown[:8]))
@@ -4471,8 +4782,8 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
                 cleaned[key] = value
         if "network_policy" in body:
             value = body["network_policy"]
-            if not isinstance(value, dict) or set(value) - {"mode", "allow", "deny", "block_private", "locked"}:
-                raise HTTPException(400, "network_policy supports mode, allow, deny and block_private.")
+            if not isinstance(value, dict) or set(value) - {"mode", "allow", "deny", "block_private", "locked", "proxy_enabled", "proxy_allow"}:
+                raise HTTPException(400, "network_policy supports mode, allow, deny, block_private, proxy_enabled and proxy_allow.")
             if value.get("mode", "open") not in ("open", "allowlist"):
                 raise HTTPException(400, "network_policy.mode must be open or allowlist.")
             domains = {}
@@ -4483,8 +4794,47 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
                 domains[key] = list(dict.fromkeys(x.strip().lower().rstrip(".") for x in rows))
             if "block_private" in value and not isinstance(value["block_private"], bool):
                 raise HTTPException(400, "network_policy.block_private must be true or false.")
+            if "proxy_enabled" in value and not isinstance(value["proxy_enabled"], bool):
+                raise HTTPException(400, "network_policy.proxy_enabled must be true or false.")
+            proxy_hosts: list[str] = []
+            if "proxy_allow" in value:
+                rows = value.get("proxy_allow") or []
+                if not isinstance(rows, list) or len(rows) > 200 or any(not isinstance(x, str) or len(x) > 253 or not re.fullmatch(r"(?:\*\.)?[A-Za-z0-9.-]+", x.strip()) for x in rows):
+                    raise HTTPException(400, "network_policy.proxy_allow must contain valid host patterns.")
+                proxy_hosts = list(dict.fromkeys(x.strip().lower().rstrip(".") for x in rows))
             cleaned["network_policy"] = {"mode": value.get("mode", "open"), **domains,
-                                         "block_private": value.get("block_private", True)}
+                                         "block_private": value.get("block_private", True),
+                                         **({"proxy_enabled": value["proxy_enabled"]} if "proxy_enabled" in value else {}),
+                                         **({"proxy_allow": proxy_hosts} if "proxy_allow" in value else {})}
+        if "team_policy" in body:
+            value = body["team_policy"]
+            if not isinstance(value, dict) or set(value) - {"sharing_enabled", "max_members", "default_role"}:
+                raise HTTPException(400, "team_policy supports sharing_enabled, max_members and default_role.")
+            if "sharing_enabled" in value and not isinstance(value["sharing_enabled"], bool):
+                raise HTTPException(400, "team_policy.sharing_enabled must be true or false.")
+            if "max_members" in value and (not isinstance(value["max_members"], int) or isinstance(value["max_members"], bool) or not 1 <= value["max_members"] <= 10000):
+                raise HTTPException(400, "team_policy.max_members must be an integer between 1 and 10000.")
+            if value.get("default_role") not in (None, "manager", "collaborator"):
+                raise HTTPException(400, "team_policy.default_role must be manager or collaborator.")
+            cleaned["team_policy"] = {k: v for k, v in value.items() if v is not None}
+        if "meeting_policy" in body:
+            value = body["meeting_policy"]
+            if not isinstance(value, dict) or set(value) - {"join_enabled", "recording_consent_required"}:
+                raise HTTPException(400, "meeting_policy supports join_enabled and recording_consent_required.")
+            for k in ("join_enabled", "recording_consent_required"):
+                if k in value and not isinstance(value[k], bool):
+                    raise HTTPException(400, f"meeting_policy.{k} must be true or false.")
+            cleaned["meeting_policy"] = dict(value)
+        if "local_policy" in body:
+            value = body["local_policy"]
+            if not isinstance(value, dict) or set(value) - {"enabled", "allow_always", "max_timeout_seconds"}:
+                raise HTTPException(400, "local_policy supports enabled, allow_always and max_timeout_seconds.")
+            for k in ("enabled", "allow_always"):
+                if k in value and not isinstance(value[k], bool):
+                    raise HTTPException(400, f"local_policy.{k} must be true or false.")
+            if "max_timeout_seconds" in value and (not isinstance(value["max_timeout_seconds"], int) or isinstance(value["max_timeout_seconds"], bool) or not 1 <= value["max_timeout_seconds"] <= 86400):
+                raise HTTPException(400, "local_policy.max_timeout_seconds must be an integer between 1 and 86400.")
+            cleaned["local_policy"] = dict(value)
         eng.settings.set("admin.policy_override", cleaned)
         eng.admin.reload()
         eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "admin_governance_changed",

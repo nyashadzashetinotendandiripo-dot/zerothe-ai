@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 from .db import Database, jdump, jload, new_id, now
 from .events import EventBus
@@ -9,7 +10,7 @@ from .settings import Admin, Settings
 
 JSON_FIELDS = {"net_allow": [], "net_deny": [], "grants": []}
 EDITABLE = {"name", "emoji", "avatar", "label", "job", "instructions", "profile", "model", "approval_mode", "step_limit", "net_mode",
-            "net_allow", "net_deny", "grants", "proactive", "pinned", "hidden", "paused", "archived", "template", "daily_token_limit"}
+            "net_allow", "net_deny", "net_proxy", "grants", "proactive", "pinned", "hidden", "paused", "archived", "template", "daily_token_limit"}
 APPROVAL_MODES = ("ask", "auto_review", "full_access")
 PROACTIVE_LEVELS = ("off", "suggest", "act")
 
@@ -66,7 +67,11 @@ class Bots:
         """
         if owner is None:
             return "", []
-        return " AND owner = ?", [owner]
+        # A Bot is visible to its owner and to team members the owner explicitly
+        # shared it with. Sharing is opt-in per Bot; team membership alone does
+        # not expose every Bot in the account.
+        return (" AND (owner = ? OR id IN (SELECT bot_id FROM bot_shares WHERE lower(member)=lower(?)))",
+                [owner, owner])
 
     def get(self, bot_id: str, owner: str | None = None) -> dict | None:
         clause, params = self._owner_clause(owner)
@@ -93,12 +98,26 @@ class Bots:
             rows = self.db.query("SELECT * FROM bots WHERE 1=1" + clause + " ORDER BY pinned DESC, created_at", params)
         return [self._out(r) for r in rows]  # type: ignore
 
+    def _validate_proxy(self, value: Any) -> str:
+        proxy = str(value or "").strip()[:500]
+        if not proxy:
+            return ""
+        parsed = urlparse(proxy)
+        if parsed.scheme not in ("http", "https", "socks5") or not parsed.hostname:
+            raise BotError("net_proxy must be an http, https or socks5 proxy URL with a host.")
+        if not self.admin.proxy_enabled():
+            raise BotError("Per-Bot proxy routing is disabled by the administrator.")
+        if not self.admin.proxy_host_allowed(parsed.hostname):
+            raise BotError("That proxy host is not allowed by the administrator network policy.")
+        return proxy
+
     def create(self, name: str, job: str = "", instructions: str = "", emoji: str = "🤖",
                owner: str | None = None, **opts: Any) -> dict:
         name = (name or "").strip()
         if not name:
             raise BotError("A Bot needs a name.")
-        if self.get_by_name(name, owner):
+        if self.db.one("SELECT id FROM bots WHERE lower(name)=lower(?) AND archived=0 AND owner=?",
+                       (name, owner or "")):
             raise BotError(f"There is already a Bot named {name}.")
         mode = opts.get("approval_mode") or self.settings.get("approval.default_mode", "ask")
         row = {"id": new_id(), "name": name[:40], "emoji": emoji or "🤖", "avatar": str(opts.get("avatar", "") or ""),
@@ -108,7 +127,8 @@ class Bots:
                "step_limit": (int(opts["step_limit"]) if opts.get("step_limit") is not None
                               else int(self.settings.get("defaults.step_limit", 0) or 0)),
                "net_mode": opts.get("net_mode", "inherit"), "net_allow": jdump(opts.get("net_allow", [])),
-               "net_deny": jdump(opts.get("net_deny", [])), "grants": jdump(opts.get("grants", [])),
+               "net_deny": jdump(opts.get("net_deny", [])), "net_proxy": self._validate_proxy(opts.get("net_proxy", "")),
+               "grants": jdump(opts.get("grants", [])),
                "proactive": opts.get("proactive", "off"), "template": opts.get("template", ""),
                "owner": owner or "", "created_at": now(), "updated_at": now()}
         self.db.insert("bots", row)
@@ -124,7 +144,8 @@ class Bots:
                 continue
             if k == "name":
                 v = str(v).strip()[:40]
-                other = self.get_by_name(v, owner)
+                other = self.db.one("SELECT id FROM bots WHERE lower(name)=lower(?) AND archived=0 AND owner=?",
+                                    (v, self.get(bot_id, owner).get("owner") or ""))
                 if not v or (other and other["id"] != bot_id):
                     raise BotError("Name is empty or already used by another Bot.")
             if k in JSON_FIELDS:
@@ -139,6 +160,8 @@ class Bots:
                 v = str(v).strip()[:40]
             if k == "step_limit":
                 v = max(0, min(100_000, int(v)))
+            if k == "net_proxy":
+                v = self._validate_proxy(v)
             if k == "daily_token_limit":
                 v = max(0, min(1_000_000_000, int(v)))
             patch[k] = v
@@ -146,6 +169,54 @@ class Bots:
         self.db.update("bots", bot_id, patch)
         self.events.publish("bots", change="updated", bot_id=bot_id)
         return self.get(bot_id, owner)  # type: ignore
+
+    # -- team sharing ----------------------------------------------------------
+    def role_for(self, bot_id: str, user: str) -> str:
+        """owner | manager | collaborator, or '' when the user has no access."""
+        bot = self.db.one("SELECT owner FROM bots WHERE id=?", (bot_id,)) or {}
+        if not user:
+            return ""
+        if (bot.get("owner") or "") == user:
+            return "owner"
+        row = self.db.one("SELECT role FROM bot_shares WHERE bot_id=? AND lower(member)=lower(?)",
+                          (bot_id, user)) or {}
+        role = str(row.get("role") or "")
+        return role if role in ("manager", "collaborator") else ""
+
+    def share(self, bot_id: str, owner: str, member: str, role: str = "collaborator") -> dict:
+        bot = self.get(bot_id, owner)
+        if not bot:
+            raise BotError("No such Bot.")
+        if (bot.get("owner") or "") != owner:
+            raise BotError("Only the Bot owner can share it.")
+        member = (member or "").strip().lower()
+        if not member or "@" not in member:
+            raise BotError("A team member email is required.")
+        if member == owner:
+            raise BotError("The owner already has full access.")
+        if role not in ("manager", "collaborator"):
+            raise BotError("Share role must be manager or collaborator.")
+        now_t = now()
+        existing = self.db.one("SELECT id FROM bot_shares WHERE bot_id=? AND lower(member)=lower(?)", (bot_id, member))
+        if existing:
+            self.db.update("bot_shares", existing["id"], {"role": role, "updated_at": now_t})
+            sid = existing["id"]
+        else:
+            sid = new_id()
+            self.db.insert("bot_shares", {"id": sid, "bot_id": bot_id, "owner": owner, "member": member,
+                                          "role": role, "created_at": now_t, "updated_at": now_t})
+        self.events.publish("bots", change="shared", bot_id=bot_id)
+        return {"id": sid, "bot_id": bot_id, "member": member, "role": role}
+
+    def unshare(self, bot_id: str, owner: str, member: str) -> None:
+        bot = self.get(bot_id, owner)
+        if not bot or (bot.get("owner") or "") != owner:
+            raise BotError("Only the Bot owner can stop sharing it.")
+        self.db.execute("DELETE FROM bot_shares WHERE bot_id=? AND lower(member)=lower(?)", (bot_id, member))
+        self.events.publish("bots", change="shared", bot_id=bot_id)
+
+    def shares(self, bot_id: str) -> list[dict]:
+        return self.db.query("SELECT id, member, role, created_at FROM bot_shares WHERE bot_id=? ORDER BY member", (bot_id,))
 
     def duplicate(self, bot_id: str, name: str | None = None, owner: str | None = None) -> dict:
         """A new Bot with the same job, instructions, model, approval mode and limits. It does not copy access grants,

@@ -197,6 +197,12 @@ class AgentRun:
         self.bot_id, self.thread_id, self.trigger, self.task, self.dry_run = bot_id, thread_id, trigger, task, dry_run
         self.approval_boundary = approval_boundary if trigger == "routine" else ""
         self.bot: dict = engine.bots.get(bot_id)  # type: ignore[assignment]
+        # The signed-in account that started this turn. Threads keep their owner,
+        # which is the collaborator when someone uses a shared Bot. Tool access
+        # to local computers and team data is scoped to this actor, never
+        # silently escalated to the Bot owner.
+        th = engine.threads.get(thread_id) or {}
+        self.actor = str(th.get("owner") or (self.bot or {}).get("owner") or "").strip().lower()
         self.id = new_id()
         self.stop = threading.Event()
         self.done = threading.Event()

@@ -666,6 +666,8 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     def meeting_request_join(ctx: ToolContext, a: dict) -> ToolResult:
         owner = str(ctx.bot.get("owner") or "")
+        if not eng.admin.meeting_join_enabled():
+            return ToolResult("Meeting joins are disabled by the administrator.", is_error=True)
         provider = str(a.get("provider") or "").lower()
         if provider not in ("meet", "zoom", "teams", "other"):
             return ToolResult("Meeting provider must be meet, zoom, teams, or other.", is_error=True)
@@ -709,7 +711,31 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         eng.db.execute("UPDATE meetings SET status=?,approval_id=?,transcript_file_id=?,summary_page_id=?,notes=?,outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
                         (status, short(a.get("approval_id", ""), 120) or str(row.get("approval_id") or ""), transcript, page,
                          short(a.get("notes", ""), 4000) or str(row.get("notes") or ""), evidence, now(), mid, owner))
-        return ToolResult(f"Meeting {mid} is now {status}." + (" Transcript attached." if transcript else "") + (" Summary Page linked." if page else ""))
+        created_page = ""
+        if status == "ended" and transcript and not page:
+            # Build the report from the attached transcript instead of asking
+            # the Bot to hand-write a second copy.
+            frow = eng.db.one("SELECT name, path FROM files WHERE id=? AND owner=?", (transcript, owner)) or {}
+            try:
+                from pathlib import Path as _P
+                body_text = _P(frow.get("path") or "").read_text(encoding="utf-8", errors="replace")[:20000] if frow.get("path") else ""
+            except Exception:
+                body_text = ""
+            if body_text.strip():
+                created_page = new_id(16)
+                notes = short(a.get("notes", "") or row.get("notes") or "", 4000)
+                content = (f"# {row.get('title') or 'Meeting'} — summary\n\n"
+                           f"- Provider: {row.get('provider') or ''}\n- Started: {row.get('starts_at') or 'not recorded'}\n"
+                           f"- Transcript file: {frow.get('name') or transcript}\n\n"
+                           + (f"## Notes\n{notes}\n\n" if notes else "")
+                           + "## Transcript\n\n" + body_text)
+                eng.db.insert("pages", {"id": created_page, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
+                                        "title": (short(row.get("title") or "Meeting", 120) + " — summary")[:200],
+                                        "content": content, "content_type": "markdown", "pinned": 0,
+                                        "created_at": now(), "updated_at": now()})
+                eng.db.execute("UPDATE meetings SET summary_page_id=? WHERE id=? AND owner=?", (created_page, mid, owner))
+        return ToolResult(f"Meeting {mid} is now {status}." + (" Transcript attached." if transcript else "")
+                          + (f" Summary Page created ({created_page})." if created_page else (" Summary Page linked." if page else "")))
 
     add("meeting_session_update", "Update a meeting join request after approval/join/end. Attach only owner-scoped transcript files or summary Pages. An ended state requires captured notes, a transcript, a Page or evidence.",
         {"meeting_id": s("Meeting request ID"), "status": s("requested | awaiting_approval | joined | ended | failed | cancelled"),
@@ -1759,5 +1785,288 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     add("browser_wait", "Wait for some seconds or until text appears on the page.", {"seconds": i("Seconds (max 30)"), "text": s("Text to wait for")}, [], b_wait, screen=True,
         label=lambda a: "Wait")
+
+    # ------------------------------------------------------- local computer bridge
+    # A user installs work/local_companion.py on their own machine and pairs it
+    # with a short code. Commands are queued server-side, executed by that
+    # companion, and returned here. The hosted desktop is never treated as the
+    # user's computer.
+    def local_computers_list(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        rows = eng.db.query("SELECT id, name, platform, permission, status, last_seen FROM local_computers "
+                            "WHERE owner=? ORDER BY name", (owner,))
+        if not rows:
+            return ToolResult("No local computers are paired. Ask the user to run work/local_companion.py with a "
+                              "pairing code from Settings > Local computers.")
+        lines = []
+        for r in rows:
+            online = "online" if (r["last_seen"] or 0) > time.time() - 90 else "offline"
+            lines.append(f"- {r['name']} ({r['platform'] or 'unknown'}) \u00b7 {online} \u00b7 permission {r['permission']}")
+        return ToolResult("\n".join(lines))
+
+    def local_computer_run_risk(ctx: ToolContext, a: dict) -> Risk | None:
+        comp = eng.db.one("SELECT name, permission FROM local_computers WHERE id=? AND owner=?",
+                          (str(a.get("computer_id") or ""), str(ctx.run.actor or ctx.bot.get("owner") or ""))) or {}
+        if comp.get("permission") == "never":
+            return None
+        return Risk("command", f"Run a shell command on {comp.get('name') or 'the paired computer'}",
+                    {"command": short(a.get("command", ""), 300), "cwd": short(a.get("cwd", ""), 200)})
+
+    def local_computer_run(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        if not eng.admin.local_computers_enabled():
+            return ToolResult("Local computer execution is disabled by the administrator.", is_error=True)
+        comp = eng.db.one("SELECT * FROM local_computers WHERE id=? AND owner=?",
+                          (str(a.get("computer_id") or ""), owner))
+        if not comp:
+            return ToolResult("No paired computer with that ID belongs to this account. Use local_computers_list.",
+                              is_error=True)
+        if comp.get("permission") == "never":
+            return ToolResult(f"{comp['name']} is set to Never for Bot commands. The user must change that "
+                              "permission before a command can run.", is_error=True)
+        command = str(a.get("command") or "").strip()
+        if not command:
+            return ToolResult("A command is required.", is_error=True)
+        if (comp.get("last_seen") or 0) < time.time() - 90:
+            return ToolResult(f"{comp['name']} is offline. Ask the user to start the local companion and try again.",
+                              is_error=True)
+        if comp.get("permission") == "always" and not eng.admin.local_allow_always():
+            return ToolResult("The administrator does not allow Always permission for local computers.", is_error=True)
+        if comp.get("permission") == "ask":
+            d = eng.approvals.ask(ctx, f"Run this command on {comp['name']}?\n\n{short(command, 800)}",
+                                  ["Approve", "Deny"])
+            if not d.approved:
+                return ToolResult("The user did not approve this local command (" + (d.reason or "declined") + ").")
+        cid = new_id()
+        started = time.time()
+        try:
+            timeout_s = max(1, min(3600, int(a.get("timeout_seconds") or 60)))
+        except (TypeError, ValueError):
+            timeout_s = 60
+        cap_timeout = eng.admin.local_max_timeout()
+        if cap_timeout:
+            timeout_s = min(timeout_s, cap_timeout)
+        eng.db.insert("local_computer_commands", {
+            "id": cid, "owner": owner, "computer_id": comp["id"], "bot_id": ctx.bot.get("id") or "",
+            "command": command[:8000], "cwd": str(a.get("cwd") or "")[:500], "timeout_seconds": timeout_s,
+            "status": "queued", "created_at": started, "updated_at": started})
+        deadline = started + timeout_s + 20
+        row = None
+        while time.time() < deadline:
+            row = eng.db.one("SELECT * FROM local_computer_commands WHERE id=?", (cid,))
+            if row and row["status"] in ("done", "error"):
+                break
+            time.sleep(1)
+        row = row or {}
+        if row.get("status") not in ("done", "error"):
+            eng.db.execute("UPDATE local_computer_commands SET status='error', stderr=?, updated_at=? "
+                           "WHERE id=? AND status IN ('queued','claimed')",
+                           ("Timed out waiting for the local companion.", time.time(), cid))
+            return ToolResult(f"{comp['name']} did not return a result within {timeout_s}s. The command may still be "
+                              "running there; check before retrying.", is_error=True)
+        out = (row.get("stdout") or "")[-8000:]
+        err = (row.get("stderr") or "")[-4000:]
+        code = row.get("exit_code")
+        text = f"Command finished on {comp['name']} with exit code {code}.\n\nSTDOUT:\n{out or '(empty)'}"
+        if err:
+            text += f"\n\nSTDERR:\n{err}"
+        return ToolResult(text, is_error=row["status"] == "error" or (code not in (0, None)))
+
+    add("local_computers_list", "List the user's paired local computers (their own machine, not the hosted desktop), "
+        "with online state and command permission.",
+        {}, [], local_computers_list, read_only=True, label=lambda a: "List local computers")
+    add("local_computer_run", "Run a shell command on one of the user's paired local computers. Never claim it ran on "
+        "the hosted desktop. The per-computer Ask/Always/Never permission is enforced; Ask requires the user's approval.",
+        {"computer_id": s("Computer ID from local_computers_list"), "command": s("Shell command to run"),
+         "cwd": s("Optional working directory"), "timeout_seconds": i("Timeout in seconds (default 60, max 3600)")},
+        ["computer_id", "command"], local_computer_run,
+        risk=local_computer_run_risk, label=lambda a: "Run a local command")
+
+    # ------------------------------------------------------------- team roles and chats
+    def _actor(ctx: ToolContext) -> str:
+        return str(ctx.run.actor or ctx.bot.get("owner") or "").strip().lower()
+
+    def team_members_list(ctx: ToolContext, a: dict) -> ToolResult:
+        rows = eng.db.query("SELECT member, role, status FROM teammate_members WHERE owner=? ORDER BY member",
+                            (_actor(ctx),))
+        if not rows:
+            return ToolResult("No team members yet. Add a teammate with their email and a role (manager or collaborator).")
+        return ToolResult("\n".join(f"- {r['member']} \u00b7 {r['role']} \u00b7 {r['status']}" for r in rows))
+
+    def team_member_add(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        if not eng.admin.team_sharing_enabled():
+            return ToolResult("Team sharing is disabled by the administrator.", is_error=True)
+        member = str(a.get("member") or "").strip().lower()
+        role = str(a.get("role") or "collaborator").lower()
+        if "@" not in member:
+            return ToolResult("A teammate email address is required.", is_error=True)
+        if member == actor:
+            return ToolResult("That is your own account.", is_error=True)
+        if role not in ("manager", "collaborator"):
+            return ToolResult("Role must be manager or collaborator.", is_error=True)
+        ts = time.time()
+        existing = eng.db.one("SELECT id FROM teammate_members WHERE owner=? AND lower(member)=lower(?)", (actor, member))
+        if existing:
+            eng.db.update("teammate_members", existing["id"], {"role": role, "status": "active", "updated_at": ts})
+            return ToolResult(f"{member} is now an active {role} on your team.")
+        cap = eng.admin.team_max_members()
+        if cap is not None:
+            count = int(eng.db.scalar("SELECT COUNT(*) FROM teammate_members WHERE owner=?", (actor,), 0) or 0)
+            if count >= cap:
+                return ToolResult(f"Team size limit reached ({cap} members).", is_error=True)
+        eng.db.insert("teammate_members", {"id": new_id(), "owner": actor, "member": member, "role": role,
+                                           "status": "active", "created_at": ts, "updated_at": ts})
+        eng.events.publish("team", change="member_added", owner=actor, member=member)
+        return ToolResult(f"Added {member} as a {role}. Share individual Bots with them when ready; team membership "
+                          "alone does not grant access to any Bot.")
+
+    def team_member_update(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        member = str(a.get("member") or "").strip().lower()
+        role = str(a.get("role") or "").lower()
+        status = str(a.get("status") or "").lower()
+        row = eng.db.one("SELECT * FROM teammate_members WHERE owner=? AND lower(member)=lower(?)", (actor, member))
+        if not row:
+            return ToolResult("No such team member. Use team_members_list.", is_error=True)
+        patch = {"updated_at": time.time()}
+        if role:
+            if role not in ("manager", "collaborator"):
+                return ToolResult("Role must be manager or collaborator.", is_error=True)
+            patch["role"] = role
+        if status:
+            if status not in ("active", "suspended"):
+                return ToolResult("Status must be active or suspended.", is_error=True)
+            patch["status"] = status
+        eng.db.update("teammate_members", row["id"], patch)
+        if status == "suspended":
+            eng.db.execute("DELETE FROM bot_shares WHERE owner=? AND lower(member)=lower(?)", (actor, member))
+        return ToolResult(f"Updated {member}: {patch.get('role', row['role'])} \u00b7 {patch.get('status', row['status'])}.")
+
+    def team_member_remove(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        member = str(a.get("member") or "").strip().lower()
+        eng.db.execute("DELETE FROM teammate_members WHERE owner=? AND lower(member)=lower(?)", (actor, member))
+        eng.db.execute("DELETE FROM bot_shares WHERE owner=? AND lower(member)=lower(?)", (actor, member))
+        return ToolResult(f"Removed {member} from the team and revoked their Bot shares.")
+
+    def bot_share(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        if not eng.admin.team_sharing_enabled():
+            return ToolResult("Team sharing is disabled by the administrator.", is_error=True)
+        bot = eng.bots.get(str(a.get("bot_id") or ""), owner=actor)
+        if not bot:
+            return ToolResult("No such Bot belongs to you.", is_error=True)
+        if (bot.get("owner") or "") != actor:
+            return ToolResult("Only the Bot's owner can share it.", is_error=True)
+        member = str(a.get("member") or "").strip().lower()
+        m = eng.db.one("SELECT role, status FROM teammate_members WHERE owner=? AND lower(member)=lower(?)",
+                       (actor, member))
+        if not m or m.get("status") != "active":
+            return ToolResult("Add that person to the team first with team_member_add.", is_error=True)
+        try:
+            share = eng.bots.share(bot["id"], actor, member, str(a.get("role") or m["role"] or "collaborator"))
+        except Exception as exc:
+            return ToolResult(str(exc), is_error=True)
+        return ToolResult(f"Shared {bot['name']} with {member} as {share['role']}. Their own conversations with the "
+                          "Bot stay private to them.")
+
+    def bot_shares_list(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        bot = eng.bots.get(str(a.get("bot_id") or ""), owner=actor)
+        if not bot:
+            return ToolResult("No such Bot belongs to you.", is_error=True)
+        rows = eng.bots.shares(bot["id"])
+        return ToolResult("\n".join(f"- {r['member']} \u00b7 {r['role']}" for r in rows) or "This Bot is not shared with anyone.")
+
+    def _pair_thread(actor: str, member: str) -> dict:
+        a, b = sorted([actor, member])
+        key = f"{a}::{b}"
+        row = eng.db.one("SELECT * FROM teammate_threads WHERE pair_key=?", (key,))
+        if row:
+            return row
+        ts = time.time()
+        tid = new_id()
+        eng.db.insert("teammate_threads", {"id": tid, "pair_key": key, "owner": a, "member": b,
+                                           "created_at": ts, "updated_at": ts})
+        return eng.db.one("SELECT * FROM teammate_threads WHERE id=?", (tid,)) or {}
+
+    def teammate_message_send(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        member = str(a.get("member") or "").strip().lower()
+        text = str(a.get("message") or "").strip()
+        if not text:
+            return ToolResult("A message is required.", is_error=True)
+        m = eng.db.one("SELECT status FROM teammate_members WHERE owner=? AND lower(member)=lower(?)", (actor, member))
+        if not m or m.get("status") != "active":
+            return ToolResult("That person is not an active team member. Add them with team_member_add.", is_error=True)
+        th = _pair_thread(actor, member)
+        eng.db.insert("teammate_messages", {"id": new_id(), "thread_id": th["id"], "author": actor,
+                                            "text": text[:8000], "created_at": time.time()})
+        eng.db.update("teammate_threads", th["id"], {"updated_at": time.time()})
+        eng.events.publish("team", change="message", owner=actor, member=member)
+        return ToolResult(f"Sent a private teammate message to {member}.")
+
+    def teammate_messages_list(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        member = str(a.get("member") or "").strip().lower()
+        th = eng.db.one("SELECT * FROM teammate_threads WHERE pair_key=?", ("::".join(sorted([actor, member])),))
+        if not th:
+            return ToolResult("No conversation with that teammate yet.")
+        rows = eng.db.query("SELECT author, text, created_at FROM teammate_messages WHERE thread_id=? "
+                            "ORDER BY created_at DESC LIMIT ?", (th["id"], max(1, min(100, int(a.get("limit") or 30)))))
+        return ToolResult("\n".join(f"{r['author']}: {r['text']}" for r in reversed(rows)) or "No messages yet.")
+
+    add("team_members_list", "List the people on your team and their roles (manager or collaborator).", {},
+        [], team_members_list, read_only=True, label=lambda a: "List team members")
+    add("team_member_add", "Add a teammate by email with a manager or collaborator role. Membership alone shares no Bots.",
+        {"member": s("Teammate email"), "role": s("manager | collaborator")}, ["member"], team_member_add,
+        risk=lambda a: Risk("write", "Add a person to your team"), label=lambda a: f"Add teammate: {a.get('member', '')}")
+    add("team_member_update", "Change a teammate's role or suspend/reactivate them. Suspending revokes Bot shares.",
+        {"member": s("Teammate email"), "role": s("manager | collaborator"), "status": s("active | suspended")},
+        ["member"], team_member_update, risk=lambda a: Risk("write", "Change a teammate's access"),
+        label=lambda a: f"Update teammate: {a.get('member', '')}")
+    add("team_member_remove", "Remove a teammate and revoke every Bot shared with them.",
+        {"member": s("Teammate email")}, ["member"], team_member_remove,
+        risk=lambda a: Risk("delete", "Remove a teammate and revoke their shares"),
+        label=lambda a: f"Remove teammate: {a.get('member', '')}")
+    add("bot_share_with_member", "Share one of your Bots with an active teammate. Only you, the Bot owner, can share it.",
+        {"bot_id": s("Bot ID or name"), "member": s("Teammate email"), "role": s("manager | collaborator")},
+        ["bot_id", "member"], bot_share, risk=lambda a: Risk("access", "Share a Bot with a teammate"),
+        label=lambda a: f"Share Bot: {a.get('bot_id', '')}")
+    add("bot_shares_list", "List who a Bot is shared with.", {"bot_id": s("Bot ID or name")}, ["bot_id"],
+        bot_shares_list, read_only=True, label=lambda a: "List Bot shares")
+    add("teammate_message_send", "Send a private message to a teammate. Teammate conversations are separate from Bot "
+        "chat and are visible only to the two participants.",
+        {"member": s("Teammate email"), "message": s("Message text")}, ["member", "message"],
+        teammate_message_send, risk=lambda a: Risk("send", "Send a private teammate message"),
+        label=lambda a: f"Message teammate: {a.get('member', '')}")
+    add("teammate_messages_list", "Read the private conversation with a teammate.",
+        {"member": s("Teammate email"), "limit": i("How many recent messages")}, ["member"],
+        teammate_messages_list, read_only=True, label=lambda a: f"Read chat with {a.get('member', '')}")
+
+    # ------------------------------------------------------------- per-Bot network routing
+    def bot_network_proxy_set(ctx: ToolContext, a: dict) -> ToolResult:
+        actor = _actor(ctx)
+        bot = eng.bots.get(str(a.get("bot_id") or ctx.bot.get("id") or ""), owner=actor)
+        if not bot:
+            return ToolResult("No such Bot belongs to this account.", is_error=True)
+        if (bot.get("owner") or "") != actor:
+            return ToolResult("Only the Bot owner can change its network routing.", is_error=True)
+        proxy = str(a.get("proxy") or "").strip()
+        try:
+            updated = eng.bots.update(bot["id"], owner=actor, net_proxy=proxy)
+        except Exception as exc:
+            return ToolResult(str(exc), is_error=True)
+        where = f"via proxy {proxy}" if proxy else "directly (no per-Bot proxy)"
+        return ToolResult(f"{bot['name']} browser traffic will now route {where}. This applies to the Bot's "
+                          "browser/computer egress; it does not tunnel the user's phone or whole network.")
+
+    add("bot_network_proxy_set", "Set or clear this Bot's browser egress proxy (http/https/socks5 URL) so its "
+        "computer traffic routes through the user's tunnel/private network. Empty proxy clears to direct. "
+        "Administrator policy can disable this or restrict allowed proxy hosts.",
+        {"bot_id": s("Bot ID or name (default: this Bot)"), "proxy": s("Proxy URL, or empty to clear")},
+        [], bot_network_proxy_set, risk=lambda a: Risk("access", "Change a Bot's network routing"),
+        label=lambda a: "Set Bot network proxy")
 
     return T

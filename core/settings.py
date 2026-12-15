@@ -207,7 +207,47 @@ class Admin:
             out["deny"] = sorted(set(network.get("deny") or []) | set(base.get("deny") or []))
             out["block_private"] = bool(network.get("block_private", True)) or bool(base.get("block_private", True))
             out["locked"] = bool(network.get("locked")) or bool(base.get("locked"))
+            if "proxy_enabled" in network:
+                out["proxy_enabled"] = bool(base.get("proxy_enabled", True)) and bool(network["proxy_enabled"])
+            if isinstance(network.get("proxy_allow"), list):
+                clean = [str(x).lower().strip() for x in network["proxy_allow"] if isinstance(x, str) and x.strip()]
+                base_allow = base.get("proxy_allow")
+                out["proxy_allow"] = sorted(set(clean) & set(str(x).lower() for x in base_allow)) if isinstance(base_allow, list) else clean
             self.data["network_policy"] = out
+        team = override.get("team_policy")
+        if isinstance(team, dict):
+            base = self.data.get("team_policy") or {}
+            out = dict(base)
+            if "sharing_enabled" in team:
+                out["sharing_enabled"] = bool(base.get("sharing_enabled", True)) and bool(team["sharing_enabled"])
+            if isinstance(team.get("max_members"), int) and not isinstance(team.get("max_members"), bool) and team["max_members"] > 0:
+                base_max = base.get("max_members")
+                out["max_members"] = min(team["max_members"], base_max) if isinstance(base_max, int) and base_max > 0 else int(team["max_members"])
+            if team.get("default_role") in ("manager", "collaborator"):
+                out["default_role"] = team["default_role"]
+            self.data["team_policy"] = out
+        meeting = override.get("meeting_policy")
+        if isinstance(meeting, dict):
+            base = self.data.get("meeting_policy") or {}
+            out = dict(base)
+            if "join_enabled" in meeting:
+                out["join_enabled"] = bool(base.get("join_enabled", True)) and bool(meeting["join_enabled"])
+            if "recording_consent_required" in meeting:
+                # Consent requirement can only be tightened on, never off against the file ceiling.
+                out["recording_consent_required"] = bool(meeting["recording_consent_required"]) or bool(base.get("recording_consent_required", True))
+            self.data["meeting_policy"] = out
+        localp = override.get("local_policy")
+        if isinstance(localp, dict):
+            base = self.data.get("local_policy") or {}
+            out = dict(base)
+            if "enabled" in localp:
+                out["enabled"] = bool(base.get("enabled", True)) and bool(localp["enabled"])
+            if "allow_always" in localp:
+                out["allow_always"] = bool(base.get("allow_always", True)) and bool(localp["allow_always"])
+            if isinstance(localp.get("max_timeout_seconds"), int) and not isinstance(localp.get("max_timeout_seconds"), bool) and localp["max_timeout_seconds"] > 0:
+                base_max = base.get("max_timeout_seconds")
+                out["max_timeout_seconds"] = min(localp["max_timeout_seconds"], base_max) if isinstance(base_max, int) and base_max > 0 else int(localp["max_timeout_seconds"])
+            self.data["local_policy"] = out
 
     @property
     def active(self) -> bool:
@@ -247,6 +287,51 @@ class Admin:
     def weekly_token_limit(self) -> int | None:
         v = self.data.get("weekly_token_limit")
         return int(v) if v else None
+
+    def team_policy(self) -> dict:
+        return self.data.get("team_policy") or {}
+
+    def team_sharing_enabled(self) -> bool:
+        return bool(self.team_policy().get("sharing_enabled", True))
+
+    def team_max_members(self) -> int | None:
+        v = self.team_policy().get("max_members")
+        return int(v) if isinstance(v, int) and v > 0 else None
+
+    def meeting_policy(self) -> dict:
+        return self.data.get("meeting_policy") or {}
+
+    def meeting_join_enabled(self) -> bool:
+        return bool(self.meeting_policy().get("join_enabled", True))
+
+    def meeting_recording_consent_required(self) -> bool:
+        return bool(self.meeting_policy().get("recording_consent_required", True))
+
+    def local_policy(self) -> dict:
+        return self.data.get("local_policy") or {}
+
+    def local_computers_enabled(self) -> bool:
+        return bool(self.local_policy().get("enabled", True))
+
+    def local_allow_always(self) -> bool:
+        return bool(self.local_policy().get("allow_always", True))
+
+    def local_max_timeout(self) -> int | None:
+        v = self.local_policy().get("max_timeout_seconds")
+        return int(v) if isinstance(v, int) and v > 0 else None
+
+    def proxy_enabled(self) -> bool:
+        net = self.network() or {}
+        return bool(net.get("proxy_enabled", True))
+
+    def proxy_host_allowed(self, hostname: str) -> bool:
+        net = self.network() or {}
+        allow = net.get("proxy_allow")
+        if not isinstance(allow, list) or not allow:
+            return True
+        host = (hostname or "").lower().rstrip(".")
+        return any(host == str(p).lower().rstrip(".") or host.endswith("." + str(p).lower().rstrip(".").lstrip("*."))
+                   for p in allow)
 
     def summary(self) -> dict:
         return {"active": self.active, "path": self.path, "policy": self.data}

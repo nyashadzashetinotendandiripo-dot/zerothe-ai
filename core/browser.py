@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from . import paths
 from .events import EventBus
@@ -866,6 +867,7 @@ class BrowserHost:
         self._page_owner: dict[int, str] = {}
         self.owner_for_bot: Callable[[str], str] | None = None
         self.profile_key_for_owner: Callable[[str], str] | None = None
+        self.proxy_for_bot: Callable[[str], str] | None = None
         self._screens_lock = threading.Lock()
         self.on_event: Callable[[str, dict], None] | None = None
         self.last_error = ""
@@ -1057,8 +1059,19 @@ class BrowserHost:
                 env = dict(os.environ)
                 env["DISPLAY"] = (f":{runtime.display}" if runtime is not None else str(comp.get("display") or ":1"))
                 launch_kw["env"] = env
-            # Optional egress proxy configured by the account administrator.
-            proxy_url = str(comp.get("proxy") or "").strip()
+            # Per-Bot egress proxy (user tunnel/private network) wins over the
+            # account-wide default. Deny malformed values rather than letting
+            # Playwright fail the whole computer launch.
+            proxy_url = ""
+            if bot_id and self.proxy_for_bot:
+                try:
+                    proxy_url = str(self.proxy_for_bot(bot_id) or "").strip()
+                except Exception:
+                    proxy_url = ""
+            if not proxy_url:
+                proxy_url = str(comp.get("proxy") or "").strip()
+            if proxy_url and urlparse(proxy_url).scheme not in ("http", "https", "socks5"):
+                proxy_url = ""
             if proxy_url:
                 launch_kw["proxy"] = {"server": proxy_url}
             profile_dir = paths.browser_profile_dir(context_key or None)

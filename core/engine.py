@@ -81,6 +81,7 @@ class Engine:
         legacy_owner = auth_mod.email().strip().lower()
         self.computer.browser.owner_for_bot = lambda bid: str((self.bots.get(bid) or {}).get("owner") or "").strip().lower()
         self.computer.browser.profile_key_for_owner = lambda owner: "" if owner and owner.strip().lower() == legacy_owner else owner
+        self.computer.browser.proxy_for_bot = lambda bid: str((self.bots.get(bid) or {}).get("net_proxy") or "").strip()
         self.files = Files(self.computer.workspace)
         self.threads = Threads(self.db, self.events, self.bots.names, self.describe_tool)
         self.search = Search(self.db, self.bots.names)

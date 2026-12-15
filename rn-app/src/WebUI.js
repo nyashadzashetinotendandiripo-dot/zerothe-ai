@@ -2300,6 +2300,8 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
 export function UsageView({ conn, account, onAvatar }) {
   const [us, setUs] = useState(null);
   const [finance, setFinance] = useState({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [], paid_media: [], meetings: [] });
+  const [team, setTeam] = useState({ members: [], computers: [], chats: [] });
+  const [pairCode, setPairCode] = useState('');
   const [planInfo, setPlanInfo] = useState(null);
   const [daysRange, setDaysRange] = useState(7);
   const [loadErr, setLoadErr] = useState('');
@@ -2311,6 +2313,11 @@ export function UsageView({ conn, account, onAvatar }) {
   }, [daysRange]);
   useEffect(() => { load(daysRange); }, [daysRange, load]);
   useEffect(() => { Promise.all([api('/api/expenses'), api('/api/invoices'), api('/api/purchase-orders'), api('/api/quotes'), api('/api/candidates'), api('/api/sales-leads'), api('/api/support-cases'), api('/api/purchases'), api('/api/travel-plans'), api('/api/paid-media'), api('/api/meetings')]).then(([e, i, p, q, c, l, sc, pu, tr, pm, mt]) => setFinance({ expenses: e.expenses || [], invoices: i.invoices || [], purchase_orders: p.purchase_orders || [], quotes: q.quotes || [], candidates: c.candidates || [], leads: l.leads || [], cases: sc.cases || [], purchases: pu.purchases || [], travel: tr.plans || [], paid_media: pm.proposals || [], meetings: mt.meetings || [] })).catch(() => setFinance({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [], paid_media: [], meetings: [] })); }, []);
+  useEffect(() => { Promise.all([api('/api/team/members'), api('/api/local-computers'), api('/api/team/chats')]).then(([tm, lc, tc]) => setTeam({ members: tm.members || [], computers: lc.computers || [], chats: tc.chats || [] })).catch(() => setTeam({ members: [], computers: [], chats: [] })); }, []);
+  const makePairCode = async () => {
+    try { const r = await api('/api/local-computers/pair-code', { method: 'POST', body: JSON.stringify({ name: 'My computer' }) }); setPairCode(r.code || ''); }
+    catch (e) { setPairCode(readableError(e, 'Could not create a pairing code.')); }
+  };
   const models = us && us.cost_estimate && Array.isArray(us.cost_estimate.per_model) ? us.cost_estimate.per_model : [];
   const agents = us && Array.isArray(us.per_bot) ? us.per_bot : [];
   const days = us && Array.isArray(us.daily) ? us.daily : [];
@@ -2439,6 +2446,16 @@ export function UsageView({ conn, account, onAvatar }) {
               <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Meetings · {finance.meetings.length}</Text>
               {!finance.meetings.length ? <Text style={W.muted}>Requested and completed meeting joins will appear here.</Text> : finance.meetings.slice(0, 5).map((x) => <View key={'meeting:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || 'Meeting'} · {x.provider || 'provider'}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'requested'} · {x.starts_at || 'time not set'}{x.transcript_file_id ? ' · transcript attached' : ''}{x.summary_page_id ? ' · summary Page linked' : ''}</Text></View></View>)}
               <Text style={[W.muted, { marginTop: 10 }]}>These are owner-scoped review records. They do not claim a booking, order, payment or provider submission without confirmation evidence.</Text>
+            </View>
+            <View style={W.card}>
+              <Text style={W.gName}>Team</Text>
+              {!team.members.length ? <Text style={[W.muted, { marginTop: 6 }]}>No teammates yet. Ask a Bot to add a manager or collaborator by email, or use the API.</Text> : team.members.slice(0, 8).map((m) => <View key={'member:' + m.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{m.member}</Text><Text style={W.gSub} numberOfLines={1}>{m.role} · {m.status} · Bots are shared individually</Text></View></View>)}
+              {!!team.chats.length && <Text style={[W.muted, { marginTop: 8 }]}>Private teammate conversations: {team.chats.length}. They are visible only to the two participants.</Text>}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 14, marginBottom: 6 }}>Local computers</Text>
+              {!team.computers.length ? <Text style={W.muted}>Pair your own computer with the companion script to let a Bot run commands there. The hosted desktop is separate.</Text> : team.computers.slice(0, 6).map((c) => <View key={'computer:' + c.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{c.name} · {c.online ? 'online' : 'offline'}</Text><Text style={W.gSub} numberOfLines={1}>{c.platform || 'platform unknown'} · permission {c.permission}</Text></View></View>)}
+              <Pressable onPress={makePairCode} style={[W.tlChip, { alignSelf: 'flex-start', marginTop: 10 }]}><Text style={W.tlChipT}>Create pairing code</Text></Pressable>
+              {!!pairCode && <Text style={{ color: C.primary, fontWeight: '800', marginTop: 8 }}>{pairCode.length === 8 ? 'Pairing code ' + pairCode + ' · expires in 10 minutes' : pairCode}</Text>}
+              <Text style={[W.muted, { marginTop: 8 }]}>Run: python work/local_companion.py --server &lt;backend&gt; --api-token &lt;token&gt; --pair &lt;code&gt;</Text>
             </View>
           </>
         )}
