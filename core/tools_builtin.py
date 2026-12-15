@@ -2012,6 +2012,49 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         label=lambda a: "Wait")
 
     # ------------------------------------------------------------------ LinkedIn (browser-driven, no API approval needed)
+    def _li_guard_state(ctx: ToolContext) -> tuple[str, dict]:
+        owner = str(ctx.run.actor or ctx.bot.get("owner") or "")
+        raw = eng.settings.get(f"linkedin_guard.{owner}", {}) or {}
+        return owner, (raw if isinstance(raw, dict) else {})
+
+    def _li_guard_blocked(ctx: ToolContext) -> str:
+        """Return a refusal reason if LinkedIn automation must pause, else ''.
+        Hard limits (not prompt-based): 25 actions/hour, 4s minimum spacing,
+        1-hour lockout after any checkpoint/warning page."""
+        owner, raw = _li_guard_state(ctx)
+        now_t = time.time()
+        if float(raw.get("blocked_until") or 0) > now_t:
+            mins = int((float(raw["blocked_until"]) - now_t) // 60) + 1
+            return f"LinkedIn safety lockout active (~{mins}m left) after a security checkpoint. Do not retry; sign in/check in takeover manually."
+        times = [float(t) for t in (raw.get("times") or []) if now_t - float(t) < 3600]
+        if len(times) >= 25:
+            return "LinkedIn safety limit reached (25 actions/hour). This cap protects the account from restriction. Wait or do this step manually in takeover."
+        if times and now_t - times[-1] < 4:
+            time.sleep(4 - (now_t - times[-1]))
+        return ""
+
+    def _li_guard_record(ctx: ToolContext) -> None:
+        owner, raw = _li_guard_state(ctx)
+        now_t = time.time()
+        times = [float(t) for t in (raw.get("times") or []) if now_t - float(t) < 3600]
+        times.append(now_t)
+        raw["times"] = times[-40:]
+        eng.settings.set(f"linkedin_guard.{owner}", raw)
+
+    def _li_guard_trip(ctx: ToolContext, reason: str) -> None:
+        owner, raw = _li_guard_state(ctx)
+        raw["blocked_until"] = time.time() + 3600
+        raw["trip_reason"] = short(reason, 200)
+        eng.settings.set(f"linkedin_guard.{owner}", raw)
+        eng.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "linkedin_safety_lockout",
+                                     "target": "linkedin", "details": json.dumps({"reason": short(reason, 200)}), "created_at": now()})
+
+    def _li_checkpoint_hit(result: ToolResult) -> bool:
+        blob = ((result.text or "") + "\n" + (result.data or "")).lower()
+        phrases = ("security verification", "unusual activity", "verify your identity", "captcha",
+                   "temporarily restricted", "account restricted", "human step needed", "unusual sign-in")
+        return any(p in blob for p in phrases)
+
     def _li_url(raw: str, section: str) -> str:
         raw = str(raw or "").strip()
         if raw.startswith("http://") or raw.startswith("https://"):
@@ -2021,13 +2064,25 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         return f"https://www.linkedin.com/{kind}/{slug}"
 
     def _li_goto(ctx: ToolContext, url: str, headline: str) -> ToolResult:
+        blocked = _li_guard_blocked(ctx)
+        if blocked:
+            return ToolResult(blocked, is_error=True)
         scr = scr_of(ctx)
         st = br.call(scr.goto, url, timeout=70)
+        _li_guard_record(ctx)
         try:
             br.call(scr.wait_for, None, 2.0, timeout=15)
         except Exception:
             pass
-        return observe(ctx, scr, st, headline)
+        result = observe(ctx, scr, st, headline)
+        if _li_checkpoint_hit(result):
+            _li_guard_trip(ctx, "checkpoint page observed")
+            return ToolResult(result.text + "\n\nLINKEDIN SAFETY STOP: a verification/checkpoint page was detected. "
+                                           "Automation is locked out for 1 hour. Do not retry around it — open takeover, "
+                                           "complete any check yourself, and resume manually only after the lockout.",
+                              data=result.data, images=result.images, url=result.url,
+                              untrusted=result.untrusted, files=result.files)
+        return result
 
     def li_profile_view(ctx: ToolContext, a: dict) -> ToolResult:
         return _li_goto(ctx, _li_url(a.get("url") or a.get("handle") or "", "profile"),
@@ -2085,16 +2140,23 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         {}, [], li_feed, screen=True, read_only=True, label=lambda a: "Open LinkedIn feed")
 
     def li_post_draft(ctx: ToolContext, a: dict) -> ToolResult:
+        blocked = _li_guard_blocked(ctx)
+        if blocked:
+            return ToolResult(blocked, is_error=True)
         text = str(a.get("text") or "").strip()
         if not text:
             return ToolResult("Post text is required.", is_error=True)
         scr = scr_of(ctx)
         st = br.call(scr.goto, "https://www.linkedin.com/feed/", timeout=70)
+        _li_guard_record(ctx)
         try:
             br.call(scr.wait_for, None, 2.0, timeout=15)
         except Exception:
             pass
         snap = br.call(scr.snapshot, 4000, timeout=30)
+        if _li_checkpoint_hit(ToolResult("", data=str(snap.get("text") or ""))):
+            _li_guard_trip(ctx, "checkpoint page observed")
+            return observe(ctx, scr, st, "LinkedIn safety stop: a verification/checkpoint page was detected. Automation locked out for 1 hour — complete any check yourself in takeover. Nothing was typed or posted.")
         elements = snap.get("elements") or []
         def _find(*phrases):
             for el in elements:
@@ -2125,6 +2187,9 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         st = br.call(scr.type_text, text[:3000], element=editor.get("id"), clear=False, timeout=40)
         publish = bool(a.get("publish")) and a.get("confirmed") is True
         if publish:
+            d = eng.approvals.ask(ctx, f"Publish this LinkedIn post now?\n\n{text[:600]}", ["Publish", "Cancel"])
+            if not d.approved:
+                return observe(ctx, scr, st, "Publish not approved in chat — the text stays staged in the composer only. Nothing was posted.")
             snap = br.call(scr.snapshot, 4000, timeout=30)
             for el in snap.get("elements") or []:
                 if str(el.get("label") or "").strip().lower() == "post":

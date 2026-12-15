@@ -1680,7 +1680,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         // Slim collapsed bar above the composer by default: it must never
         // cover the message history. Tap expands the (height-capped) steps;
         // sending a new message or switching threads collapses it again.
-        const recent = acts.slice(-5);
+        const lastTurnId = acts.length ? asText(acts[acts.length - 1].turn_id) : '';
+        const recent = (lastTurnId ? acts.filter((a) => asText(a.turn_id) === lastTurnId) : acts).slice(-8);
         const steps = recent.map((a) => ({
           label: asText(a.summary || a.label || a.tool || 'Working'),
           state: a.status === 'error' || a.status === 'failed' ? 'error' : (a.status === 'done' || a.status === 'ok' ? 'done' : 'run'),
