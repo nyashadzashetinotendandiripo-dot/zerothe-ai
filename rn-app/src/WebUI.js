@@ -2299,7 +2299,7 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
 // ---------------------------------------------------------------- usage
 export function UsageView({ conn, account, onAvatar }) {
   const [us, setUs] = useState(null);
-  const [finance, setFinance] = useState({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [] });
+  const [finance, setFinance] = useState({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [], paid_media: [], meetings: [] });
   const [planInfo, setPlanInfo] = useState(null);
   const [daysRange, setDaysRange] = useState(7);
   const [loadErr, setLoadErr] = useState('');
@@ -2310,7 +2310,7 @@ export function UsageView({ conn, account, onAvatar }) {
     }
   }, [daysRange]);
   useEffect(() => { load(daysRange); }, [daysRange, load]);
-  useEffect(() => { Promise.all([api('/api/expenses'), api('/api/invoices'), api('/api/purchase-orders'), api('/api/quotes'), api('/api/candidates'), api('/api/sales-leads'), api('/api/support-cases'), api('/api/purchases'), api('/api/travel-plans')]).then(([e, i, p, q, c, l, sc, pu, tr]) => setFinance({ expenses: e.expenses || [], invoices: i.invoices || [], purchase_orders: p.purchase_orders || [], quotes: q.quotes || [], candidates: c.candidates || [], leads: l.leads || [], cases: sc.cases || [], purchases: pu.purchases || [], travel: tr.plans || [] })).catch(() => setFinance({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [] })); }, []);
+  useEffect(() => { Promise.all([api('/api/expenses'), api('/api/invoices'), api('/api/purchase-orders'), api('/api/quotes'), api('/api/candidates'), api('/api/sales-leads'), api('/api/support-cases'), api('/api/purchases'), api('/api/travel-plans'), api('/api/paid-media'), api('/api/meetings')]).then(([e, i, p, q, c, l, sc, pu, tr, pm, mt]) => setFinance({ expenses: e.expenses || [], invoices: i.invoices || [], purchase_orders: p.purchase_orders || [], quotes: q.quotes || [], candidates: c.candidates || [], leads: l.leads || [], cases: sc.cases || [], purchases: pu.purchases || [], travel: tr.plans || [], paid_media: pm.proposals || [], meetings: mt.meetings || [] })).catch(() => setFinance({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [], paid_media: [], meetings: [] })); }, []);
   const models = us && us.cost_estimate && Array.isArray(us.cost_estimate.per_model) ? us.cost_estimate.per_model : [];
   const agents = us && Array.isArray(us.per_bot) ? us.per_bot : [];
   const days = us && Array.isArray(us.daily) ? us.daily : [];
@@ -2434,6 +2434,10 @@ export function UsageView({ conn, account, onAvatar }) {
               {!finance.purchases.length ? <Text style={W.muted}>Seller options and order status will appear here.</Text> : finance.purchases.slice(0, 5).map((x) => <View key={'purchase:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || x.seller || 'Purchase'} · {x.currency || 'USD'} {Number(x.total || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'review'} · {x.seller || 'Seller unknown'}{x.order_id ? ' · order ' + x.order_id : ''}{x.tracking_url ? ' · shipment tracked' : ''}</Text></View>{x.source_url ? <Pressable onPress={() => Linking.openURL(x.source_url).catch(() => {})}><Text style={{ color: C.primary, fontWeight: '700' }}>Source ↗</Text></Pressable> : null}</View>)}
               <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Travel & dining · {finance.travel.length}</Text>
               {!finance.travel.length ? <Text style={W.muted}>Sourced flight, hotel, car, restaurant and activity options will appear here.</Text> : finance.travel.slice(0, 5).map((x) => <View key={'travel:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || x.kind || 'Travel option'} · {x.currency || 'USD'} {Number(x.total || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'review'} · {x.kind || 'trip'} · {x.starts_at || 'dates not set'}{x.confirmation_id ? ' · confirmation ' + x.confirmation_id : ''}</Text></View>{x.source_url ? <Pressable onPress={() => Linking.openURL(x.source_url).catch(() => {})}><Text style={{ color: C.primary, fontWeight: '700' }}>Source ↗</Text></Pressable> : null}</View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Paid media · {finance.paid_media.length}</Text>
+              {!finance.paid_media.length ? <Text style={W.muted}>Channel metrics and budget reallocation proposals will appear here.</Text> : finance.paid_media.slice(0, 5).map((x) => <View key={'paidmedia:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.from_channel || 'Channel'} → {x.to_channel || 'channel'} · {x.currency || 'USD'} {Number(x.amount || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'draft'} · {x.rationale || 'no rationale recorded'}{x.approval_id ? ' · approval ' + x.approval_id : ''}</Text></View></View>)}
+              <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Meetings · {finance.meetings.length}</Text>
+              {!finance.meetings.length ? <Text style={W.muted}>Requested and completed meeting joins will appear here.</Text> : finance.meetings.slice(0, 5).map((x) => <View key={'meeting:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || 'Meeting'} · {x.provider || 'provider'}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'requested'} · {x.starts_at || 'time not set'}{x.transcript_file_id ? ' · transcript attached' : ''}{x.summary_page_id ? ' · summary Page linked' : ''}</Text></View></View>)}
               <Text style={[W.muted, { marginTop: 10 }]}>These are owner-scoped review records. They do not claim a booking, order, payment or provider submission without confirmation evidence.</Text>
             </View>
           </>
@@ -2807,7 +2811,7 @@ export function AdminUsersScreen({ users: usersProp, onSetPlan, onSetAdmin, onOp
             <View style={{ minWidth: 70 }}><Text style={W.tileCap}>Bots</Text></View>
           </View>
           {loading ? <View style={{ padding: 20 }}><ActivityIndicator /></View> : (
-            us.length === 0 ? <Text style={W.mutedC} style={{ paddingHorizontal: 16 }}>No users.</Text> :
+            us.length === 0 ? <Text style={[W.mutedC, { paddingHorizontal: 16 }]}>No users.</Text> :
             us.map((u) => {
               const isMe = u.email === (usersProp && usersProp.current_admin);
               const isSelfAdmin = u.is_admin && isMe;
@@ -2913,7 +2917,7 @@ export function AdminUserDetailScreen({ user: userProp, onSetPlan, onSetAdmin })
                 </View>
               </View>
               <Text style={W.section}>Bots owned by this user</Text>
-              {!d.bots || d.bots.length === 0 ? <Text style={W.mutedC} style={{ paddingHorizontal: 4, marginTop: 6 }}>No bots yet.</Text> :
+              {!d.bots || d.bots.length === 0 ? <Text style={[W.mutedC, { paddingHorizontal: 4, marginTop: 6 }]}>No bots yet.</Text> :
                 d.bots.map((b) => (
                   <Pressable key={b.id} style={[W.tabRow, { paddingVertical: 8, paddingHorizontal: 4, borderBottomWidth: 1, borderColor: C.line }]}>
                     <View style={{ flex: 1, minWidth: 0 }}>
@@ -4664,7 +4668,7 @@ export function ImageGenerateScreen({ conn, account, onAvatar }) {
               <Text style={{ color: '#fff', fontWeight: '800' }}>Open Full Image</Text>
             </Pressable>
           )}
-          <Text style={W.mutedC} style={{ paddingHorizontal: 4, marginTop: 6 }}>Powered by DALL·E 3 via OpenAI API key configured in Admin → Settings.</Text>
+          <Text style={[W.mutedC, { paddingHorizontal: 4, marginTop: 6 }]}>Powered by DALL·E 3 via OpenAI API key configured in Admin → Settings.</Text>
         </View>
       </ScrollView>
     </View>
@@ -5252,7 +5256,7 @@ export function SmartControlView({ conn, account, onAvatar }) {
                   </Text>
                 </Pressable>
                 <Text style={W.gSub} numberOfLines={2}>
-                  One-time: open Android Settings > Accessibility > ZerotheBot and turn it on.
+                  {'One-time: open Android Settings > Accessibility > ZerotheBot and turn it on.'}
                 </Text>
               </View>
             )}

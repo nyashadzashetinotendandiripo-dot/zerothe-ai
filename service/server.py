@@ -5968,6 +5968,23 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
                             (user, status) if status != "all" else (user,))
         return {"plans": rows}
 
+    @app.get("/api/paid-media", dependencies=[api])
+    def paid_media_list(request: Request) -> dict:
+        user = current_user(request)
+        metrics = eng.db.query("SELECT * FROM paid_media_metrics WHERE owner=? ORDER BY created_at DESC LIMIT 200", (user,))
+        proposals = eng.db.query("SELECT * FROM paid_media_proposals WHERE owner=? ORDER BY updated_at DESC LIMIT 200", (user,))
+        return {"metrics": metrics, "proposals": proposals}
+
+    @app.get("/api/meetings", dependencies=[api])
+    def meetings_list(request: Request, status: str = "all") -> dict:
+        user = current_user(request)
+        if status not in ("all", "requested", "awaiting_approval", "joined", "ended", "failed", "cancelled"):
+            raise HTTPException(400, "Unknown meeting status.")
+        rows = eng.db.query("SELECT * FROM meetings WHERE owner=?" + (" AND status=?" if status != "all" else "") + " ORDER BY updated_at DESC LIMIT 200",
+                            (user, status) if status != "all" else (user,))
+        return {"meetings": rows}
+
+
     # ============================================================================
     # PRIORITY: EXPENSE TRACKING
     # ============================================================================

@@ -570,6 +570,155 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         risk=lambda a: Risk("write", f"Update booking {a.get('plan_id')} to {a.get('status')}", {"confirmation_id": a.get("confirmation_id"), "evidence": short(a.get("outcome_evidence", ""), 300)}),
         label=lambda a: f"Update booking: {a.get('status')}")
 
+    def paid_media_metrics_save(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        channel = short(a.get("channel", ""), 80).strip()
+        if not channel:
+            return ToolResult("Name the ad channel these metrics came from.", is_error=True)
+        url = str(a.get("source_url") or "").strip()
+        if urlparse(url).scheme != "https" or not urlparse(url).netloc:
+            return ToolResult("Include the HTTPS provider report or dashboard page for these metrics.", is_error=True)
+        try:
+            spend = float(a.get("spend", 0))
+            cpa = float(a.get("cpa", 0) or 0)
+            roas = float(a.get("roas", 0) or 0)
+            conversions = max(0, int(a.get("conversions", 0) or 0))
+        except (TypeError, ValueError):
+            return ToolResult("Spend, CPA, ROAS and conversions must be valid numbers.", is_error=True)
+        if spend < 0 or spend > 1_000_000_000 or cpa < 0 or roas < 0:
+            return ToolResult("Metrics must be zero or greater and within the supported limit.", is_error=True)
+        currency = str(a.get("currency") or "USD").upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            return ToolResult("Currency must be a three-letter ISO currency code.", is_error=True)
+        evidence = short(a.get("evidence", ""), 1200)
+        if not evidence:
+            return ToolResult("Record the exact provider figure or report line you read.", is_error=True)
+        mid = new_id(16)
+        eng.db.insert("paid_media_metrics", {"id": mid, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
+                                              "channel": channel, "period": short(a.get("period", ""), 80),
+                                              "spend": spend, "currency": currency, "cpa": cpa,
+                                              "conversions": conversions, "roas": roas, "source_url": url[:2048],
+                                              "evidence": evidence, "created_at": now(), "updated_at": now()})
+        return ToolResult(f"Recorded {channel} metrics {mid}: {currency} {spend:.2f} spend, {conversions} conversions, CPA {cpa:.2f}, ROAS {roas:.2f}. This is a report snapshot; no campaign was changed.")
+
+    add("paid_media_metrics_save", "Record observed paid-media metrics for one channel from a provider report or dashboard, with spend, currency, conversions, CPA/ROAS, period and a source. This stores a snapshot only; it never changes bids or budgets.",
+        {"channel": s("Ad channel, e.g. Google Ads or Meta"), "period": s("Reporting period, e.g. last 7 days"), "spend": {"type": "number", "description": "Spend for the period"},
+         "currency": s("Three-letter currency code"), "conversions": i("Observed conversions"), "cpa": {"type": "number", "description": "Cost per acquisition"},
+         "roas": {"type": "number", "description": "Return on ad spend"}, "source_url": s("HTTPS report/dashboard page"), "evidence": s("Exact figure or report line observed")},
+        ["channel", "source_url", "spend", "evidence"], paid_media_metrics_save,
+        risk=Risk("write", "Save observed paid-media metrics to the account review log", {"status": "recorded; no campaign change"}),
+        label=lambda a: f"Record {a.get('channel', 'channel')} metrics")
+
+    def paid_media_reallocation_propose(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        src = short(a.get("from_channel", ""), 80).strip()
+        dst = short(a.get("to_channel", ""), 80).strip()
+        if not src or not dst or src.lower() == dst.lower():
+            return ToolResult("Name two different channels for the proposed reallocation.", is_error=True)
+        try:
+            amount = float(a.get("amount", 0))
+        except (TypeError, ValueError):
+            return ToolResult("Reallocation amount must be numeric.", is_error=True)
+        if not 0 < amount <= 100_000_000:
+            return ToolResult("Reallocation amount must be greater than zero and within the supported limit.", is_error=True)
+        currency = str(a.get("currency") or "USD").upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            return ToolResult("Currency must be a three-letter ISO currency code.", is_error=True)
+        rationale = short(a.get("rationale", ""), 2000)
+        if not rationale:
+            return ToolResult("Explain the observed metric difference that justifies this reallocation.", is_error=True)
+        pid = new_id(16)
+        eng.db.insert("paid_media_proposals", {"id": pid, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
+                                                "from_channel": src, "to_channel": dst, "amount": amount,
+                                                "currency": currency, "rationale": rationale,
+                                                "approval_id": short(a.get("approval_id", ""), 120),
+                                                "status": "draft", "created_at": now(), "updated_at": now()})
+        return ToolResult(f"Drafted reallocation proposal {pid}: move {currency} {amount:.2f} from {src} to {dst}. Nothing was changed; the proposal needs review and approval before any campaign edit.")
+
+    add("paid_media_reallocation_propose", "Draft a budget-reallocation proposal between two channels using observed metrics. This creates a review record only; it never edits campaigns, bids or budgets.",
+        {"from_channel": s("Channel to reduce"), "to_channel": s("Channel to increase"), "amount": {"type": "number", "description": "Amount to move"},
+         "currency": s("Three-letter currency code"), "rationale": s("Metric evidence and reasoning"), "approval_id": s("Approval ID once the user has approved the proposal")},
+        ["from_channel", "to_channel", "amount", "rationale"], paid_media_reallocation_propose,
+        risk=Risk("write", "Draft a paid-media budget reallocation for review", {"status": "draft; no campaign change"}),
+        label=lambda a: f"Draft reallocation: {a.get('from_channel')} -> {a.get('to_channel')}")
+
+    def paid_media_reallocation_update(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, pid = str(ctx.bot.get("owner") or ""), str(a["proposal_id"])
+        row = eng.db.one("SELECT * FROM paid_media_proposals WHERE id=? AND owner=?", (pid, owner))
+        if not row:
+            return ToolResult("Paid-media proposal not found in this account.", is_error=True)
+        status = str(a["status"] or "")
+        if status not in ("draft", "awaiting_approval", "approved", "applied", "rejected", "failed", "expired"):
+            return ToolResult("Unsupported proposal status.", is_error=True)
+        evidence = short(a.get("outcome_evidence", ""), 1200)
+        approval_id = short(a.get("approval_id", ""), 120) or str(row.get("approval_id") or "")
+        if status == "applied" and (not approval_id or not evidence):
+            return ToolResult("Only mark applied with an approval ID and visible provider evidence of the budget change.", is_error=True)
+        eng.db.execute("UPDATE paid_media_proposals SET status=?,approval_id=?,outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
+                        (status, approval_id, evidence, now(), pid, owner))
+        return ToolResult(f"Proposal {pid} is now {status}." + (f" Approval {approval_id}." if approval_id else "") + (" Provider evidence recorded." if evidence else ""))
+
+    add("paid_media_reallocation_update", "Update a paid-media reallocation proposal after review. An applied state requires an approval ID and provider confirmation evidence. Never use this to claim a campaign change that was not confirmed.",
+        {"proposal_id": s("Proposal ID"), "status": s("draft | awaiting_approval | approved | applied | rejected | failed | expired"),
+         "approval_id": s("User approval ID"), "outcome_evidence": s("Provider confirmation or exact failure evidence")}, ["proposal_id", "status"], paid_media_reallocation_update,
+        risk=lambda a: Risk("write", f"Update paid-media proposal {a.get('proposal_id')} to {a.get('status')}", {"evidence": short(a.get("outcome_evidence", ""), 300)}),
+        label=lambda a: f"Update paid-media proposal: {a.get('status')}")
+
+    def meeting_request_join(ctx: ToolContext, a: dict) -> ToolResult:
+        owner = str(ctx.bot.get("owner") or "")
+        provider = str(a.get("provider") or "").lower()
+        if provider not in ("meet", "zoom", "teams", "other"):
+            return ToolResult("Meeting provider must be meet, zoom, teams, or other.", is_error=True)
+        url = str(a.get("join_url") or "").strip()
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            return ToolResult("Join URL must be an https meeting link.", is_error=True)
+        title = short(a.get("title", ""), 200).strip()
+        if not title:
+            return ToolResult("Give the meeting a title.", is_error=True)
+        mid = new_id(16)
+        eng.db.insert("meetings", {"id": mid, "owner": owner, "bot_id": str(ctx.bot.get("id") or ""),
+                                    "provider": provider, "title": title, "join_url": url[:2048],
+                                    "starts_at": str(a.get("starts_at") or "")[:80], "status": "requested",
+                                    "notes": short(a.get("notes", ""), 4000), "created_at": now(), "updated_at": now()})
+        return ToolResult(f"Recorded meeting join request {mid} for {title} on {provider}. The Bot still has to join through the visible browser and cannot claim attendance or a transcript until it is verified.")
+
+    add("meeting_request_join", "Record a user-requested meeting join. Include the https meeting link, provider and start time. This creates a join request only; the Bot must join visibly and verify attendance before reporting it.",
+        {"provider": s("meet | zoom | teams | other"), "title": s("Meeting title"), "join_url": s("HTTPS meeting link"),
+         "starts_at": s("Scheduled start with timezone"), "notes": s("What to capture or prepare")}, ["provider", "title", "join_url"], meeting_request_join,
+        risk=Risk("access", "Request to join a meeting with this Bot", {"status": "requested; attendance not yet verified"}),
+        label=lambda a: f"Join meeting: {short(a.get('title', ''), 50)}")
+
+    def meeting_session_update(ctx: ToolContext, a: dict) -> ToolResult:
+        owner, mid = str(ctx.bot.get("owner") or ""), str(a["meeting_id"])
+        row = eng.db.one("SELECT * FROM meetings WHERE id=? AND owner=?", (mid, owner))
+        if not row:
+            return ToolResult("Meeting not found in this account.", is_error=True)
+        status = str(a["status"] or "")
+        if status not in ("requested", "awaiting_approval", "joined", "ended", "failed", "cancelled"):
+            return ToolResult("Unsupported meeting status.", is_error=True)
+        transcript = short(a.get("transcript_file_id", ""), 120)
+        if transcript and not eng.db.one("SELECT id FROM files WHERE id=? AND owner=?", (transcript, owner)):
+            return ToolResult("Transcript file not found in this account.", is_error=True)
+        page = short(a.get("summary_page_id", ""), 120)
+        if page and not eng.db.one("SELECT id FROM pages WHERE id=? AND owner=?", (page, owner)):
+            return ToolResult("Summary Page not found in this account.", is_error=True)
+        evidence = short(a.get("outcome_evidence", ""), 1200)
+        if status == "ended" and not (transcript or page or evidence or a.get("notes")):
+            return ToolResult("Ending a meeting requires captured notes, a transcript file, a summary Page or evidence.", is_error=True)
+        eng.db.execute("UPDATE meetings SET status=?,approval_id=?,transcript_file_id=?,summary_page_id=?,notes=?,outcome_evidence=?,updated_at=? WHERE id=? AND owner=?",
+                        (status, short(a.get("approval_id", ""), 120) or str(row.get("approval_id") or ""), transcript, page,
+                         short(a.get("notes", ""), 4000) or str(row.get("notes") or ""), evidence, now(), mid, owner))
+        return ToolResult(f"Meeting {mid} is now {status}." + (" Transcript attached." if transcript else "") + (" Summary Page linked." if page else ""))
+
+    add("meeting_session_update", "Update a meeting join request after approval/join/end. Attach only owner-scoped transcript files or summary Pages. An ended state requires captured notes, a transcript, a Page or evidence.",
+        {"meeting_id": s("Meeting request ID"), "status": s("requested | awaiting_approval | joined | ended | failed | cancelled"),
+         "approval_id": s("User approval ID"), "notes": s("Live notes or decisions"), "transcript_file_id": s("Owner-scoped transcript file ID"),
+         "summary_page_id": s("Owner-scoped summary Page ID"), "outcome_evidence": s("Visible attendance/recording evidence")}, ["meeting_id", "status"], meeting_session_update,
+        risk=lambda a: Risk("write", f"Update meeting {a.get('meeting_id')} to {a.get('status')}", {"evidence": short(a.get("outcome_evidence", ""), 300)}),
+        label=lambda a: f"Update meeting: {a.get('status')}")
+
+
     def request_takeover(ctx: ToolContext, a: dict) -> ToolResult:
         scr = br.screen(ctx.bot["id"])
         if a.get("url"):

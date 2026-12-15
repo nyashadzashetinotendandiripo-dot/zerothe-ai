@@ -274,6 +274,26 @@ CREATE TABLE IF NOT EXISTS travel_plans(
   currency TEXT DEFAULT 'USD', total REAL DEFAULT 0, details TEXT DEFAULT '{}', status TEXT DEFAULT 'review',
   confirmation_id TEXT DEFAULT '', outcome_evidence TEXT DEFAULT '', created_at REAL, updated_at REAL
 );
+CREATE TABLE IF NOT EXISTS paid_media_metrics(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', channel TEXT DEFAULT '',
+  period TEXT DEFAULT '', spend REAL DEFAULT 0, currency TEXT DEFAULT 'USD', cpa REAL DEFAULT 0,
+  conversions INTEGER DEFAULT 0, roas REAL DEFAULT 0, source_url TEXT DEFAULT '', evidence TEXT DEFAULT '',
+  created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_paid_media_metrics_owner_time ON paid_media_metrics(owner, created_at);
+CREATE TABLE IF NOT EXISTS paid_media_proposals(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', from_channel TEXT DEFAULT '', to_channel TEXT DEFAULT '',
+  amount REAL DEFAULT 0, currency TEXT DEFAULT 'USD', rationale TEXT DEFAULT '', approval_id TEXT DEFAULT '',
+  status TEXT DEFAULT 'draft', outcome_evidence TEXT DEFAULT '', created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_paid_media_proposals_owner_time ON paid_media_proposals(owner, created_at);
+CREATE TABLE IF NOT EXISTS meetings(
+  id TEXT PRIMARY KEY, owner TEXT DEFAULT '', bot_id TEXT DEFAULT '', provider TEXT DEFAULT '', title TEXT DEFAULT '',
+  join_url TEXT DEFAULT '', starts_at TEXT DEFAULT '', status TEXT DEFAULT 'requested', approval_id TEXT DEFAULT '',
+  transcript_file_id TEXT DEFAULT '', summary_page_id TEXT DEFAULT '', notes TEXT DEFAULT '',
+  outcome_evidence TEXT DEFAULT '', created_at REAL, updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_meetings_owner_time ON meetings(owner, created_at);
 CREATE TABLE IF NOT EXISTS expenses(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', category TEXT DEFAULT '', amount REAL DEFAULT 0,
   description TEXT DEFAULT '', created_at REAL
