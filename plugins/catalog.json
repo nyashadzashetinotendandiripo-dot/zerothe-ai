@@ -20,6 +20,8 @@
     {"id": "paynow", "name": "PayNow (EcoCash / OneMoney / card)", "description": "Zimbabwe payments via PayNow: initiate EcoCash/OneMoney/card payments and poll status.", "kind": "python", "source": "bundled:plugins/paynow"},
     {"id": "sgxafrica", "name": "SGX Africa (USDT + EcoCash)", "description": "SGX Pay stablecoin payments: charge in USDT/USDC and send payouts; consumer app swaps EcoCash to USDT in Zimbabwe.", "kind": "python", "source": "bundled:plugins/sgxafrica"},
     {"id": "linkwa", "name": "Linkwa (Zimbabwe payments)", "description": "EcoCash, OneMoney, InnBucks, Omari, SmileCash and card payments via payment links, with balances, statements and payouts. Free sandbox.", "kind": "python", "source": "bundled:plugins/linkwa"},
+    {"id": "greenhouse", "name": "Greenhouse (ATS)", "description": "Greenhouse jobs (public board, no key) and candidates with a Harvest API key.", "kind": "python", "source": "bundled:plugins/greenhouse"},
+    {"id": "zendesk", "name": "Zendesk", "description": "Support tickets: search, read, update status and reply with an API token.", "kind": "python", "source": "bundled:plugins/zendesk"},
     {"id": "onshape", "name": "Onshape", "description": "CAD documents, parts and assemblies. Needs an API Access Key + Secret Key.", "kind": "python", "source": "bundled:plugins/onshape"},
     {"id": "fusion", "name": "Autodesk Fusion", "description": "Browse hubs, projects, files and versions. One Connect click.", "kind": "python", "source": "bundled:plugins/fusion"},
     {"id": "digikey", "name": "DigiKey Electronics", "description": "Search live component stock, unit pricing and datasheets on DigiKey. Free developer app credentials.", "kind": "python", "source": "bundled:plugins/digikey"},

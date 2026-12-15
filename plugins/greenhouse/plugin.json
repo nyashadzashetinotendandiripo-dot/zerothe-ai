@@ -1,0 +1,13 @@
+{
+  "id": "greenhouse",
+  "name": "Greenhouse (ATS)",
+  "version": "1.0.0",
+  "description": "Greenhouse hiring: public job listings without a key, candidate lists with a Harvest API key.",
+  "help": "Jobs list needs only your company board token (the slug in your Greenhouse jobs page URL, e.g. boards.greenhouse.io/acmecorp). Candidate lists additionally need a Harvest API key (Settings in Greenhouse: Dev Center > API Keys, Harvest role).",
+  "entry": "plugin.py",
+  "setup_label": "Greenhouse boards",
+  "fields": [
+    {"key": "board_token", "label": "Board token (e.g. acmecorp)", "secret": false, "required": true},
+    {"key": "api_key", "label": "Harvest API key (only for candidate lists)", "secret": true, "required": false}
+  ]
+}

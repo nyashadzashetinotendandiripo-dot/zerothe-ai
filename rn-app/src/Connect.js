@@ -464,6 +464,7 @@ function Row({ p, act, busyId, onMsg, onRemove, reload, onAddAccount, onRemoveAc
   const chip = lifecycle === 'connected' ? [p.lifecycle_label || 'Connected', C.ok]
     : lifecycle === 'disabled_by_policy' ? ['Disabled by policy', C.bad]
     : lifecycle === 'expired' ? ['Reconnect required', C.warn]
+    : lifecycle === 'connecting' ? ['Connecting…', C.primary]
     : lifecycle === 'needs_auth' ? ['Sign-in required', C.warn] : ['Setup required', C.warn];
   const hasFields = (p.fields || []).length > 0;
   // One-field connectors (Notion, Linear, GitHub, Asana PAT, HubSpot private app,

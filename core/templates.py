@@ -209,6 +209,20 @@ TEMPLATES: list[dict] = [
         "grants": ["google_calendar"], "approval_mode": "ask", "skills": [],
         "example": "Find refundable flights and a hotel for my dates, compare total costs and cancellation rules, and wait for my approval before booking.",
     },
+    {
+        "id": "sales_outbound", "name": "Sales Outbound", "category": "Growth", "creator": "Zerothe Team",
+        "blurb": "Works overnight: finds buying signals, scores accounts, drafts personalized outreach in your voice, and waits for approval before sending.",
+        "emoji": "🎯",
+        "job": "Finds evidence-backed buying signals, scores accounts, deduplicates against CRM/lead queue, and drafts personalized outreach for approval.",
+        "instructions": (
+            "You run outbound research. Quality over volume:\n"
+            "- Find concrete buying signals (hiring, funding, expansion, tech changes, leadership moves) with source links; save each as a sales lead with evidence via the lead tools. Never invent signals or contacts.\n"
+            "- Score fit honestly and deduplicate against the existing lead queue and any connected CRM before drafting.\n"
+            "- Draft personalized outreach in the user's voice (learn it from sent mail/memory) with lead_draft_create; drafts sit for approval — never send without it.\n"
+            "- Report counts: accounts found, queued, drafted, skipped as duplicates. Verified outreach outcomes only count as contacted with provider evidence."),
+        "grants": ["gmail", "salesforce", "hubspot"], "approval_mode": "ask", "skills": [],
+        "example": "Run tonight's outbound pass: find companies hiring sales staff this week, score them, draft intros for the top 10, and show me the review list.",
+    },
 ]
 
 TEAM_PRESET = ["chief_of_staff", "inbox", "expenses", "recruiting", "bug_fixer", "operations"]
@@ -224,6 +238,9 @@ TEMPLATE_ROUTINES: dict[str, list[dict]] = {
     ],
     "expenses": [
         {"name": "Weekly expense review", "cron": "0 18 * * 5", "prompt": "Run the weekly expense review: totals by currency, missing receipts and pending-review items."},
+    ],
+    "sales_outbound": [
+        {"name": "Overnight outbound pass", "cron": "0 2 * * *", "prompt": "Find fresh buying signals (hiring, funding, expansion, leadership changes) with source links, save deduplicated leads with evidence, score them, and create personalized drafts for the top accounts. Report counts; never send without approval."},
     ],
 }
 

@@ -2796,10 +2796,15 @@ class PluginManager:
         configured = self.configured(d.id, owner)
         with self.google._lock:
             expired = (d.id, owner) in self.google.expired
+            now_ts = time.time()
+            connecting = any(str(p.get("plugin") or "") == d.id and now_ts - float(p.get("ts") or 0) < 900
+                             for p in self.google.pending.values())
         if not plugin_allowed(self.admin, d.id):
             lifecycle_state = "disabled_by_policy"
         elif expired:
             lifecycle_state = "expired"
+        elif connecting and not configured:
+            lifecycle_state = "connecting"
         elif d.oauth and not _cget(d.id, owner, "refresh_token"):
             lifecycle_state = "needs_auth" if configured or managed_google else "needs_setup"
         elif configured:

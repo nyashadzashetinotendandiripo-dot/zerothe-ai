@@ -1,0 +1,14 @@
+{
+  "id": "zendesk",
+  "name": "Zendesk",
+  "version": "1.0.0",
+  "description": "Support tickets: search and read tickets, update status and reply (approval-gated).",
+  "help": "In Zendesk: Admin > Channels > API > Zendesk API settings (enable Token access), then Admin > People > Team members > your user > API tokens > Add API token. Paste subdomain, agent email and token below.",
+  "entry": "plugin.py",
+  "setup_label": "Zendesk API tokens",
+  "fields": [
+    {"key": "subdomain", "label": "Subdomain (e.g. acme)", "secret": false, "required": true},
+    {"key": "email", "label": "Agent email", "secret": false, "required": true},
+    {"key": "api_token", "label": "API token", "secret": true, "required": true}
+  ]
+}
