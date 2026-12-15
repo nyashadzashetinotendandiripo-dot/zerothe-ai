@@ -1779,7 +1779,7 @@ export function MemoryView({ bots, conn, account, onAvatar, onOpenThread }) {
     <View style={W.screen}>
       <WebTopBar title="Memory & Knowledge" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
             {['memory', 'recall'].map((v) => <Pressable key={v} onPress={() => setMode(v)} style={[W.tlChip, mode === v && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, mode === v && { color: C.onSolid }]}>{v === 'memory' ? 'Agent memory' : 'Conversation recall'}</Text></Pressable>)}
@@ -3942,7 +3942,7 @@ export function ConnectorsView({ conn, account, onAvatar, returnBot = '', return
               {!!connected.length && <Text style={W.museSection}>Connected</Text>}
               {connected.map((p) => (
                 <View key={p.id} style={[W.museCard, { padding: 12 }]}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
                     <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: C.panel2, alignItems: 'center', justifyContent: 'center' }}>
                       <ConnectorIcon plugin={p} size={20} />
                     </View>
@@ -3950,7 +3950,7 @@ export function ConnectorsView({ conn, account, onAvatar, returnBot = '', return
                       <Text style={{ color: C.text, fontWeight: '600', fontSize: 14 }} numberOfLines={1}>{p.name || p.id}</Text>
                       {!!p.description && <Text style={{ color: C.muted, fontSize: 12, marginTop: 2 }} numberOfLines={2}>{p.description}</Text>}
                     </View>
-                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginLeft: 'auto' }}>
                       {!!(p.fields || []).length && pill('Configure', C.text, () => openCfg(p), false)}
                       {pill(busy === 'test:' + p.id ? 'Testing…' : 'Test', C.primary, () => testConnector(p), !!busy)}
                       {pill(busy === p.id ? '…' : 'Disconnect', C.bad, () => doDisconnect(p), !!busy)}

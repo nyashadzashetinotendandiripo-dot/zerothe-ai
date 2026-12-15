@@ -407,7 +407,7 @@ export function StatTile({ tint = 'blue', caption, value, sub, onPress, style })
     </React.Fragment>
   );
   return (
-    <Card onPress={onPress} style={[{ width: '47.6%', aspectRatio: undefined, borderColor: 'transparent', shadowOpacity: 0 }, style]}>
+    <Card onPress={onPress} style={[{ width: '47.6%', aspectRatio: undefined, borderColor: 'transparent', shadowOpacity: 0, paddingHorizontal: 14, paddingVertical: 12 }, style]}>
       {body}
     </Card>
   );
@@ -566,9 +566,9 @@ export function ApprovalBar({ title, summary, bullets = [], warning, onApprove, 
 const NAV_GROUPS = [
   { title: 'Workspace', items: [['home', 'Home'], ['bots', 'Bots'], ['inbox', 'Inbox'], ['timeline', 'Tasks'], ['actionlog', 'Activity'], ['goals', 'Goals'], ['search', 'Global Search']] },
   { title: 'Agents & Automations', items: [['skills', 'Skills'], ['routines', 'Routines'], ['workflow', 'Workflow Builder'], ['swarm', 'Agent Swarms']] },
-  { title: 'Knowledge & Insights', items: [['memory', 'Memory & Knowledge'], ['spaces', 'Spaces'], ['analytics', 'Analytics'], ['usage', 'Usage & Budgets'], ['audit', 'Activity & Audit Logs']] },
+  { title: 'Knowledge & Insights', items: [['memory', 'Memory & Knowledge'], ['library', 'Library'], ['spaces', 'Spaces'], ['analytics', 'Analytics'], ['usage', 'Usage & Budgets'], ['audit', 'Activity & Audit Logs']] },
   { title: 'Connectors', items: [['plugins', 'Apps, Plugins & MCP'], ['marketplace', 'Agent Templates'], ['providers', 'Models & Providers'], ['webhooks', 'Webhooks']] },
-  { title: 'Tools & Platform', items: [['computer', 'Computer'], ['files', 'Files'], ['controlCenter', 'Control Centre'], ['control', 'Device Control'], ['notifications', 'Notifications']] },
+  { title: 'Tools & Platform', items: [['computer', 'Computer'], ['files', 'Files'], ['wallet', 'Wallet'], ['finance', 'Finance'], ['server', 'Server'], ['controlCenter', 'Control Centre'], ['control', 'Device Control'], ['notifications', 'Notifications']] },
   { title: 'Account', items: [['account', 'Account & Security'], ['apiKeys', 'API Keys'], ['set', 'Settings']] },
 ];
 
@@ -578,7 +578,7 @@ const NAV_ICON = {
   swarm: 'swarm', memory: 'memory', usage: 'usage', analytics: 'analytics',
   webhooks: 'webhooks', marketplace: 'marketplace', plugins: 'plugins', set: 'gear',
   goals: 'tasks', spaces: 'workflow', actionlog: 'routines', files: 'computer', search: 'search', audit: 'usage',
-  notifications: 'inbox', providers: 'bots', controlCenter: 'sliders',
+  notifications: 'inbox', providers: 'bots', controlCenter: 'sliders', library: 'file', wallet: 'chart', finance: 'chart', server: 'computer',
   timeline: 'tasks', account: 'gear', apiKeys: 'usage',
 };
 

@@ -196,6 +196,27 @@ class Screen:
         self.page = page
         self.pages.append(page)
         self.host._page_owner[id(page)] = self.bot_id
+        # Fingerprint consistency: when the browser egresses via the owner's
+        # residential proxy/tunnel, the page timezone/locale should match the
+        # exit location (default Africa/Harare for this deployment), not the
+        # VM's UTC. Mismatched TZ is a cheap bot tell.
+        try:
+            comp = self.host.settings.get("computer", {}) or {}
+            tz = str(comp.get("timezone") or "Africa/Harare")
+            locale = str(comp.get("locale") or "en-GB")
+            sess = await page.context.new_cdp_session(page)
+            try:
+                if tz:
+                    await sess.send("Emulation.setTimezoneId", {"timezoneId": tz})
+                if locale:
+                    await sess.send("Emulation.setLocaleOverride", {"locale": locale})
+            finally:
+                try:
+                    await sess.detach()
+                except Exception:
+                    pass
+        except Exception:
+            pass
         await page.route("**/*", self._route)
         page.on("popup", lambda p: asyncio.ensure_future(self._adopt(p)))
         page.on("dialog", lambda d: asyncio.ensure_future(self._dialog(d)))
@@ -1261,6 +1282,9 @@ class BrowserHost:
                 proxy_url = ""
             if proxy_url:
                 launch_kw["proxy"] = {"server": proxy_url}
+                # With a residential/tunnel proxy, WebRTC must never leak the
+                # VM's real IP: force proxy-only ICE handling.
+                launch_kw["args"] = list(launch_kw.get("args") or []) + ["--force-webrtc-ip-handling-policy=proxy-only"]
             profile_dir = paths.browser_profile_dir(context_key or None)
             if visible:
                 # Grok's hosted browser is a real Chrome-family process on the
@@ -1284,6 +1308,8 @@ class BrowserHost:
                             f"--window-size={int(comp.get('viewport_w', 1280))},{int(comp.get('viewport_h', 800))}",
                             "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage",
                             "--renderer-process-limit=4"]
+                if proxy_url:
+                    cdp_args.append("--force-webrtc-ip-handling-policy=proxy-only")
                 try:
                     self._enable_live_captions(profile_dir)
                     proc = subprocess.Popen(cdp_args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
