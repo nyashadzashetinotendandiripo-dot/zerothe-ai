@@ -101,6 +101,112 @@ def run_command(command: str, cwd: str, timeout_s: int) -> dict:
         return {"exit_code": -1, "stdout": "", "stderr": str(exc)}
 
 
+def _socks5_serve(bind: str, port: int, token: str) -> int:
+    """Minimal SOCKS5 (CONNECT only, username/password auth) server.
+
+    Lets the ZerotheBot server route Bot browser traffic out through THIS
+    machine's home connection: bind it to your Tailscale/WireGuard interface
+    only (e.g. --bind 100.x.x.x), then set the Bot proxy in ZerotheBot to
+    socks5://{any-user}:{token}@{bind}:{port}. The token is your credential —
+    keep it secret and rotate it by restarting with a new one.
+    """
+    import select
+    import socket
+    import socketserver
+    import threading
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                self._handle()
+            except Exception:
+                pass
+
+        def _recv_exact(self, n):
+            data = b""
+            while len(data) < n:
+                chunk = self.request.recv(n - len(data))
+                if not chunk:
+                    raise ConnectionError("closed")
+                data += chunk
+            return data
+
+        def _relay(self, left, right):
+            socks = [left, right]
+            while True:
+                readable, _, _ = select.select(socks, [], [], 120)
+                if not readable:
+                    return
+                for s in readable:
+                    data = s.recv(65536)
+                    if not data:
+                        return
+                    (right if s is left else left).sendall(data)
+
+        def _handle(self):
+            ver = self._recv_exact(1)[0]
+            if ver != 5:
+                return
+            nmethods = self._recv_exact(1)[0]
+            methods = self._recv_exact(nmethods)
+            if 2 not in methods:
+                self.request.sendall(b"\x05\xff")
+                return
+            self.request.sendall(b"\x05\x02")
+            auth = self._recv_exact(1)[0]
+            if auth != 1:
+                return
+            ulen = self._recv_exact(1)[0]
+            user = self._recv_exact(ulen).decode("utf-8", "replace")
+            plen = self._recv_exact(1)[0]
+            pw = self._recv_exact(plen).decode("utf-8", "replace")
+            if pw != token:
+                self.request.sendall(b"\x01\x01")
+                return
+            self.request.sendall(b"\x01\x00")
+            head = self._recv_exact(4)
+            if head[0] != 5 or head[1] != 1:  # CONNECT only
+                self.request.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            atyp = head[3]
+            if atyp == 1:
+                host = socket.inet_ntoa(self._recv_exact(4))
+            elif atyp == 3:
+                host = self._recv_exact(self._recv_exact(1)[0]).decode("utf-8", "replace")
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, self._recv_exact(16))
+            else:
+                self.request.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            port = int.from_bytes(self._recv_exact(2), "big")
+            try:
+                upstream = socket.create_connection((host, port), timeout=30)
+            except Exception:
+                self.request.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            self.request.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            try:
+                self._relay(self.request, upstream)
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+
+    class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = Server((bind, port), Handler)
+    print(f"SOCKS5 home proxy listening on {bind}:{port} (token auth).")
+    print("In ZerotheBot set the Bot proxy to: socks5://home:" + token[:8] + "...@" + f"{bind}:{port}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ZerotheBot local computer companion")
     ap.add_argument("--server", help="Backend base URL, e.g. https://host (saved after first run)")
@@ -109,7 +215,17 @@ def main() -> int:
     ap.add_argument("--name", help="Display name for this computer")
     ap.add_argument("--token", help="Existing local computer token (saved by a previous pairing)")
     ap.add_argument("--once", action="store_true", help="Poll once and exit (for tests)")
+    ap.add_argument("--socks", type=int, help="Serve a home SOCKS5 proxy on this port instead of polling (Bot egress via your home connection)")
+    ap.add_argument("--socks-token", help="Token clients must present (or ZT_SOCKS_TOKEN)")
+    ap.add_argument("--bind", default="0.0.0.0", help="Bind address for --socks (default 0.0.0.0; prefer your Tailscale 100.x IP)")
     args = ap.parse_args()
+
+    if args.socks:
+        token = (args.socks_token or os.environ.get("ZT_SOCKS_TOKEN") or "").strip()
+        if not token:
+            print("--socks needs --socks-token (choose a long random secret).", file=sys.stderr)
+            return 2
+        return _socks5_serve(args.bind, int(args.socks), token)
 
     cfg = load_config()
     server = (args.server or cfg.get("server") or "").strip()

@@ -377,6 +377,9 @@ class Screen:
         ok, why = self.host.net.check(self.bot_id, url)
         if not ok:
             raise BrowserError(f"Blocked by network policy: {why}")
+        gate_msg = await self.host._egress_gate(self.bot_id, self.owner, url)
+        if gate_msg:
+            raise BrowserError(gate_msg)
         self.last_dialog = ""
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -1191,6 +1194,107 @@ class BrowserHost:
         self._shared_session_loaded.discard(cache_id)
         from . import secrets as secret_store
         secret_store.delete_secret(f"browser-session-transfer:{profile}:{bot_id}")
+
+    # -- egress policy: login-sensitive sites require a residential exit -----
+    _SENSITIVE_HOSTS = ("linkedin.com", "whatsapp.com", "web.whatsapp.com", "facebook.com",
+                        "instagram.com", "x.com", "twitter.com", "mail.google.com",
+                        "accounts.google.com", "amazon.", "ebay.", "takealot.", "jumia.",
+                        "binance.", "kucoin.", "okx.", "bybit.", "coinbase.", "kraken.")
+
+    @staticmethod
+    def _classify_ipinfo(info: dict) -> str:
+        if info.get("hosting"):
+            return "hosting"
+        if info.get("proxy"):
+            return "proxy"
+        if info.get("mobile"):
+            return "mobile"
+        return "residential"
+
+    async def _egress_info(self, bot_id: str, owner: str) -> dict:
+        """Exit IP classification for this Bot (cached 1h in settings)."""
+        cache_key = "computer.egress_cache"
+        cache = self.settings.get(cache_key, {}) or {}
+        hit = cache.get(bot_id) if isinstance(cache, dict) else None
+        now_t = time.time()
+        if hit and now_t - float(hit.get("ts") or 0) < 3600:
+            return hit
+        proxy_url = ""
+        try:
+            if self.proxy_for_bot:
+                proxy_url = str(self.proxy_for_bot(bot_id) or "")
+        except Exception:
+            proxy_url = ""
+        if not proxy_url:
+            try:
+                proxy_url = str((self.settings.get("computer", {}) or {}).get("proxy") or "")
+            except Exception:
+                proxy_url = ""
+        def _probe() -> dict:
+            import httpx
+            url = "http://ip-api.com/json?fields=status,country,regionName,city,isp,org,mobile,proxy,hosting,query"
+            kw = {"timeout": 20}
+            if proxy_url:
+                try:
+                    client = httpx.Client(proxy=proxy_url, **kw)
+                except TypeError:
+                    client = httpx.Client(proxies=proxy_url, **kw)
+            else:
+                client = httpx.Client(**kw)
+            with client:
+                r = client.get(url)
+                r.raise_for_status()
+                return r.json()
+        try:
+            info = await asyncio.to_thread(_probe)
+        except Exception as exc:
+            return {"classification": "unknown", "error": str(exc)[:200], "ip": "", "isp": ""}
+        out = {
+            "classification": self._classify_ipinfo(info),
+            "ip": info.get("query") or "", "country": info.get("country") or "",
+            "city": info.get("city") or "", "isp": info.get("isp") or "",
+            "hosting": bool(info.get("hosting")), "proxy_flag": bool(info.get("proxy")),
+            "mobile": bool(info.get("mobile")), "ts": now_t, "via_proxy": bool(proxy_url),
+        }
+        try:
+            if not isinstance(cache, dict):
+                cache = {}
+            cache[bot_id] = out
+            self.settings.set(cache_key, cache)
+        except Exception:
+            pass
+        return out
+
+    async def _egress_gate(self, bot_id: str, owner: str, url: str) -> str:
+        """Permanent prevention: login-sensitive destinations may only be
+        opened through a residential/mobile exit. Cloud/datacenter egress is
+        refused BEFORE navigation (sign-in and sign-up alike), so a Bot can
+        never establish a flagged session from the server IP. Policy from
+        settings computer.egress_policy: block (default) | warn | allow."""
+        try:
+            comp = self.settings.get("computer", {}) or {}
+        except Exception:
+            comp = {}
+        policy = str(comp.get("egress_policy") or "block").lower()
+        if policy == "allow":
+            return ""
+        host = (urlparse(url).hostname or "").lower()
+        sensitive = comp.get("sensitive_hosts") or list(self._SENSITIVE_HOSTS)
+        if not any(host == str(h).lower().lstrip(".") or host.endswith("." + str(h).lower().lstrip(".")) or str(h).lower() in host for h in sensitive):
+            return ""
+        info = await self._egress_info(bot_id, owner)
+        klass = str(info.get("classification") or "unknown")
+        if klass in ("residential", "mobile"):
+            return ""
+        if policy == "warn":
+            return ""
+        return (f"Blocked by egress policy: {host} is a login-sensitive site and this Bot's browser "
+                f"currently exits via a {klass} connection ({info.get('ip') or 'unknown IP'}"
+                f"{' · ' + str(info.get('isp')) if info.get('isp') else ''}). Signing in or signing up from a "
+                "datacenter IP is exactly what gets accounts flagged. Connect the home tunnel first: "
+                "in Bot settings set Network proxy to your home proxy, e.g. socks5://TOKEN@100.x.x.x:1080 "
+                "(Tailscale/WireGuard home device running the companion socks proxy), then tap Test proxy. "
+                "Public browsing of non-login sites remains allowed from the cloud.")
 
     async def _context(self, owner: str = "", bot_id: str = ""):
         if self._ctx_lock is None:

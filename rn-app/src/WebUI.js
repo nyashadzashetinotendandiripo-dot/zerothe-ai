@@ -306,6 +306,7 @@ export const TABS = [
   ['workflow', 'Workflow'],
   ['analytics', 'Analytics'],
   ['webhooks', 'Webhooks'],
+  ['homeproxy', 'Home connection'],
   ['library', 'Library'],
   ['memory', 'Memory'],
   ['set', 'Settings'],
@@ -315,7 +316,7 @@ export const TABS = [
 const TAB_SECTIONS = [
   ['Your workspace', ['home', 'bots', 'inbox', 'search']],
   ['Work', ['work', 'goals', 'timeline', 'routines', 'workflow', 'swarm']],
-  ['Connections', ['plugins', 'marketplace', 'skills', 'providers', 'computer', 'webhooks', 'library']],
+  ['Connections', ['plugins', 'marketplace', 'skills', 'providers', 'computer', 'webhooks', 'homeproxy', 'library']],
   ['Insights & account', ['memory', 'usage', 'analytics', 'notifications', 'audit', 'set', 'control']],
 ];
 const TAB_LABELS = Object.fromEntries(TABS.map(([k, v]) => [k, v]));
@@ -2389,7 +2390,7 @@ export function UsageView({ conn, account, onAvatar }) {
     }
   }, [daysRange]);
   useEffect(() => { load(daysRange); }, [daysRange, load]);
-  useEffect(() => { Promise.all([api('/api/expenses'), api('/api/invoices'), api('/api/purchase-orders'), api('/api/quotes'), api('/api/candidates'), api('/api/sales-leads'), api('/api/support-cases'), api('/api/purchases'), api('/api/travel-plans'), api('/api/paid-media'), api('/api/meetings')]).then(([e, i, p, q, c, l, sc, pu, tr, pm, mt]) => setFinance({ expenses: e.expenses || [], invoices: i.invoices || [], purchase_orders: p.purchase_orders || [], quotes: q.quotes || [], candidates: c.candidates || [], leads: l.leads || [], cases: sc.cases || [], purchases: pu.purchases || [], travel: tr.plans || [], paid_media: pm.proposals || [], meetings: mt.meetings || [] })).catch(() => setFinance({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [], paid_media: [], meetings: [] })); }, []);
+  useEffect(() => { Promise.all([api('/api/expenses'), api('/api/invoices'), api('/api/purchase-orders'), api('/api/quotes'), api('/api/candidates'), api('/api/sales-leads'), api('/api/support-cases'), api('/api/purchases'), api('/api/travel-plans'), api('/api/paid-media'), api('/api/meetings')]).then(([e, i, p, q, c, l, sc, pu, tr, pm, mt]) => setFinance({ expenses: e.expenses || [], invoices: i.invoices || [], purchase_orders: p.purchase_orders || [], quotes: q.quotes || [], candidates: c.candidates || [], leads: l.leads || [], cases: sc.cases || [], purchases: pu.purchases || [], travel: tr.plans || [], paid_media: [...(pm.metrics || []), ...(pm.proposals || [])], meetings: mt.meetings || [] })).catch(() => setFinance({ expenses: [], invoices: [], purchase_orders: [], quotes: [], candidates: [], leads: [], cases: [], purchases: [], travel: [], paid_media: [], meetings: [] })); }, []);
   useEffect(() => { Promise.all([api('/api/team/members'), api('/api/local-computers'), api('/api/team/chats')]).then(([tm, lc, tc]) => setTeam({ members: tm.members || [], computers: lc.computers || [], chats: tc.chats || [] })).catch(() => setTeam({ members: [], computers: [], chats: [] })); }, []);
   const makePairCode = async () => {
     try { const r = await api('/api/local-computers/pair-code', { method: 'POST', body: JSON.stringify({ name: 'My computer' }) }); setPairCode(r.code || ''); }
@@ -2533,7 +2534,7 @@ export function UsageView({ conn, account, onAvatar }) {
               <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Travel & dining · {finance.travel.length}</Text>
               {!finance.travel.length ? <Text style={W.muted}>Sourced flight, hotel, car, restaurant and activity options will appear here.</Text> : finance.travel.slice(0, 5).map((x) => <View key={'travel:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || x.kind || 'Travel option'} · {x.currency || 'USD'} {Number(x.total || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'review'} · {x.kind || 'trip'} · {x.starts_at || 'dates not set'}{x.confirmation_id ? ' · confirmation ' + x.confirmation_id : ''}</Text></View>{x.source_url ? <Pressable onPress={() => Linking.openURL(x.source_url).catch(() => {})}><Text style={{ color: C.primary, fontWeight: '700' }}>Source ↗</Text></Pressable> : null}</View>)}
               <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Paid media · {finance.paid_media.length}</Text>
-              {!finance.paid_media.length ? <Text style={W.muted}>Channel metrics and budget reallocation proposals will appear here.</Text> : finance.paid_media.slice(0, 5).map((x) => <View key={'paidmedia:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.from_channel || 'Channel'} → {x.to_channel || 'channel'} · {x.currency || 'USD'} {Number(x.amount || 0).toFixed(2)}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'draft'} · {x.rationale || 'no rationale recorded'}{x.approval_id ? ' · approval ' + x.approval_id : ''}</Text></View></View>)}
+              {!finance.paid_media.length ? <Text style={W.muted}>Channel metrics and budget reallocation proposals will appear here.</Text> : finance.paid_media.slice(0, 5).map((x) => <View key={'paidmedia:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.channel ? `${x.channel} · ${x.currency || 'USD'} ${Number(x.spend || 0).toFixed(2)} spend` : `${x.from_channel || 'Channel'} → ${x.to_channel || 'channel'} · ${x.currency || 'USD'} ${Number(x.amount || 0).toFixed(2)}`}</Text><Text style={W.gSub} numberOfLines={2}>{x.channel ? `${x.period || 'period not set'} · ${Number(x.conversions || 0)} conversions · CPA ${Number(x.cpa || 0).toFixed(2)}${x.source_url ? ' · ' + x.source_url : ''}` : `${x.status || 'draft'} · ${x.rationale || 'no rationale recorded'}${x.approval_id ? ' · approval ' + x.approval_id : ''}`}</Text></View></View>)}
               <Text style={{ color: C.text, fontWeight: '800', marginTop: 12, marginBottom: 8 }}>Meetings · {finance.meetings.length}</Text>
               {!finance.meetings.length ? <Text style={W.muted}>Requested and completed meeting joins will appear here.</Text> : finance.meetings.slice(0, 5).map((x) => <View key={'meeting:' + x.id} style={[W.grow, { paddingHorizontal: 0 }]}><View style={{ flex: 1, minWidth: 0 }}><Text style={W.gName} numberOfLines={1}>{x.title || 'Meeting'} · {x.provider || 'provider'}</Text><Text style={W.gSub} numberOfLines={2}>{x.status || 'requested'} · {x.starts_at || 'time not set'}{x.transcript_file_id ? ' · transcript attached' : ''}{x.summary_page_id ? ' · summary Page linked' : ''}</Text></View></View>)}
               <Text style={[W.muted, { marginTop: 10 }]}>These are owner-scoped review records. They do not claim a booking, order, payment or provider submission without confirmation evidence.</Text>
@@ -2550,6 +2551,89 @@ export function UsageView({ conn, account, onAvatar }) {
             </View>
           </>
         )}
+      </ScrollView>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- home connection (residential egress wizard)
+export function HomeProxyView({ bots, conn, account, onAvatar }) {
+  const [botId, setBotId] = useState('');
+  const [proxyText, setProxyText] = useState('');
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+  const botList = (bots || []).filter((b) => !b.archived);
+  useEffect(() => { if (!botId && botList.length) setBotId(botList[0].id); }, [botList.length]);
+  useEffect(() => {
+    if (!botId) return;
+    api('/api/bots/' + encodeURIComponent(botId)).then((b) => { if (b && b.net_proxy !== undefined) setProxyText(b.net_proxy || ''); }).catch(() => {});
+    setResult(null); setMsg('');
+  }, [botId]);
+  const saveProxy = async () => {
+    if (!botId) return;
+    setBusy('save'); setMsg('');
+    try {
+      await api('/api/bots/' + encodeURIComponent(botId), { method: 'PUT', body: JSON.stringify({ net_proxy: proxyText.trim() }) });
+      setMsg('Saved. New browser sessions for this Bot use this connection.');
+    } catch (e) { setMsg('Could not save: ' + String(e.message || e)); }
+    setBusy('');
+  };
+  const testProxy = async () => {
+    if (!botId) return;
+    setBusy('test'); setMsg('');
+    try {
+      const r = await api('/api/bots/' + encodeURIComponent(botId) + '/network/test-proxy', { method: 'POST', body: JSON.stringify(proxyText.trim() ? { proxy: proxyText.trim() } : {}) });
+      setResult(r);
+    } catch (e) { setResult({ classification: 'error', detail: String(e.message || e) }); }
+    setBusy('');
+  };
+  const classColor = result ? (result.classification && result.classification.startsWith('residential') ? C.ok
+    : result.classification === 'mobile' ? C.ok
+    : result.classification === 'hosting' ? C.bad
+    : result.classification === 'error' ? C.bad : C.warn) : C.muted;
+  return (
+    <View style={W.screen}>
+      <WebTopBar title="Home connection" showBack conn={conn} account={account} onAvatar={onAvatar} />
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40, gap: 10 }} showsVerticalScrollIndicator={false}>
+        <Text style={W.muted}>Sites like LinkedIn flag logins from cloud/server IPs. Route this Bot's browser through **your own home internet** and LinkedIn simply sees you at home — free, no business papers, no paid proxies. Login-sensitive sites are **blocked from cloud IPs by policy** until this is set up.</Text>
+        {!!botList.length && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+          {botList.slice(0, 8).map((b) => <Pressable key={b.id} onPress={() => setBotId(b.id)} style={[W.tlChip, botId === b.id && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, botId === b.id && { color: C.onSolid }]}>{b.name}</Text></Pressable>)}
+        </View>}
+        <View style={W.card}>
+          <Text style={W.gName}>Connection status</Text>
+          {result ? (
+            <View style={{ marginTop: 6, gap: 2 }}>
+              <Text style={[W.gName, { color: classColor }]}>{result.classification === 'error' ? 'Test failed' : result.classification}</Text>
+              {!!result.ip && <Text style={W.gSub}>{result.ip} · {result.city || ''}{result.country ? ', ' + result.country : ''} · {result.isp || result.org || ''}</Text>}
+              {!!result.detail && <Text style={W.gSub}>{result.detail}</Text>}
+              <Text style={W.gSub}>{result.classification === 'residential' || result.classification === 'mobile' ? '✓ Residential exit — safe for LinkedIn logins.' : result.classification === 'hosting' ? '✗ Datacenter/hosting IP — LinkedIn may flag sign-ins from here.' : 'Check the proxy address and try again.'}</Text>
+            </View>
+          ) : <Text style={[W.muted, { marginTop: 4 }]}>Not tested yet for this Bot.</Text>}
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+            <Pressable onPress={testProxy} disabled={!botId || busy === 'test'} style={W.tlChip}><Text style={W.tlChipT}>{busy === 'test' ? 'Testing…' : 'Test connection'}</Text></Pressable>
+          </View>
+        </View>
+        <View style={W.card}>
+          <Text style={W.gName}>Setup in 3 steps (free)</Text>
+          <Text style={[W.muted, { marginTop: 6 }]}>1) On your home computer, install Tailscale (tailscale.com/download, free) and sign in. Note its 100.x.x.x address (tailscale ip -4).</Text>
+          <Text style={[W.muted, { marginTop: 6 }]}>2) Run the free proxy on that computer (Python 3, from your ZerotheBot folder):</Text>
+          <Text selectable style={{ fontFamily: 'monospace', fontSize: 12, color: C.text, backgroundColor: C.panel2, borderRadius: 10, padding: 10, marginTop: 6 }}>{'python work/local_companion.py --socks 1080 --socks-token CHOOSE-A-LONG-SECRET --bind YOUR_100.X.X.X'}</Text>
+          <Text style={[W.muted, { marginTop: 6 }]}>3) Paste the proxy below and Save, then Test. Already have a VPN/proxy? Paste any socks5 URL you personally control — templates work: use {'{session}'} for a sticky per-Bot session and {'{country}'} for country code.</Text>
+        </View>
+        <View style={W.card}>
+          <Text style={W.gName}>This Bot's proxy</Text>
+          <TextInput value={proxyText} onChangeText={setProxyText} placeholder="socks5://home:YOUR_SECRET@100.x.x.x:1080" placeholderTextColor={C.muted} autoCapitalize="none" autoCorrect={false} style={[W.input, { marginTop: 8 }]} />
+          <Text style={[W.muted, { marginTop: 6 }]}>Leave empty for direct cloud browsing (public, non-login sites only).</Text>
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+            <Pressable onPress={saveProxy} disabled={!botId || busy === 'save'} style={[W.tlChip, { backgroundColor: C.solid }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>{busy === 'save' ? 'Saving…' : 'Save for this Bot'}</Text></Pressable>
+          </View>
+          {!!msg && <Text style={[W.gSub, { marginTop: 8 }]}>{msg}</Text>}
+        </View>
+        <View style={W.card}>
+          <Text style={W.gName}>If a site refuses the connection</Text>
+          <Text style={[W.muted, { marginTop: 6 }]}>1) The Bot stops, screenshots the refusal, and locks LinkedIn actions for 1 hour — it never argues with the site.{'\n'}2) You clear the check yourself via **Take control** (solve CAPTCHA / confirm identity).{'\n'}3) Still refused? Switch the exit: restart the home proxy on mobile data instead of Wi-Fi (new IP), retest, then continue.{'\n'}4) For posting/messaging, use the official API rail instead (LinkedIn/Facebook token) — no browser IP involved at all.</Text>
+        </View>
       </ScrollView>
     </View>
   );
@@ -5202,7 +5286,7 @@ export function SmartControlView({ conn, account, onAvatar }) {
               add contacts, and change volume — all without leaving this screen.
             </Text>
             {!silent.listener && (
-              <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8, alignItems: 'center' }}>
                 <Pressable onPress={async () => {
                   await silentControl.openNotificationAccessSettings();
                   setTimeout(async () => setSilent(await silentControl.isSilentReady()), 3000);
@@ -5210,7 +5294,7 @@ export function SmartControlView({ conn, account, onAvatar }) {
                   style={[W.pillBtn, { backgroundColor: C.solid, paddingHorizontal: 14 }]}>
                   <Text style={{ color: '#fff', fontWeight: '800' }}>Allow Notification Access</Text>
                 </Pressable>
-                <Text style={W.gSub} numberOfLines={2}>
+                <Text style={[W.gSub, { flex: 1, minWidth: 160 }]} numberOfLines={3}>
                   One-time: allow ZerotheBot in Notification access so bots can act on messages silently.
                 </Text>
               </View>

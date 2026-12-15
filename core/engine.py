@@ -81,7 +81,7 @@ class Engine:
         legacy_owner = auth_mod.email().strip().lower()
         self.computer.browser.owner_for_bot = lambda bid: str((self.bots.get(bid) or {}).get("owner") or "").strip().lower()
         self.computer.browser.profile_key_for_owner = lambda owner: "" if owner and owner.strip().lower() == legacy_owner else owner
-        self.computer.browser.proxy_for_bot = lambda bid: str((self.bots.get(bid) or {}).get("net_proxy") or "").strip()
+        self.computer.browser.proxy_for_bot = lambda bid: self._expanded_bot_proxy(bid)
         self.computer.admin = self.admin
         self.files = Files(self.computer.workspace)
         self.threads = Threads(self.db, self.events, self.bots.names, self.describe_tool)
@@ -179,6 +179,27 @@ class Engine:
                 self.turns.start(bot["id"], th["id"], trigger="meeting")
             except Exception:
                 self.log.exception("meeting auto-join failed for %s", r.get("id"))
+
+    def _expanded_bot_proxy(self, bot_id: str) -> str:
+        """Per-Bot proxy with template expansion so ONE template serves every
+        user/Bot with a sticky session: {session} is a stable per-Bot token
+        (same residential IP across logins — IP-hopping is itself a tell),
+        {country} comes from computer.proxy_country (default ZW), {owner} is
+        the sanitized account slug. Works with any provider incl. free BYO
+        proxies (Tailscale exit node / microsocks on a home device)."""
+        import hashlib as _hl
+        import re as _re
+        bot = self.bots.get(bot_id) or {}
+        raw = str(bot.get("net_proxy") or "").strip()
+        if not raw:
+            return ""
+        owner = str(bot.get("owner") or "")
+        session = _hl.sha256(f"{owner}:{bot_id}".encode()).hexdigest()[:12]
+        country = str(self.settings.get("computer.proxy_country", "ZW") or "ZW").upper()[:2]
+        slug = _re.sub(r"[^a-z0-9]+", "-", owner.lower()).strip("-")[:40] or "user"
+        return (raw.replace("{session}", session)
+                   .replace("{country}", country)
+                   .replace("{owner}", slug))
 
     def _digest_tick(self) -> None:
         """Once a day at the chosen time, post the digest as a notification (quiet hours apply)."""

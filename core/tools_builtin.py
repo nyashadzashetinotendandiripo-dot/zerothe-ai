@@ -1256,9 +1256,18 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         {"name": s("short-kebab-case name"), "description": s("One line: when to use it"), "body": s("Markdown: when to use, inputs, numbered steps, checks, what needs approval")},
         ["name", "description", "body"], skill_save, label=lambda a: f"Draft skill {a.get('name')}")
 
+    def _routine_enabled_arg(a: dict) -> bool:
+        # The model may pass enabled as a bool or as "false"/"off"/"disabled"
+        # text when the user asks for a paused routine; hardcoding True here
+        # silently ignored "create it disabled" requests (QA-verified).
+        v = a.get("enabled", True)
+        if isinstance(v, str):
+            return v.strip().lower() not in ("false", "0", "no", "off", "disabled", "paused")
+        return bool(v)
+
     def routine_create(ctx: ToolContext, a: dict) -> ToolResult:
         r = eng.routines.create(ctx.bot["id"], a["name"], a["cron"], skill=a.get("skill", ""), prompt=a.get("prompt", ""),
-                                enabled=True, catch_up=False,
+                                enabled=_routine_enabled_arg(a), catch_up=False,
                                 ceiling_items=int(a.get("ceiling_items") or 0), anomaly_pct=int(a.get("anomaly_pct") or 0),
                                 kill_condition=str(a.get("kill_condition") or ""))
         note = ""
@@ -2657,7 +2666,10 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         actor = _actor(ctx)
         if not eng.admin.team_sharing_enabled():
             return ToolResult("Team sharing is disabled by the administrator.", is_error=True)
-        bot = eng.bots.get(str(a.get("bot_id") or ""), owner=actor)
+        # find() accepts an ID or a name (the tool schema promises both, and
+        # the model usually has only the Bot's display name, e.g. when asked
+        # to share "this Bot" from its own chat). Default to the current Bot.
+        bot = eng.bots.find(str(a.get("bot_id") or ctx.bot.get("id") or ""), owner=actor)
         if not bot:
             return ToolResult("No such Bot belongs to you.", is_error=True)
         if eng.bots.role_for(bot["id"], actor) not in ("owner", "manager"):
@@ -2677,7 +2689,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     def bot_shares_list(ctx: ToolContext, a: dict) -> ToolResult:
         actor = _actor(ctx)
-        bot = eng.bots.get(str(a.get("bot_id") or ""), owner=actor)
+        bot = eng.bots.find(str(a.get("bot_id") or ctx.bot.get("id") or ""), owner=actor)
         if not bot:
             return ToolResult("No such Bot belongs to you.", is_error=True)
         rows = eng.bots.shares(bot["id"])
@@ -2735,10 +2747,10 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         risk=lambda a: Risk("delete", "Remove a teammate and revoke their shares"),
         label=lambda a: f"Remove teammate: {a.get('member', '')}")
     add("bot_share_with_member", "Share one of your Bots with an active teammate. Only you, the Bot owner, can share it.",
-        {"bot_id": s("Bot ID or name"), "member": s("Teammate email"), "role": s("manager | collaborator")},
-        ["bot_id", "member"], bot_share, risk=lambda a: Risk("access", "Share a Bot with a teammate"),
+        {"bot_id": s("Bot ID or name (default: this Bot)"), "member": s("Teammate email"), "role": s("manager | collaborator")},
+        ["member"], bot_share, risk=lambda a: Risk("access", "Share a Bot with a teammate"),
         label=lambda a: f"Share Bot: {a.get('bot_id', '')}")
-    add("bot_shares_list", "List who a Bot is shared with.", {"bot_id": s("Bot ID or name")}, ["bot_id"],
+    add("bot_shares_list", "List who a Bot is shared with.", {"bot_id": s("Bot ID or name (default: this Bot)")}, [],
         bot_shares_list, read_only=True, label=lambda a: "List Bot shares")
     add("teammate_message_send", "Send a private message to a teammate. Teammate conversations are separate from Bot "
         "chat and are visible only to the two participants.",
@@ -2752,7 +2764,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
     # ------------------------------------------------------------- per-Bot network routing
     def bot_network_proxy_set(ctx: ToolContext, a: dict) -> ToolResult:
         actor = _actor(ctx)
-        bot = eng.bots.get(str(a.get("bot_id") or ctx.bot.get("id") or ""), owner=actor)
+        bot = eng.bots.find(str(a.get("bot_id") or ctx.bot.get("id") or ""), owner=actor)
         if not bot:
             return ToolResult("No such Bot belongs to this account.", is_error=True)
         if (bot.get("owner") or "") != actor:
@@ -3442,6 +3454,13 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         url = (f"https://api.trongrid.io/v2/accounts/{address}/transactions/trc20"
                f"?limit=50&contract_address={_USDT_TRON_CONTRACT}&only_confirmed=true&order_by=block_timestamp,desc")
         resp = httpx.get(url, headers=headers, timeout=30)
+        if resp.status_code == 404:
+            # TronGrid 404s for an account that has never transacted (e.g. a
+            # fresh/unfunded wallet) -- that simply means no transfers yet,
+            # not an API failure. Treating it as an error made
+            # wallet_payment_check report "On-chain check failed" for every
+            # not-yet-paid payment from a new wallet.
+            return []
         resp.raise_for_status()
         out = []
         for tx in (resp.json() or {}).get("data") or []:

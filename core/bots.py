@@ -103,11 +103,13 @@ class Bots:
         if not proxy:
             return ""
         parsed = urlparse(proxy)
-        if parsed.scheme not in ("http", "https", "socks5") or not parsed.hostname:
-            raise BotError("net_proxy must be an http, https or socks5 proxy URL with a host.")
+        host_ok = bool(parsed.hostname) or "@" in parsed.netloc
+        if parsed.scheme not in ("http", "https", "socks5") or not host_ok:
+            raise BotError("net_proxy must be an http, https or socks5 proxy URL with a host. "
+                           "Templates like socks5://user-session-{session}-country-{country}:pass@gate:7000 are accepted.")
         if not self.admin.proxy_enabled():
             raise BotError("Per-Bot proxy routing is disabled by the administrator.")
-        if not self.admin.proxy_host_allowed(parsed.hostname):
+        if parsed.hostname and "{" not in (parsed.hostname or "") and not self.admin.proxy_host_allowed(parsed.hostname):
             raise BotError("That proxy host is not allowed by the administrator network policy.")
         return proxy
 

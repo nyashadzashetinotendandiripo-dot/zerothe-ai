@@ -12,7 +12,7 @@ import { AuthModal, useDeviceBridgePoller } from './src/Connect';
 import Chat from './src/Chat';
 import ServerScreen from './src/ServerScreen';
 import { TopBar, DashboardScreen, MarketplaceScreen, ApprovalsScreen, RoutinesScreen, FilesScreen, WalletScreen, PluginItemsScreen } from './src/Screens';
-import { WebTopBar, setAppBackHandler, TabSheet, BotsList, HomeView, InboxView, ComputerView, TimelineView, ScreenView, SkillsView, LibraryView, UsageView, ActionLogView, SearchPalette, PlanScreen, AdminStatsScreen, AdminEngineeringScreen, AdminUsersScreen, AdminUserDetailScreen, AdminSettingsScreen, ApprovalCenterView, MuseProfileView, ConnectorsView, IdeasView, GoalsView, SpacesView, FinanceView, EmailConfigScreen, SearchScreen, ImageUnderstandScreen, ImageGenerateScreen, CodeExecuteScreen, AgentCollaborateScreen, AndroidBoxScreen, TABS, WorkHub, SwarmView, WorkflowView, AnalyticsView, WebhookView, MemoryView, AuditLogView, ApiKeysView, SmartControlView, NotificationsView, ProvidersView, ControlCentreView, AccountSecurityView } from './src/WebUI';
+import { WebTopBar, setAppBackHandler, TabSheet, BotsList, HomeView, InboxView, ComputerView, TimelineView, ScreenView, SkillsView, LibraryView, UsageView, ActionLogView, SearchPalette, PlanScreen, AdminStatsScreen, AdminEngineeringScreen, AdminUsersScreen, AdminUserDetailScreen, AdminSettingsScreen, ApprovalCenterView, MuseProfileView, ConnectorsView, IdeasView, GoalsView, SpacesView, FinanceView, EmailConfigScreen, SearchScreen, ImageUnderstandScreen, ImageGenerateScreen, CodeExecuteScreen, AgentCollaborateScreen, AndroidBoxScreen, TABS, WorkHub, SwarmView, WorkflowView, AnalyticsView, WebhookView, HomeProxyView, MemoryView, AuditLogView, ApiKeysView, SmartControlView, NotificationsView, ProvidersView, ControlCentreView, AccountSecurityView } from './src/WebUI';
 import androidControl, { markReady } from './src/androidControl';
 import { NavDrawer, BottomBar } from './src/uikit';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -653,6 +653,12 @@ function ZbRoot() {
     case 'webhooks': return (
       <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
         <WebhookView conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+        {menuBlock}
+      </Shell>
+    );
+    case 'homeproxy': return (
+      <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
+        <HomeProxyView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );

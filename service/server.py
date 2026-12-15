@@ -2069,6 +2069,48 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
 
+    @app.post("/api/bots/{bot_id}/network/test-proxy", dependencies=[api])
+    def bot_test_proxy(request: Request, bot_id: str, body: dict = Body(default={})) -> dict:
+        """Verify a Bot's egress proxy: report the exit IP, country/ISP and
+        whether it looks residential or datacenter/hosting. Free check via
+        ip-api.com through the proxy; pass {proxy} to test a template first."""
+        user = current_user(request)
+        bot = eng.bots.get(bot_id, owner=user)
+        if not bot:
+            raise HTTPException(404, "No such Bot.")
+        raw = str(body.get("proxy") or bot.get("net_proxy") or "").strip()
+        if not raw:
+            raise HTTPException(400, "No proxy set on this Bot and none supplied to test.")
+        # Expand templates the same way the browser launch does.
+        import hashlib as _hl
+        session = _hl.sha256(f"{user}:{bot_id}".encode()).hexdigest()[:12]
+        country = str(eng.settings.get("computer.proxy_country", "ZW") or "ZW").upper()[:2]
+        slug = re.sub(r"[^a-z0-9]+", "-", user.lower()).strip("-")[:40] or "user"
+        proxy = raw.replace("{session}", session).replace("{country}", country).replace("{owner}", slug)
+        try:
+            with httpx.Client(proxy=proxy, timeout=25) as client:
+                r = client.get("http://ip-api.com/json?fields=status,country,regionName,city,isp,org,mobile,proxy,hosting,query")
+                r.raise_for_status()
+                info = r.json()
+        except TypeError:
+            try:
+                with httpx.Client(proxies=proxy, timeout=25) as client:
+                    r = client.get("http://ip-api.com/json?fields=status,country,regionName,city,isp,org,mobile,proxy,hosting,query")
+                    r.raise_for_status()
+                    info = r.json()
+            except Exception as exc:
+                raise HTTPException(502, f"Proxy test failed: {exc}") from exc
+        except Exception as exc:
+            raise HTTPException(502, f"Proxy test failed: {exc}") from exc
+        hosting = bool(info.get("hosting"))
+        proxied = bool(info.get("proxy"))
+        classification = "datacenter/hosting (likely flagged by LinkedIn)" if hosting else (
+            "proxy-exit (check ISP)" if proxied else "residential/mobile (best for LinkedIn)")
+        return {"ip": info.get("query"), "country": info.get("country"), "region": info.get("regionName"),
+                "city": info.get("city"), "isp": info.get("isp"), "org": info.get("org"),
+                "mobile": bool(info.get("mobile")), "proxy_flag": proxied, "hosting": hosting,
+                "classification": classification, "proxy_used": proxy.split("@")[-1] if "@" in proxy else proxy}
+
     # --------------------------------------------------------------- memory
     @app.get("/api/bots/{bot_id}/memory", dependencies=[api])
     def memory_list(request: Request, bot_id: str) -> list[dict]:
