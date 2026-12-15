@@ -475,7 +475,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             eng.db.execute(f"DELETE FROM threads WHERE id IN ({marks})", thread_ids)
         for table in ("api_keys", "usage", "mcp_servers", "notifications", "goals", "spaces", "push_tokens",
                       "community_templates", "swarms", "workflows", "webhooks", "email_templates", "scheduled_jobs",
-                      "groups", "files", "project_tasks", "contacts", "candidates", "sales_leads", "support_cases", "purchases", "travel_plans", "invoices", "purchase_orders", "quotes", "expenses", "time_entries",
+                      "groups", "files", "project_tasks", "contacts", "candidates", "sales_leads", "support_cases", "purchases", "travel_plans", "paid_media_metrics", "paid_media_proposals", "meetings", "invoices", "purchase_orders", "quotes", "expenses", "time_entries",
                       "approval_workflows", "audit_logs", "exports", "backups", "engineering_tasks"):
             try:
                 eng.db.execute(f"DELETE FROM {table} WHERE owner=?", (user,))
