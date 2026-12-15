@@ -24,13 +24,14 @@ from typing import Any
 
 import httpx
 
-from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
 from core import APP_NAME, VERSION, attachments as attachments_mod, backup as backup_mod, commands, packages, paths, push, secrets, skills as skills_mod
 from core import auth as auth_mod
+from core import egress_gateway as egress_mod
 from core import connectors as connectors_mod
 from core import skillpacks as skillpacks_mod
 from core import email_connector as email_mod
@@ -2078,7 +2079,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         bot = eng.bots.get(bot_id, owner=user)
         if not bot:
             raise HTTPException(404, "No such Bot.")
-        raw = str(body.get("proxy") or bot.get("net_proxy") or "").strip()
+        raw = str(body.get("proxy") or bot.get("net_proxy") or eng._expanded_bot_proxy(bot_id) or "").strip()
         if not raw:
             raise HTTPException(400, "No proxy set on this Bot and none supplied to test.")
         # Expand templates the same way the browser launch does.
@@ -2110,6 +2111,100 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                 "city": info.get("city"), "isp": info.get("isp"), "org": info.get("org"),
                 "mobile": bool(info.get("mobile")), "proxy_flag": proxied, "hosting": hosting,
                 "classification": classification, "proxy_used": proxy.split("@")[-1] if "@" in proxy else proxy}
+
+    # -------------------------------------------------------- phone egress tunnel
+    _egress_probe_cache: dict = {}
+
+    @app.websocket("/api/egress/tunnel")
+    async def egress_tunnel(ws: WebSocket) -> None:
+        """One-tap phone tunnel: the app's built-in native service connects
+        here outbound (authenticated by the signed-in session/service token)
+        and stays connected in the background. The gateway then routes the
+        owner's Bot browsers through the phone's own internet connection."""
+        user = current_user(ws)  # type: ignore[arg-type]
+        if not user:
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        tunnel = egress_mod.Tunnel(user, ws.send_text, ws.send_bytes)
+        keys = [user]
+        tok = presented(ws)  # type: ignore[arg-type]
+        if tok and hmac.compare_digest(tok.encode(), token.encode()):
+            keys.append("")  # legacy service-token bots have owner ''
+        await tunnel.start_listener()
+        await egress_mod.register(keys, tunnel)
+
+        async def _ping_loop() -> None:
+            try:
+                while not tunnel.closed:
+                    await tunnel._tx_text({"t": "ping"})
+                    await asyncio.sleep(25)
+            except Exception:
+                pass
+
+        ping_task = asyncio.create_task(_ping_loop())
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                if msg.get("text") is not None:
+                    await tunnel.feed_text(msg["text"])
+                elif msg.get("bytes") is not None:
+                    await tunnel.feed_bytes(msg["bytes"])
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            ping_task.cancel()
+            await egress_mod.unregister(tunnel)
+
+    @app.get("/api/egress/status", dependencies=[api])
+    def egress_status(request: Request) -> dict:
+        """Live home-connection state for the signed-in user: tunnel up?,
+        exit IP/city/ISP classified through the tunnel (cached 60s)."""
+        user = current_user(request)
+        state = egress_mod.status_for(user)
+        if not state.get("live"):
+            return {"live": False, "classification": "offline",
+                    "label": "Home line offline — login sites stay blocked, everything else keeps running on the cloud."}
+        now_t = time.time()
+        hit = _egress_probe_cache.get(user)
+        if hit and now_t - float(hit.get("ts") or 0) < 60:
+            return {**state, **{k: hit.get(k) for k in ("ip", "city", "country", "isp", "classification", "label")}}
+        proxy = str(state.get("proxy") or "")
+        info: dict = {}
+        try:
+            with httpx.Client(proxy=proxy, timeout=20) as client:
+                r = client.get("http://ip-api.com/json?fields=status,country,city,isp,org,mobile,proxy,hosting,query")
+                r.raise_for_status()
+                info = r.json()
+        except TypeError:
+            try:
+                with httpx.Client(proxies=proxy, timeout=20) as client:
+                    r = client.get("http://ip-api.com/json?fields=status,country,city,isp,org,mobile,proxy,hosting,query")
+                    r.raise_for_status()
+                    info = r.json()
+            except Exception:
+                info = {}
+        except Exception:
+            info = {}
+        if info.get("hosting"):
+            klass, label = "hosting", "Datacenter exit — LinkedIn logins blocked."
+        elif info.get("proxy"):
+            klass, label = "proxy", "Proxy exit detected — check the connection in the app."
+        elif info.get("mobile"):
+            klass, label = "mobile", "Mobile exit — safe for LinkedIn logins."
+        elif info.get("query"):
+            klass, label = "residential", "Residential exit — safe for LinkedIn logins."
+        else:
+            klass, label = "unknown", "Tunnel connected — exit check pending."
+        out = {"ip": info.get("query") or "", "city": info.get("city") or "",
+               "country": info.get("country") or "", "isp": info.get("isp") or info.get("org") or "",
+               "classification": klass, "label": label, "ts": now_t}
+        _egress_probe_cache[user] = out
+        return {**state, **out}
 
     # --------------------------------------------------------------- memory
     @app.get("/api/bots/{bot_id}/memory", dependencies=[api])

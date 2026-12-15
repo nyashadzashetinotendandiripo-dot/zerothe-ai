@@ -191,9 +191,16 @@ class Engine:
         import re as _re
         bot = self.bots.get(bot_id) or {}
         raw = str(bot.get("net_proxy") or "").strip()
-        if not raw:
-            return ""
         owner = str(bot.get("owner") or "")
+        if not raw:
+            # One-tap phone tunnel: if the owner has a live phone egress
+            # tunnel connected, every one of their Bots exits via the
+            # phone's residential/mobile IP automatically (no per-Bot setup).
+            try:
+                from core import egress_gateway as _egress
+                return _egress.proxy_for_owner(owner)
+            except Exception:
+                return ""
         session = _hl.sha256(f"{owner}:{bot_id}".encode()).hexdigest()[:12]
         country = str(self.settings.get("computer.proxy_country", "ZW") or "ZW").upper()[:2]
         slug = _re.sub(r"[^a-z0-9]+", "-", owner.lower()).strip("-")[:40] or "user"

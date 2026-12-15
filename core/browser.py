@@ -1293,7 +1293,9 @@ class BrowserHost:
                 f"{' · ' + str(info.get('isp')) if info.get('isp') else ''}). Signing in or signing up from a "
                 "datacenter IP is exactly what gets accounts flagged. Connect the home tunnel first: "
                 "in Bot settings set Network proxy to your home proxy, e.g. socks5://TOKEN@100.x.x.x:1080 "
-                "(Tailscale/WireGuard home device running the companion socks proxy), then tap Test proxy. "
+                "(Tailscale/WireGuard home device running the companion socks proxy), then tap Test proxy — "
+                "or run this task on the phone itself via Device Bridge (Connect tab), where the connection "
+                "is your phone's own mobile/Wi-Fi IP. "
                 "Public browsing of non-login sites remains allowed from the cloud.")
 
     async def _context(self, owner: str = "", bot_id: str = ""):
