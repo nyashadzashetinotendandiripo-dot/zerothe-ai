@@ -2,14 +2,14 @@
   "expo": {
     "name": "ZerotheBot",
     "slug": "zerothebot",
-    "version": "1.17.76",
+    "version": "1.17.77",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "scheme": "zerothebot",
     "android": {
       "package": "ai.zerothebot.app",
-      "versionCode": 139,
+      "versionCode": 140,
       "adaptiveIcon": {
         "backgroundColor": "#EFF3FF",
         "foregroundImage": "./assets/android-icon-foreground.png",
