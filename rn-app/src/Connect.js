@@ -305,7 +305,7 @@ export function useDeviceBridgePoller(active) {
       finally { busyRef.current = false; }
     };
     tick();
-    const t = setInterval(tick, 3000);
+    const t = setInterval(tick, 10000);
     return () => { stopped = true; clearInterval(t); };
   }, [active]);
 }

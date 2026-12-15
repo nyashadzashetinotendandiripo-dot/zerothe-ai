@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { View, Text, TextInput, Pressable, FlatList, StyleSheet, KeyboardAvoidingView, Platform, Image, ActivityIndicator, ScrollView, Alert, Linking, Animated, Easing, Dimensions, Modal } from 'react-native';
 import Svg, { Circle, Path, Text as SvgText } from 'react-native-svg';
@@ -6,7 +6,7 @@ import { WebView } from 'react-native-webview';
 import { api, API_BASE, conf, agentMessages, threadExportText } from './session';
 import md from './md';
 import { aiBody, uiPlain, uiStreamText } from './widgets';
-import { Icon, Dot, ExecutionCard } from './uikit';
+import { Icon, Dot } from './uikit';
 import { breadcrumb, note, noteOnce } from './diag';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
@@ -473,6 +473,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [accessSelection, setAccessSelection] = useState({});
   const [streams, setStreams] = useState({});        // stream_id -> accumulated text
   const [busy, setBusy] = useState(null);            // {status, steps}
+  const [execOpen, setExecOpen] = useState(false);   // execution summary expanded (default: slim collapsed bar)
   const [replyTo, setReplyTo] = useState(null);
   const [pick, setPick] = useState(null);            // bubble long-pressed for react/reply
   const [expandedMsgs, setExpandedMsgs] = useState({}); // long-message Show more state
@@ -638,6 +639,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       // retry automatically, so "stuck on loading" never happens.
       noteOnce('load', 'net', e, 'thread ' + thread.id);
       if (!quiet) setErr(String(e.message || e));
+      setLoading(false);
       return false;
     }
     setLoading(false);
@@ -654,6 +656,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setStreams({});
       busyRef.current = null;
     setBusy(null);
+    setExecOpen(false);
     setErr('');
     (async () => {
       // First, try a fast load with a short timeout so the screen isn't blank.
@@ -941,6 +944,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setReplyTo(null); setErr('');
     fastRef.current = Date.now() + 120000;     // poll fast until the answer lands
     busyRef.current = { status: 'running' };
+    setExecOpen(false);                         // a new invocation starts collapsed (slim bar only)
     setBusy(busyRef.current);                   // show "working" at once, start fast polling
     // Show the message immediately (WhatsApp does), then replace it with the
     // server's row as soon as the POST returns or a poll sees it.
@@ -1521,9 +1525,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
 
   // A single unrenderable row (bad widget, odd markup) must not take the screen
   // down with it â€” report it and draw a placeholder instead.
-  const renderItem = (args) => {
+  const renderRowRef = useRef(renderRow);
+  renderRowRef.current = renderRow;
+  // sendRef is declared once near the top of the component; redeclaring it
+  // here is a hard SyntaxError that breaks the whole bundle (esbuild caught it).
+  sendRef.current = send;
+  const renderItem = useCallback((args) => {
     try {
-      return renderRow(args);
+      return renderRowRef.current(args);
     } catch (e) {
       note('render', e, 'chat row type=' + asText(args && args.item && args.item.type));
       return (
@@ -1532,7 +1541,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         </View>
       );
     }
-  };
+  }, []);
+  const replyStable = useCallback((r) => sendRef.current(r), []);
+  const streamAwareItem = useMemo(() => renderStreamAware(renderItem, replyStable), [renderItem, replyStable]);
 
   const streamRows = Object.entries(streams).filter(([, t]) => t);
   const acts = items.filter((i) => i.type === 'tool');
@@ -1542,17 +1553,15 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const shotUri = lastShot ? API_BASE + '/api/files/shots/' + encodeURIComponent(lastShot) + '?token=' + encodeURIComponent(token || '') : null;
   const today = new Date().toDateString();
   const cs = chatSearch.trim().toLowerCase();
-  const disp = [];
-  { let lastDay = '';
+  const disp = useMemo(() => {
+    const out = [];
+    let lastDay = '';
     items.forEach((it, idx) => {
-      // Tool events are summarized by the Bot status beside its name, except
-      // artifact-bearing ones (browser screenshots, MCP Apps) which must render.
       if (it.type === 'tool') {
         const hasArtifact = (Array.isArray(it.images) && it.images.length)
           || (it.mcp_app && typeof it.mcp_app.html === 'string' && it.mcp_app.html);
         if (!hasArtifact) return;
       }
-      // feature 7: search within chat â€” hide items that don't match
       if (cs && it.type !== 'day') {
         const haystack = (asText(it.text || '') + ' ' + (it.tool || '') + ' ' + (it.label || '')).toLowerCase();
         if (!haystack.includes(cs)) return;
@@ -1560,11 +1569,13 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       const d2 = parseDate(it);
       const k = d2 ? d2.toDateString() : '';
       if (k && k !== lastDay) {
-        disp.push({ id: 'day' + idx, day: true, label: k === today ? 'Today' : (k === new Date(Date.now() - 864e5).toDateString() ? 'Yesterday' : k.slice(0, 10)) });
+        out.push({ id: 'day' + idx, day: true, label: k === today ? 'Today' : (k === new Date(Date.now() - 864e5).toDateString() ? 'Yesterday' : k.slice(0, 10)) });
         lastDay = k;
       }
-      disp.push(it);
-    }); }
+      out.push(it);
+    });
+    return out;
+  }, [items, cs, today]);
 
   // The header shows the Bot the user opened, never the conversation title
   // (a thread can be called "hi", which is not a name).
@@ -1649,15 +1660,15 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             style={{ flex: 1 }}
             data={[...disp, ...streamRows.map(([sid, t]) => ({ id: 's' + sid, stream: t }))]}
             keyExtractor={keyOf}
-            renderItem={renderStreamAware(renderItem, (r) => send(r))}
+            renderItem={streamAwareItem}
             contentContainerStyle={st.list}
             keyboardShouldPersistTaps="handled"
-            initialNumToRender={14}
-            maxToRenderPerBatch={10}
-            windowSize={9}
+            initialNumToRender={10}
+            maxToRenderPerBatch={6}
+            windowSize={5}
+            updateCellsBatchingPeriod={50}
             removeClippedSubviews={Platform.OS === 'android'}
             onContentSizeChange={scrollEnd}
-            onLayout={scrollEnd}
             onScroll={onScroll}
             ListEmptyComponent={!busy ? <Text style={st.empty}>Ask {botName} anything.</Text> : null}
           />
@@ -1666,17 +1677,50 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       </View>
 
       {!!busy && (() => {
+        // Slim collapsed bar above the composer by default: it must never
+        // cover the message history. Tap expands the (height-capped) steps;
+        // sending a new message or switching threads collapses it again.
         const recent = acts.slice(-5);
         const steps = recent.map((a) => ({
           label: asText(a.summary || a.label || a.tool || 'Working'),
           state: a.status === 'error' || a.status === 'failed' ? 'error' : (a.status === 'done' || a.status === 'ok' ? 'done' : 'run'),
         }));
         if (!steps.length) steps.push({ label: busy.status === 'waiting_approval' ? 'Waiting for your approval' : 'Working on your request', state: 'run' });
-        return <View style={{ paddingHorizontal: 14, paddingBottom: 8 }}>
-          <ExecutionCard live={busy.status !== 'waiting_approval'} steps={steps}
-            note={busy.status === 'waiting_approval' ? 'Needs your decision to continue.' : 'Details are hidden until you expand this card.'}
-            progress={busy.progress == null ? undefined : Number(busy.progress)} />
-          <Pressable onPress={stop} hitSlop={8} style={{ alignSelf: 'flex-end', paddingTop: 6 }}><Text style={st.stop}>Stop</Text></Pressable>
+        const latest = steps[steps.length - 1];
+        const doneCount = steps.filter((s) => s.state === 'done').length;
+        const waiting = busy.status === 'waiting_approval';
+        return <View style={{ paddingHorizontal: 14, paddingBottom: 6 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 7 }}>
+            <Pressable onPress={() => setExecOpen((o) => !o)} hitSlop={6} accessibilityRole="button" accessibilityState={{ expanded: execOpen }} accessibilityLabel="Task execution details" style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <Dot color={waiting ? ST_WARN : ST_WORK} size={8} />
+              <Text numberOfLines={1} style={{ flex: 1, color: TEXT, fontSize: 12.5, fontWeight: '700' }}>
+                {waiting ? 'Needs your approval' : 'Working…'} · {latest.label} ({doneCount}/{steps.length})
+              </Text>
+              <Text style={{ color: MUTED, fontSize: 11.5, fontWeight: '800' }}>{execOpen ? 'Hide' : 'Details'}</Text>
+            </Pressable>
+            <Pressable onPress={stop} hitSlop={8} style={{ paddingLeft: 10 }}><Text style={st.stop}>Stop</Text></Pressable>
+          </View>
+          {execOpen && (
+            <View style={{ backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 14, padding: 10, marginTop: 6 }}>
+              <ScrollView style={{ maxHeight: 150 }} nestedScrollEnabled>
+                {steps.map((s, i) => (
+                  <View key={String(s.label) + i} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 3 }}>
+                    <Text style={{ color: s.state === 'error' ? ST_BAD : (s.state === 'done' ? ST_OK : ST_WORK), fontSize: 12, fontWeight: '900', width: 16, textAlign: 'center' }}>{s.state === 'done' ? '✓' : (s.state === 'error' ? '!' : '●')}</Text>
+                    <Text numberOfLines={2} style={{ flex: 1, color: s.state === 'done' ? MUTED : TEXT, fontSize: 12.5, fontWeight: s.state === 'done' ? '500' : '700' }}>{s.label}</Text>
+                  </View>
+                ))}
+              </ScrollView>
+              {typeof busy.progress === 'number' && busy.progress >= 0 ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 8 }}>
+                  <View style={{ flex: 1, height: 5, borderRadius: 3, backgroundColor: PANEL }}>
+                    <View style={{ width: Math.max(4, Math.min(100, Number(busy.progress))) + '%', height: 5, borderRadius: 3, backgroundColor: ACCENT }} />
+                  </View>
+                  <Text style={{ color: ACCENT, fontSize: 11.5, fontWeight: '800' }}>{Math.round(Number(busy.progress))}%</Text>
+                </View>
+              ) : null}
+              <Text style={{ color: MUTED, fontSize: 11.5, marginTop: 8 }}>{waiting ? 'Needs your decision to continue.' : 'Tap Details to hide these steps.'}</Text>
+            </View>
+          )}
         </View>;
       })()}
 

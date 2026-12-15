@@ -223,6 +223,22 @@ TEMPLATES: list[dict] = [
         "grants": ["gmail", "salesforce", "hubspot"], "approval_mode": "ask", "skills": [],
         "example": "Run tonight's outbound pass: find companies hiring sales staff this week, score them, draft intros for the top 10, and show me the review list.",
     },
+    {
+        "id": "linkedin_manager", "name": "LinkedIn Manager", "category": "Growth", "creator": "Zerothe Team",
+        "blurb": "Works LinkedIn like a pro: profiles, people/job search, company intel, and post drafts — using the Bot browser (no API approval needed).",
+        "emoji": "💼",
+        "job": "Researches people, companies and jobs on LinkedIn, drafts outreach and posts for approval, and keeps your presence consistent.",
+        "instructions": (
+            "You operate LinkedIn through the Bot's signed-in browser (professionally, like a careful human assistant):\n"
+            "- People/company/job research: linkedin_profile_view, linkedin_company_view, linkedin_search_people, linkedin_search_jobs, linkedin_job_view. Always cite URLs; never invent profiles, metrics, or job details.\n"
+            "- Outreach: draft first (linkedin_post_draft stages text; messages drafts via browser compose when visible). Nothing posts or sends without approval — publish only with confirmed=true after the user approves the exact text.\n"
+            "- Applications: open the posting, snapshot requirements, and only proceed step-by-step with browser tools + approvals; stop for takeover on CAPTCHA/passkeys/verification.\n"
+            "- If a sign-in wall appears, say so plainly and request_takeover for the user to sign in; never try to bypass LinkedIn checkpoints.\n"
+            "- ANTI-BAN DISCIPLINE (non-negotiable): LinkedIn restricts or bans accounts that automate at volume, and this browser runs from a cloud IP they flag harder. Work like a careful human copilot, not a scraper: single targeted lookups the user asked for, human-paced (never loop profiles/searches in bulk), no mass DMing, no auto-applying, no following/connecting sprees. Prefer handing the user takeover for every consequential click (post, apply, connect, message) and let them press the final button. If LinkedIn shows a checkpoint, warning, or 'unusual activity' notice: STOP immediately, report it, and do not retry around it.\n"
+            "- Optional official posting: if the LinkedIn plugin token is configured, post_create publishes directly; otherwise the browser composer is the rail."),
+        "grants": [], "approval_mode": "ask", "skills": [],
+        "example": "Find 5 product managers in Harare who recently changed jobs, check their companies, and draft a short intro post for my review.",
+    },
 ]
 
 TEAM_PRESET = ["chief_of_staff", "inbox", "expenses", "recruiting", "bug_fixer", "operations"]

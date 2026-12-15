@@ -2011,6 +2011,139 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
     add("browser_wait", "Wait for some seconds or until text appears on the page.", {"seconds": i("Seconds (max 30)"), "text": s("Text to wait for")}, [], b_wait, screen=True,
         label=lambda a: "Wait")
 
+    # ------------------------------------------------------------------ LinkedIn (browser-driven, no API approval needed)
+    def _li_url(raw: str, section: str) -> str:
+        raw = str(raw or "").strip()
+        if raw.startswith("http://") or raw.startswith("https://"):
+            return raw
+        slug = raw.lstrip("@").removeprefix("in/").removeprefix("company/").strip("/")
+        kind = "in" if section == "profile" else "company"
+        return f"https://www.linkedin.com/{kind}/{slug}"
+
+    def _li_goto(ctx: ToolContext, url: str, headline: str) -> ToolResult:
+        scr = scr_of(ctx)
+        st = br.call(scr.goto, url, timeout=70)
+        try:
+            br.call(scr.wait_for, None, 2.0, timeout=15)
+        except Exception:
+            pass
+        return observe(ctx, scr, st, headline)
+
+    def li_profile_view(ctx: ToolContext, a: dict) -> ToolResult:
+        return _li_goto(ctx, _li_url(a.get("url") or a.get("handle") or "", "profile"),
+                        f"Opened LinkedIn profile {a.get('handle') or a.get('url') or ''}.")
+
+    add("linkedin_profile_view", "Open a LinkedIn member profile in the Bot's browser and return screenshot + text (headline, about, experience). Needs the Bot signed in (Vault/takeover).",
+        {"handle": s("LinkedIn handle/slug"), "url": s("Full profile URL")}, [], li_profile_view, screen=True,
+        label=lambda a: f"View LinkedIn profile: {short(a.get('handle') or a.get('url', ''), 50)}")
+
+    def li_search_people(ctx: ToolContext, a: dict) -> ToolResult:
+        q = str(a.get("query") or "").strip()
+        if not q:
+            return ToolResult("A people search query is required.", is_error=True)
+        from urllib.parse import quote as _q
+        return _li_goto(ctx, f"https://www.linkedin.com/search/results/people/?keywords={_q(q)}",
+                        f"LinkedIn people search: {q}.")
+
+    add("linkedin_search_people", "Search LinkedIn people by keyword in the Bot's signed-in browser. Returns screenshot + result text.",
+        {"query": s("Search keywords (name, title, company)")}, ["query"], li_search_people, screen=True, read_only=True,
+        label=lambda a: f"LinkedIn people: {short(a.get('query', ''), 40)}")
+
+    def li_search_jobs(ctx: ToolContext, a: dict) -> ToolResult:
+        from urllib.parse import quote as _q
+        q = str(a.get("query") or "").strip()
+        loc = str(a.get("location") or "").strip()
+        url = f"https://www.linkedin.com/jobs/search/?keywords={_q(q)}"
+        if loc:
+            url += f"&location={_q(loc)}"
+        return _li_goto(ctx, url, f"LinkedIn jobs search: {q or 'all'} {loc}.")
+
+    add("linkedin_search_jobs", "Search LinkedIn jobs (keyword + optional location) in the Bot's browser. Returns listings screenshot + text.",
+        {"query": s("Job title/keywords"), "location": s("Location text")}, [], li_search_jobs, screen=True, read_only=True,
+        label=lambda a: f"LinkedIn jobs: {short(a.get('query', ''), 40)}")
+
+    def li_job_view(ctx: ToolContext, a: dict) -> ToolResult:
+        url = _li_url(a.get("url") or "", "job")
+        return _li_goto(ctx, url, "Opened LinkedIn job posting.")
+
+    add("linkedin_job_view", "Open one LinkedIn job posting (full URL from search results) and return its description screenshot + text.",
+        {"url": s("Full LinkedIn job posting URL")}, ["url"], li_job_view, screen=True, read_only=True,
+        label=lambda a: "View LinkedIn job")
+
+    def li_company_view(ctx: ToolContext, a: dict) -> ToolResult:
+        return _li_goto(ctx, _li_url(a.get("url") or a.get("slug") or "", "company"),
+                        f"Opened LinkedIn company page {a.get('slug') or a.get('url') or ''}.")
+
+    add("linkedin_company_view", "Open a LinkedIn company page in the Bot's browser (overview, industry, size, recent posts).",
+        {"slug": s("Company slug"), "url": s("Full company URL")}, [], li_company_view, screen=True, read_only=True,
+        label=lambda a: f"View company: {short(a.get('slug') or a.get('url', ''), 40)}")
+
+    def li_feed(ctx: ToolContext, a: dict) -> ToolResult:
+        return _li_goto(ctx, "https://www.linkedin.com/feed/", "Opened your LinkedIn feed.")
+
+    add("linkedin_feed", "Open the signed-in LinkedIn feed (for you/your Bot account) and return what's there.",
+        {}, [], li_feed, screen=True, read_only=True, label=lambda a: "Open LinkedIn feed")
+
+    def li_post_draft(ctx: ToolContext, a: dict) -> ToolResult:
+        text = str(a.get("text") or "").strip()
+        if not text:
+            return ToolResult("Post text is required.", is_error=True)
+        scr = scr_of(ctx)
+        st = br.call(scr.goto, "https://www.linkedin.com/feed/", timeout=70)
+        try:
+            br.call(scr.wait_for, None, 2.0, timeout=15)
+        except Exception:
+            pass
+        snap = br.call(scr.snapshot, 4000, timeout=30)
+        elements = snap.get("elements") or []
+        def _find(*phrases):
+            for el in elements:
+                label = str(el.get("label") or "").lower()
+                if any(p in label for p in phrases):
+                    return el
+            return None
+        starter = _find("start a post", "create a post", "what do you want to talk about")
+        if not starter:
+            return observe(ctx, scr, st, "LinkedIn post composer not found (sign-in may be required — use takeover to sign in, then retry). Nothing was posted.")
+        st = br.call(scr.click, element=starter.get("id"), timeout=40)
+        try:
+            br.call(scr.wait_for, None, 2.0, timeout=15)
+        except Exception:
+            pass
+        snap = br.call(scr.snapshot, 4000, timeout=30)
+        elements = snap.get("elements") or []
+        editor = None
+        for el in elements:
+            tag = str(el.get("tag") or "").lower()
+            label = str(el.get("label") or "").lower()
+            role = str(el.get("role") or "").lower()
+            if tag in ("textbox", "textarea") or "textbox" in role or "what do you want" in label or "text editor" in label:
+                editor = el
+                break
+        if not editor:
+            return observe(ctx, scr, st, "Post editor did not open as an editable field. Nothing was typed or posted; use takeover to review the composer manually.")
+        st = br.call(scr.type_text, text[:3000], element=editor.get("id"), clear=False, timeout=40)
+        publish = bool(a.get("publish")) and a.get("confirmed") is True
+        if publish:
+            snap = br.call(scr.snapshot, 4000, timeout=30)
+            for el in snap.get("elements") or []:
+                if str(el.get("label") or "").strip().lower() == "post":
+                    st = br.call(scr.click, element=el.get("id"), timeout=40)
+                    try:
+                        br.call(scr.wait_for, None, 3.0, timeout=20)
+                    except Exception:
+                        pass
+                    return observe(ctx, scr, st, "Post published to LinkedIn (confirmed by you). Verify in feed.")
+            return observe(ctx, scr, st, "Text is typed in the composer but the Post button was not found/active — review in takeover and tap Post yourself. Nothing published yet.")
+        return observe(ctx, scr, st, "Draft staged in the LinkedIn composer (not posted). Review it, and tap Post yourself or re-run with publish=true + confirmed=true after your approval.")
+
+    add("linkedin_post_draft", "Stage a LinkedIn post in the composer (default: draft only, nothing published). With publish=true AND confirmed=true, clicks Post. Approval-gated either way at publish.",
+        {"text": s("Post text (max 3000 chars)"), "publish": {"type": "boolean", "description": "Publish now instead of staging a draft"},
+         "confirmed": {"type": "boolean", "description": "True only after the user approves publishing this exact text"}},
+        ["text"], li_post_draft, screen=True,
+        risk=lambda a: Risk("send", "Stage/publish a LinkedIn post"),
+        label=lambda a: "Draft LinkedIn post")
+
     # ------------------------------------------------------- local computer bridge
     # A user installs work/local_companion.py on their own machine and pairs it
     # with a short code. Commands are queued server-side, executed by that

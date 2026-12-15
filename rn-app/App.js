@@ -267,18 +267,34 @@ function ZbRoot() {
     if (screen !== 'admin-user') setSelectedAdminUser(null);
   }, [screen]);
 
+  const sigRef = useRef({});
   const refresh = useCallback(async () => {
     try {
       const d = await api('/api/bootstrap');
-      setBots(d.bots || []);
-      setGroups(d.groups || []);
-      setTemplates(d.templates || []);
-      setApps(d.approvals || []);
+      // Only commit state when the payload actually changed: bootstrap runs on
+      // every socket event burst, and unconditional setState re-renders the
+      // whole tree (the main-thread jank users feel as sticky taps).
+      const sigOf = (arr, f) => (arr || []).map(f).join('|');
+      const next = {
+        bots: [d.bots || [], sigOf(d.bots, (b) => b.id + ':' + (b.updated_at || 0) + ':' + (b.paused ? 1 : 0) + (b.archived ? 1 : 0) + ':' + (b.name || '')), setBots],
+        groups: [d.groups || [], sigOf(d.groups, (g) => g.id + ':' + (g.updated_at || 0)), setGroups],
+        templates: [d.templates || [], sigOf(d.templates, (t) => t.id), setTemplates],
+        apps: [d.approvals || [], sigOf(d.approvals, (a) => a.id + ':' + a.status), setApps],
+      };
+      for (const [key, [val, sig, setter]] of Object.entries(next)) {
+        if (sigRef.current[key] !== sig) { sigRef.current[key] = sig; setter(val); }
+      }
       if (d.last_event > lastRef.current) lastRef.current = d.last_event;
-      try { const c = await approvalsCenter(); setApprovals(c.approvals || []); } catch (e) { /* ignore */ }
+      try {
+        const c = await approvalsCenter();
+        const cApps = c.approvals || [];
+        const csig = sigOf(cApps, (a) => a.id + ':' + a.status);
+        if (sigRef.current.center !== csig) { sigRef.current.center = csig; setApprovals(cApps); }
+      } catch (e) { /* ignore */ }
       const b = {};
       for (const [id, st] of Object.entries(d.status || {})) if (st && st.status && st.status !== 'idle') b[id] = st;
-      setBusy(b);
+      const bsig = Object.entries(b).map(([id, st]) => id + ':' + st.status).sort().join('|');
+      if (sigRef.current.busy !== bsig) { sigRef.current.busy = bsig; setBusy(b); }
     } catch (e) { noteOnce('bootstrap', 'net', e, 'bootstrap'); }
   }, []);
 
