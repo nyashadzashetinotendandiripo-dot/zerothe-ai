@@ -586,6 +586,152 @@ class Screen:
         await self._settle(0.3)
         return await self.state()
 
+    async def wait_settled(self, min_ms: int = 800, max_ms: int = 2200) -> bool:
+        """Human-like load settling: wait for network idle (best-effort), then a
+        short randomized dwell so the page is actually readable before acting.
+        Returns True when network idle was reached."""
+        import random as _random
+        page = await self.ensure_page()
+        settled = False
+        try:
+            await page.wait_for_load_state("networkidle", timeout=9000)
+            settled = True
+        except Exception:
+            pass
+        await asyncio.sleep(_random.uniform(min_ms, max_ms) / 1000.0)
+        return settled
+
+    async def human_scroll(self, dy: int = 700, steps: int = 4) -> dict:
+        """Gradual mouse-wheel scrolling with pauses, like a human reading.
+        Triggers lazy-loaded content (feeds, profiles) before snapshots."""
+        import random as _random
+        page = await self.ensure_page()
+        per = max(120, int(dy) // max(1, steps))
+        for _ in range(max(1, steps)):
+            await page.mouse.wheel(0, per)
+            await asyncio.sleep(_random.uniform(0.25, 0.6))
+        self._invalidate_snapshot()
+        await self._settle(0.3)
+        return await self.state()
+
+    async def human_click(self, *, element: int | None = None, x: int | None = None, y: int | None = None) -> dict:
+        """Click like a person: move the mouse to the target with steps and a
+        small aim offset inside the element, hover briefly, then press with a
+        short randomized hold. Falls back to plain click when no box exists."""
+        import random as _random
+        page = await self.ensure_page()
+        if element and (not self.snapshot_valid or self.snapshot_page is not page):
+            raise BrowserError("That page element is stale. Take a fresh browser_snapshot and choose the element again.")
+        before = page.url
+        try:
+            loc = None
+            box = None
+            if element:
+                loc = page.locator(f'[data-gb-id="{int(element)}"]').first
+                if await loc.count() == 0:
+                    raise BrowserError("That page element is stale. Take a fresh browser_snapshot and choose the element again.")
+                try:
+                    box = await loc.bounding_box(timeout=3000)
+                except Exception:
+                    box = None
+            if box:
+                jx = _random.uniform(-0.18, 0.18) * max(1.0, box["width"] * 0.4)
+                jy = _random.uniform(-0.18, 0.18) * max(1.0, box["height"] * 0.4)
+                tx = box["x"] + box["width"] / 2 + jx
+                ty = box["y"] + box["height"] / 2 + jy
+                await page.mouse.move(tx, ty, steps=_random.randint(8, 16))
+                await asyncio.sleep(_random.uniform(0.25, 0.75))
+                await page.mouse.click(tx, ty, delay=_random.randint(60, 170))
+            elif element and loc is not None:
+                await loc.hover(timeout=4000)
+                await asyncio.sleep(_random.uniform(0.2, 0.6))
+                await loc.click(timeout=8000, delay=_random.randint(60, 170))
+            elif x is not None and y is not None:
+                await page.mouse.move(x, y, steps=_random.randint(8, 16))
+                await asyncio.sleep(_random.uniform(0.2, 0.6))
+                await page.mouse.click(x, y, delay=_random.randint(60, 170))
+            else:
+                raise BrowserError("Provide element (from browser_snapshot) or x and y.")
+        except BrowserError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise BrowserError(f"Click failed: {str(e).splitlines()[0]}. Take a fresh browser_snapshot; the page may have changed.") from e
+        self._invalidate_snapshot()
+        await self._settle()
+        st = await self.state()
+        st["navigated"] = st["url"] != before
+        return st
+
+    async def human_type(self, text: str, *, element: int | None = None, clear: bool = False) -> dict:
+        """Type like a person: word-by-word with variable rhythm, punctuation
+        pauses, and rare typo-and-correct moments. Same secret-field blocks as
+        type_text (passwords/payments/codes are never typed this way)."""
+        import random as _random
+        page = await self.ensure_page()
+        if element and (not self.snapshot_valid or self.snapshot_page is not page):
+            raise BrowserError("That field is stale. Take a fresh browser_snapshot and choose it again.")
+        info = await self.describe(element=element)
+        if info.get("found") and (info.get("type") == "password" or info.get("autocomplete", "").startswith(("current-password", "new-password", "cc-"))):
+            raise BrowserError("This is a password/payment field. Bots never type secrets; use login_fill for sign-in or request_takeover for payment entry.")
+        if info.get("paymentField"):
+            raise BrowserError("This is a payment field. The user must enter payment details through request_takeover.")
+        if info.get("verificationCode"):
+            raise BrowserError("This is a one-time-code field. Use ask_code only after confirming the page is asking for a verification code.")
+        if not element and not info.get("found"):
+            raise BrowserError("There is no focused field. Take a browser_snapshot and choose the field to type into.")
+        try:
+            loc = page.locator(f'[data-gb-id="{int(element)}"]').first if element else page.locator(":focus").first
+            if await loc.count() == 0:
+                raise BrowserError("That field is no longer on the page. Take a fresh browser_snapshot and choose it again.")
+            if element:
+                try:
+                    box = await loc.bounding_box(timeout=3000)
+                except Exception:
+                    box = None
+                if box:
+                    await page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=10)
+                    await asyncio.sleep(_random.uniform(0.2, 0.5))
+                    await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                else:
+                    await loc.click(timeout=6000)
+            else:
+                await loc.focus(timeout=3000)
+            if not await loc.is_editable(timeout=3000):
+                raise BrowserError("The selected element is not an editable field. Choose a text box, search field, or editable area.")
+            if clear:
+                await page.keyboard.press("Control+a")
+                await page.keyboard.press("Backspace")
+                await asyncio.sleep(_random.uniform(0.15, 0.35))
+            words = str(text).split(" ")
+            for wi, word in enumerate(words):
+                if not word and wi:
+                    await page.keyboard.type(" ", delay=_random.randint(40, 90))
+                    continue
+                typo_at = -1
+                if len(word) >= 4 and _random.random() < 0.02:
+                    typo_at = _random.randrange(len(word))
+                if typo_at >= 0:
+                    wrong = word[:typo_at] + chr((ord(word[typo_at]) + 1) % 128) + word[typo_at + 1:]
+                    await page.keyboard.type(wrong, delay=_random.randint(45, 110))
+                    await asyncio.sleep(_random.uniform(0.25, 0.55))
+                    await page.keyboard.press("Backspace")
+                    await page.keyboard.type(word[typo_at], delay=_random.randint(45, 110))
+                else:
+                    await page.keyboard.type(word, delay=_random.randint(45, 115))
+                if wi < len(words) - 1:
+                    await page.keyboard.type(" ", delay=_random.randint(40, 90))
+                    if word.endswith((".", ",", "!", "?", ";", ":")):
+                        await asyncio.sleep(_random.uniform(0.25, 0.65))
+                    elif _random.random() < 0.08:
+                        await asyncio.sleep(_random.uniform(0.2, 0.45))
+        except BrowserError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise BrowserError(f"Typing failed: {str(e).splitlines()[0]}") from e
+        self._invalidate_snapshot()
+        await self._settle(0.3)
+        return await self.state()
+
     async def fill_credentials(self, username: str, password: str,
                                username_selector: str | None = None, password_selector: str | None = None,
                                signup: bool = False) -> dict:

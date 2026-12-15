@@ -2063,9 +2063,10 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         kind = "in" if section == "profile" else "company"
         return f"https://www.linkedin.com/{kind}/{slug}"
 
-    def _li_open(ctx: ToolContext, url: str):
-        """Guarded LinkedIn navigation: rate-limit + checkpoint lockout.
-        Returns (scr, state, snapshot, error_result)."""
+    def _li_open(ctx: ToolContext, url: str, scroll_pages: int = 0):
+        """Guarded LinkedIn navigation: rate-limit + checkpoint lockout, then
+        human-like settle (network-idle + dwell) and optional reading scroll
+        so lazy content loads before the snapshot."""
         blocked = _li_guard_blocked(ctx)
         if blocked:
             return None, None, None, ToolResult(blocked, is_error=True)
@@ -2073,9 +2074,14 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         st = br.call(scr.goto, url, timeout=70)
         _li_guard_record(ctx)
         try:
-            br.call(scr.wait_for, None, 2.0, timeout=15)
+            br.call(scr.wait_settled, timeout=25)
         except Exception:
             pass
+        for _ in range(scroll_pages):
+            try:
+                br.call(scr.human_scroll, 650, 4, timeout=25)
+            except Exception:
+                break
         snap = br.call(scr.snapshot, 6000, timeout=30)
         if _li_checkpoint_hit(ToolResult("", data=str(snap.get("text") or ""))):
             _li_guard_trip(ctx, "checkpoint page observed")
@@ -2096,15 +2102,15 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                 return el
         return None
 
-    def _li_goto(ctx: ToolContext, url: str, headline: str) -> ToolResult:
-        scr, st, snap, err = _li_open(ctx, url)
+    def _li_goto(ctx: ToolContext, url: str, headline: str, scroll_pages: int = 0) -> ToolResult:
+        scr, st, snap, err = _li_open(ctx, url, scroll_pages=scroll_pages)
         if err is not None:
             return err
         return observe(ctx, scr, st, headline)
 
     def li_profile_view(ctx: ToolContext, a: dict) -> ToolResult:
         return _li_goto(ctx, _li_url(a.get("url") or a.get("handle") or "", "profile"),
-                        f"Opened LinkedIn profile {a.get('handle') or a.get('url') or ''}.")
+                        f"Opened LinkedIn profile {a.get('handle') or a.get('url') or ''}.", scroll_pages=1)
 
     add("linkedin_profile_view", "Open a LinkedIn member profile in the Bot's browser and return screenshot + text (headline, about, experience). Needs the Bot signed in (Vault/takeover).",
         {"handle": s("LinkedIn handle/slug"), "url": s("Full profile URL")}, [], li_profile_view, screen=True,
@@ -2116,7 +2122,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             return ToolResult("A people search query is required.", is_error=True)
         from urllib.parse import quote as _q
         return _li_goto(ctx, f"https://www.linkedin.com/search/results/people/?keywords={_q(q)}",
-                        f"LinkedIn people search: {q}.")
+                        f"LinkedIn people search: {q}.", scroll_pages=1)
 
     add("linkedin_search_people", "Search LinkedIn people by keyword in the Bot's signed-in browser. Returns screenshot + result text.",
         {"query": s("Search keywords (name, title, company)")}, ["query"], li_search_people, screen=True, read_only=True,
@@ -2129,7 +2135,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         url = f"https://www.linkedin.com/jobs/search/?keywords={_q(q)}"
         if loc:
             url += f"&location={_q(loc)}"
-        return _li_goto(ctx, url, f"LinkedIn jobs search: {q or 'all'} {loc}.")
+        return _li_goto(ctx, url, f"LinkedIn jobs search: {q or 'all'} {loc}.", scroll_pages=1)
 
     add("linkedin_search_jobs", "Search LinkedIn jobs (keyword + optional location) in the Bot's browser. Returns listings screenshot + text.",
         {"query": s("Job title/keywords"), "location": s("Location text")}, [], li_search_jobs, screen=True, read_only=True,
@@ -2137,7 +2143,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     def li_job_view(ctx: ToolContext, a: dict) -> ToolResult:
         url = _li_url(a.get("url") or "", "job")
-        return _li_goto(ctx, url, "Opened LinkedIn job posting.")
+        return _li_goto(ctx, url, "Opened LinkedIn job posting.", scroll_pages=1)
 
     add("linkedin_job_view", "Open one LinkedIn job posting (full URL from search results) and return its description screenshot + text.",
         {"url": s("Full LinkedIn job posting URL")}, ["url"], li_job_view, screen=True, read_only=True,
@@ -2145,14 +2151,14 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     def li_company_view(ctx: ToolContext, a: dict) -> ToolResult:
         return _li_goto(ctx, _li_url(a.get("url") or a.get("slug") or "", "company"),
-                        f"Opened LinkedIn company page {a.get('slug') or a.get('url') or ''}.")
+                        f"Opened LinkedIn company page {a.get('slug') or a.get('url') or ''}.", scroll_pages=1)
 
     add("linkedin_company_view", "Open a LinkedIn company page in the Bot's browser (overview, industry, size, recent posts).",
         {"slug": s("Company slug"), "url": s("Full company URL")}, [], li_company_view, screen=True, read_only=True,
         label=lambda a: f"View company: {short(a.get('slug') or a.get('url', ''), 40)}")
 
     def li_feed(ctx: ToolContext, a: dict) -> ToolResult:
-        return _li_goto(ctx, "https://www.linkedin.com/feed/", "Opened your LinkedIn feed.")
+        return _li_goto(ctx, "https://www.linkedin.com/feed/", "Opened your LinkedIn feed.", scroll_pages=2)
 
     add("linkedin_feed", "Open the signed-in LinkedIn feed (for you/your Bot account) and return what's there.",
         {}, [], li_feed, screen=True, read_only=True, label=lambda a: "Open LinkedIn feed")
@@ -2185,7 +2191,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         starter = _find("start a post", "create a post", "what do you want to talk about")
         if not starter:
             return observe(ctx, scr, st, "LinkedIn post composer not found (sign-in may be required — use takeover to sign in, then retry). Nothing was posted.")
-        st = br.call(scr.click, element=starter.get("id"), timeout=40)
+        st = br.call(scr.human_click, element=starter.get("id"), timeout=40)
         try:
             br.call(scr.wait_for, None, 2.0, timeout=15)
         except Exception:
@@ -2202,7 +2208,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                 break
         if not editor:
             return observe(ctx, scr, st, "Post editor did not open as an editable field. Nothing was typed or posted; use takeover to review the composer manually.")
-        st = br.call(scr.type_text, text[:3000], element=editor.get("id"), clear=False, timeout=40)
+        st = br.call(scr.human_type, text[:3000], element=editor.get("id"), clear=False, timeout=40)
         publish = bool(a.get("publish")) and a.get("confirmed") is True
         if publish:
             d = eng.approvals.ask(ctx, f"Publish this LinkedIn post now?\n\n{text[:600]}", ["Publish", "Cancel"])
@@ -2211,7 +2217,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             snap = br.call(scr.snapshot, 4000, timeout=30)
             for el in snap.get("elements") or []:
                 if str(el.get("label") or "").strip().lower() == "post":
-                    st = br.call(scr.click, element=el.get("id"), timeout=40)
+                    st = br.call(scr.human_click, element=el.get("id"), timeout=40)
                     try:
                         br.call(scr.wait_for, None, 3.0, timeout=20)
                     except Exception:
@@ -2260,7 +2266,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         if not q:
             return ToolResult("A company search query is required.", is_error=True)
         return _li_goto(ctx, f"https://www.linkedin.com/search/results/companies/?keywords={_q(q)}",
-                        f"LinkedIn company search: {q}.")
+                        f"LinkedIn company search: {q}.", scroll_pages=1)
 
     add("linkedin_search_companies", "Search LinkedIn companies by keyword in the signed-in browser.",
         {"query": s("Company name/keywords")}, ["query"], li_search_companies, screen=True, read_only=True,
@@ -2286,7 +2292,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                 break
         if not box:
             return observe(ctx, scr, st, "No message composer found here (open the exact conversation first, or sign-in is required). Nothing was typed or sent.")
-        st = br.call(scr.type_text, text[:3000], element=box.get("id"), clear=False, timeout=40)
+        st = br.call(scr.human_type, text[:3000], element=box.get("id"), clear=False, timeout=40)
         if bool(a.get("send")) and a.get("confirmed") is True:
             d = eng.approvals.ask(ctx, f"Send this LinkedIn message?\n\n{text[:600]}", ["Send", "Cancel"])
             if not d.approved:
@@ -2298,7 +2304,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             btn = exact_btn or btn
             if not btn:
                 return observe(ctx, scr, st, "Message typed but Send button not found — review in takeover and press Send yourself. Nothing sent yet.")
-            st = br.call(scr.click, element=btn.get("id"), timeout=40)
+            st = br.call(scr.human_click, element=btn.get("id"), timeout=40)
             try:
                 br.call(scr.wait_for, None, 2.5, timeout=20)
             except Exception:
@@ -2324,7 +2330,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         d = eng.approvals.ask(ctx, f"Send a connection request to {who} on LinkedIn?", ["Connect", "Cancel"])
         if not d.approved:
             return observe(ctx, scr, st, "Connection request not approved. Nothing changed.")
-        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        st = br.call(scr.human_click, element=btn.get("id"), timeout=40)
         try:
             br.call(scr.wait_for, None, 2.0, timeout=15)
         except Exception:
@@ -2343,7 +2349,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         btn = _li_find(snap.get("elements") or [], "follow")
         if not btn:
             return observe(ctx, scr, st, "No Follow button found (already following or login required). Nothing changed.")
-        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        st = br.call(scr.human_click, element=btn.get("id"), timeout=40)
         try:
             br.call(scr.wait_for, None, 2.0, timeout=15)
         except Exception:
@@ -2371,7 +2377,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                 break
         if not box:
             return observe(ctx, scr, st, "Comment box not found on this post (sign-in or a different post layout). Nothing was typed.")
-        st = br.call(scr.type_text, text[:2000], element=box.get("id"), clear=False, timeout=40)
+        st = br.call(scr.human_type, text[:2000], element=box.get("id"), clear=False, timeout=40)
         if bool(a.get("publish")) and a.get("confirmed") is True:
             d = eng.approvals.ask(ctx, f"Post this LinkedIn comment?\n\n{text[:500]}", ["Post comment", "Cancel"])
             if not d.approved:
@@ -2380,7 +2386,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
             btn = _li_find(snap2.get("elements") or [], "comment", exact=True) or _li_find(snap2.get("elements") or [], "post")
             if not btn:
                 return observe(ctx, scr, st, "Comment typed but Post/Comment button not found — press it yourself in takeover. Nothing posted yet.")
-            st = br.call(scr.click, element=btn.get("id"), timeout=40)
+            st = br.call(scr.human_click, element=btn.get("id"), timeout=40)
             try:
                 br.call(scr.wait_for, None, 2.5, timeout=20)
             except Exception:
@@ -2408,7 +2414,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         btn = _li_find(snap.get("elements") or [], "like", exact=False)
         if not btn:
             return observe(ctx, scr, st, "Like/react button not found on this post. Nothing reacted.")
-        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        st = br.call(scr.human_click, element=btn.get("id"), timeout=40)
         try:
             br.call(scr.wait_for, None, 2.0, timeout=15)
         except Exception:
@@ -2429,7 +2435,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         btn = _li_find(snap.get("elements") or [], "easy apply")
         if not btn:
             return observe(ctx, scr, st, "No Easy Apply button on this posting (external apply or already applied). Nothing was submitted — use the browser tools step-by-step with approvals, or takeover.")
-        st = br.call(scr.click, element=btn.get("id"), timeout=40)
+        st = br.call(scr.human_click, element=btn.get("id"), timeout=40)
         try:
             br.call(scr.wait_for, None, 2.5, timeout=20)
         except Exception:
