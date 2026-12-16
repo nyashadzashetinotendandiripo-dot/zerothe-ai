@@ -2626,7 +2626,7 @@ export function HomeProxyView({ bots, conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Home connection" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40, gap: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 40, gap: 10 }} showsVerticalScrollIndicator={false}>
         <Text style={W.muted}>Sites like LinkedIn flag logins from cloud/server IPs. Route this Bot's browser through **your own home internet** and LinkedIn simply sees you at home — free, no business papers, no paid proxies. Login-sensitive sites are **blocked from cloud IPs by policy** until this is set up.</Text>
         {!!botList.length && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
           {botList.slice(0, 8).map((b) => <Pressable key={b.id} onPress={() => setBotId(b.id)} style={[W.tlChip, botId === b.id && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, botId === b.id && { color: C.onSolid }]}>{b.name}</Text></Pressable>)}
