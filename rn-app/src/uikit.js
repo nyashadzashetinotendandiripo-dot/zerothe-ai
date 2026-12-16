@@ -568,7 +568,7 @@ const NAV_GROUPS = [
   { title: 'Agents & Automations', items: [['skills', 'Skills'], ['routines', 'Routines'], ['workflow', 'Workflow Builder'], ['swarm', 'Agent Swarms']] },
   { title: 'Knowledge & Insights', items: [['memory', 'Memory & Knowledge'], ['library', 'Library'], ['spaces', 'Spaces'], ['analytics', 'Analytics'], ['usage', 'Usage & Budgets'], ['audit', 'Activity & Audit Logs']] },
   { title: 'Connectors', items: [['plugins', 'Apps, Plugins & MCP'], ['marketplace', 'Agent Templates'], ['providers', 'Models & Providers'], ['webhooks', 'Webhooks']] },
-  { title: 'Tools & Platform', items: [['computer', 'Computer'], ['files', 'Files'], ['wallet', 'Wallet'], ['finance', 'Finance'], ['server', 'Server'], ['controlCenter', 'Control Centre'], ['control', 'Device Control'], ['notifications', 'Notifications']] },
+  { title: 'Tools & Platform', items: [['computer', 'Computer'], ['files', 'Files'], ['wallet', 'Wallet'], ['finance', 'Finance'], ['server', 'Server'], ['homeproxy', 'Home connection'], ['controlCenter', 'Control Centre'], ['control', 'Device Control'], ['notifications', 'Notifications']] },
   { title: 'Account', items: [['account', 'Account & Security'], ['apiKeys', 'API Keys'], ['set', 'Settings']] },
 ];
 
@@ -578,7 +578,7 @@ const NAV_ICON = {
   swarm: 'swarm', memory: 'memory', usage: 'usage', analytics: 'analytics',
   webhooks: 'webhooks', marketplace: 'marketplace', plugins: 'plugins', set: 'gear',
   goals: 'tasks', spaces: 'workflow', actionlog: 'routines', files: 'computer', search: 'search', audit: 'usage',
-  notifications: 'inbox', providers: 'bots', controlCenter: 'sliders', library: 'file', wallet: 'chart', finance: 'chart', server: 'computer',
+  notifications: 'inbox', providers: 'bots', controlCenter: 'sliders', library: 'file', wallet: 'chart', finance: 'chart', server: 'computer', homeproxy: 'home',
   timeline: 'tasks', account: 'gear', apiKeys: 'usage',
 };
 
@@ -655,7 +655,7 @@ export function BottomBar({ screen, onGo, badge = 0, onMore, bottomInset = 0, hi
     { key: 'work', icon: 'tasks', label: 'Work' },
     { key: 'plugins', icon: 'plugins', label: 'Connect' },
   ];
-  const activeKeys = ['home', 'bots', 'inbox', 'computer', 'skills', 'routines', 'workflow', 'swarm', 'memory', 'usage', 'analytics', 'webhooks', 'marketplace', 'plugins', 'set', 'control', 'timeline', 'goals', 'files', 'search', 'audit', 'actionlog', 'notifications', 'providers', 'controlCenter'];
+  const activeKeys = ['home', 'bots', 'inbox', 'computer', 'skills', 'routines', 'workflow', 'swarm', 'memory', 'usage', 'analytics', 'webhooks', 'marketplace', 'plugins', 'set', 'control', 'timeline', 'goals', 'files', 'search', 'audit', 'actionlog', 'notifications', 'providers', 'controlCenter', 'homeproxy'];
   return (
     <View style={{
       flexDirection: 'row', backgroundColor: '#FFFFFF', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line,
