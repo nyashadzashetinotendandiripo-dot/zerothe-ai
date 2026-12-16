@@ -1636,12 +1636,6 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
 
   const streamRows = useMemo(() => Object.entries(streams).filter(([, t]) => t), [streams]);
   const acts = useMemo(() => items.filter((i) => i.type === 'tool'), [items]);
-  // Stable FlatList data identity: a fresh array on every render (e.g. every
-  // composer keystroke) made the list re-render its cells while typing.
-  const listData = useMemo(
-    () => [...disp, ...streamRows.map(([sid, t]) => ({ id: 's' + sid, stream: t }))],
-    [disp, streamRows],
-  );
   const shotItems = acts.filter((i) => (i.images || []).length);
   const lastShot = shotItems.length ? String(shotItems[shotItems.length - 1].images.slice(-1)[0]) : null;
   const { base, token } = conf();
@@ -1671,6 +1665,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     });
     return out;
   }, [items, cs, today]);
+  // Stable FlatList data identity: a fresh array on every render (e.g. every
+  // composer keystroke) made the list re-render its cells while typing.
+  // NOTE: must stay BELOW `disp` — spreading it before its declaration is a
+  // TDZ crash ("Cannot convert undefined value to object" in arraySpread).
+  const listData = useMemo(
+    () => [...disp, ...streamRows.map(([sid, t]) => ({ id: 's' + sid, stream: t }))],
+    [disp, streamRows],
+  );
 
   // The header shows the Bot the user opened, never the conversation title
   // (a thread can be called "hi", which is not a name).
