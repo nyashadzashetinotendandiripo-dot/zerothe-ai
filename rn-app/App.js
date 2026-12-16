@@ -529,6 +529,18 @@ function ZbRoot() {
   const menuBlock = (
     <React.Fragment>
       <NavDrawer {...drawerProps} />
+      {/* SearchPalette must live here (every screen's shared block): it was
+          only mounted in the default Bots case, so the header search button
+          on Home (and every other screen) set paletteOpen with nothing
+          rendered -- a dead tap (QA-verified in emulator). */}
+      {paletteOpen && (
+        <SearchPalette
+          onClose={() => setPaletteOpen(false)}
+          onOpenBot={openBot}
+          onOpenThread={openThreadBy}
+          onGoView={(k) => pushScreen(k)}
+        />
+      )}
       <BottomBar screen={screen} onGo={go} badge={navBadge} onMore={() => setMenuOpen(true)}
         bottomInset={Math.max(safeAreaInsets.bottom || 0, 48)} compact={compactNav} />
     </React.Fragment>
@@ -901,14 +913,6 @@ function ZbRoot() {
         />
       )}
       {!!botModal && <BotModal bot={botModal} onClose={() => setBotModal(null)} onOpenMailbox={(tid) => { setBotModal(null); openThreadBy(tid, botModal.name + ' email', botModal.id); }} onOpenConnectors={() => { setBotModal(null); pushScreen('plugins'); }} onCloseSaved={() => { setBotModal(null); refresh(); }} onBotDeleted={(bid) => { setBotModal(null); setScreen('bots'); refresh(); }} />}
-      {paletteOpen && (
-        <SearchPalette
-          onClose={() => setPaletteOpen(false)}
-          onOpenBot={openBot}
-          onOpenThread={openThreadBy}
-          onGoView={(k) => pushScreen(k)}
-        />
-      )}
       {menuBlock}
     </Shell>
   );
