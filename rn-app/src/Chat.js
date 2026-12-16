@@ -715,7 +715,13 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       // First, try a fast load with a short timeout so the screen isn't blank.
       try {
         const d = await api('/api/threads/' + thread.id, { timeout: 8000 });
-        if (!cancelled) apply(d, true);
+        if (!cancelled) {
+          apply(d, true);
+          // Show messages immediately on fast-load success; the follow-up
+          // loadWithConn refreshes quietly. Without this, a slow/failed second
+          // load leaves the spinner up and the chat looks empty.
+          setLoading(false);
+        }
       } catch (e) {
         // Fall through to the normal load below.
       }
