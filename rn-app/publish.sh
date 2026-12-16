@@ -44,6 +44,12 @@ for path, payload in (("/tmp/apkserve/update.json", m), ("/tmp/apkserve/release.
 print("manifest:", json.dumps(m))
 PY
 
+# Upload to a GitHub Release and point update.json at the fast CDN link.
+# Non-fatal: if gh upload is unavailable the manifest keeps pointing here.
+if [ -f "$PWD/release_github.sh" ]; then
+  bash "$PWD/release_github.sh" || echo "WARN: GitHub release upload failed (non-fatal)"
+fi
+
 # Probe only the first KiB; a full 80 MB health check made every publish wait
 # for the slowest tunnel and could be mistaken for a failed release.
 curl -sS -r 0-1023 -o /dev/null -w 'apk range -> http %{http_code}  %{size_download} bytes\n' "$RELEASE_BASE_URL/ZerotheBot.apk"
