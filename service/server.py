@@ -4198,8 +4198,14 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
                 for r in eng.db.query(f"SELECT id,bot_id,title,summary,updated_at FROM threads WHERE bot_id IN ({marks}) AND (title LIKE ? OR summary LIKE ?) ORDER BY updated_at DESC LIMIT ?", (*bot_ids, like, like, lim)):
                     add("conversation", r["id"], r.get("title") or "Conversation", r.get("summary"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("updated_at"))
             if enabled("messages", "conversations"):
+                from .db import jload as _jload
+                from .threads import blocks_text as _blocks_text
                 for r in eng.db.query(f"SELECT m.id,m.thread_id,m.content,m.created_at,t.bot_id,t.title FROM messages m JOIN threads t ON t.id=m.thread_id WHERE t.bot_id IN ({marks}) AND m.content LIKE ? ORDER BY m.id DESC LIMIT ?", (*bot_ids, like, lim)):
-                    add("message", r["id"], r.get("title") or "Conversation message", r.get("content"), thread_id=r.get("thread_id"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("created_at"))
+                    # Snippets must be readable text, not the raw stored
+                    # content-blocks JSON (clients rendered "[{type: text..."
+                    # verbatim in Global Search + Conversation recall).
+                    _plain = _blocks_text(_jload(r.get("content"), [])) or ""
+                    add("message", r["id"], r.get("title") or "Conversation message", _plain or r.get("content"), thread_id=r.get("thread_id"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("created_at"))
             if enabled("memory", "knowledge"):
                 for r in eng.db.query(f"SELECT id,bot_id,kind,text,updated_at FROM memories WHERE bot_id IN ({marks}) AND text LIKE ? ORDER BY pinned DESC,updated_at DESC LIMIT ?", (*bot_ids, like, lim)):
                     add("memory", r["id"], r.get("kind") or "Memory", r.get("text"), bot_id=r.get("bot_id"), bot_name=names.get(str(r.get("bot_id")), "Agent"), created_at=r.get("updated_at"))
