@@ -349,6 +349,10 @@ function suggestedReplies(src) {
   // question/greeting back as a "suggested reply" (QA bug: bot greeting was shown
   // as a tappable suggestion, which is not a plausible user reply).
   const options = [];
+  // Anti-echo: a choice that is already explained in a NON-list line of the
+  // answer is not a suggestion, it is a repeat. Drop those labels so chips
+  // only offer genuinely new next steps, not the answer read back.
+  const proseEcho = lines.filter((l) => !/^(?:[-*\u2022]|\d+[.)])\s+/.test(l)).join('\n').toLowerCase();
   for (const line of lines) {
     const m = line.match(/^(?:[-*\u2022]|\d+[.)])\s+(.+)/);
     if (!m) continue;
@@ -356,6 +360,7 @@ function suggestedReplies(src) {
     if (!label || label.length > 100 || /^https?:\/\//i.test(label)) continue;
     // Skip labels that are basically the whole message/question echoed back.
     if (text.length < 220 && label.toLowerCase() === text.toLowerCase().replace(/[.!?]+$/, '').trim()) continue;
+    if (label.length >= 8 && proseEcho.includes(label.toLowerCase())) continue;
     options.push(label);
   }
   const uniq = [...new Set(options)];
@@ -481,6 +486,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [text, setText] = useState('');
   const composerRef = useRef(null);
   const sendLockRef = useRef(false);
+  const queuedTapRef = useRef([]);   // widget/suggestion taps made while a turn runs: queued, never dropped
   const failedRequestRef = useRef(null);
   const sendRef = useRef(null);
   const queueReadyRef = useRef(false);
@@ -940,7 +946,19 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         return;
       }
     }
-    if (!thread?.id || sendLockRef.current || busyRef.current) return;
+    if (!thread?.id) return;
+    if (sendLockRef.current || busyRef.current) {
+      // A tapped suggestion/button/form while a turn is still running used to
+      // silently vanish (dead-button reports). Queue widget taps and drain
+      // them when the turn ends (effect below); typed composer sends still
+      // return immediately so the user keeps their draft.
+      if (fromWidget || retryPayload) {
+        queuedTapRef.current.push(t);
+        breadcrumb('widget-queued', t.slice(0, 60), 'chat');
+        setErr('Got it — that will send as soon as the current reply finishes.');
+      }
+      return;
+    }
     // Feature 12: scheduled send â€” if a time is set and we haven't reached it,
     // stash the message and fire again at the scheduled time.
     if (!retryPayload && !fromWidget && schedTime && Date.now() < schedTime) {
@@ -1051,6 +1069,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     }
   };
   sendRef.current = send;
+
+  // Drain queued widget taps when the running turn finishes.
+  useEffect(() => {
+    if (busy || sendLockRef.current || !queuedTapRef.current.length) return undefined;
+    const nextText = queuedTapRef.current.shift();
+    const timer = setTimeout(() => { if (sendRef.current) sendRef.current(nextText); }, 350);
+    return () => clearTimeout(timer);
+  }, [busy]);
 
   // Drain restored/offline requests once when connectivity comes back. The
   // server deduplicates request IDs, and retries stay ordered so user messages
@@ -1441,6 +1467,13 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     onPress: () => changeFullAccess(approvalModeLocal !== 'full_access'),
   } : null;
 
+  // Only the LATEST assistant message may carry suggestion chips: older
+  // messages keep theirs forever otherwise, cluttering scrollback and
+  // offering dead taps (a stale chip tapped mid-turn went nowhere).
+  const lastAssistantId = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--) if (items[i] && items[i].type === 'assistant') return String(items[i].id);
+    return '';
+  }, [items]);
   const renderRow = ({ item }) => {
     if (!item || typeof item !== 'object') return null;
     if (item.day) return <View style={st.dayWrap}><Text style={st.dayT}>{asText(item.label)}</Text></View>;
@@ -1471,7 +1504,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       // UI fences are structured widgets, not code samples. Let aiBody split
       // them before considering the legacy whole-message code/table views.
       const hasUiBlocks = /```ui[ \t]*\r?\n[\s\S]*?```/.test(text);
-      const suggestions = hasUiBlocks ? [] : suggestedReplies(text);
+      const suggestions = (hasUiBlocks || String(item.id) !== lastAssistantId) ? [] : suggestedReplies(text);
       const isCode = !hasUiBlocks && (text.includes('```') || text.match(/^\s*\w+\s*::/m));
       let special = null;
       if (isCode) {

@@ -35,7 +35,7 @@ function validateBlock(value) {
   const text = (v, max = 300) => String(v == null ? '' : v).slice(0, max);
   if (d.type === 'buttons') d.items = (Array.isArray(d.items) ? d.items : []).slice(0, 6).filter((x) => x && typeof x === 'object').map((x) => ({ label: text(x.label, 80), reply: text(x.reply, 1000), open: /^https:\/\//i.test(String(x.open || '')) ? text(x.open, 2048) : '' })).filter((x) => x.label);
   if (d.type === 'form') {
-    d.title = text(d.title); d.fields = (Array.isArray(d.fields) ? d.fields : []).slice(0, 8).filter((x) => x && /^[\w.-]{1,40}$/.test(String(x.key || '')) && x.label).map((x) => ({ key: text(x.key, 40), label: text(x.label, 100), placeholder: text(x.placeholder, 160), kind: ['text','long','choice','select','radio','toggle','checkbox','slider','date'].includes(x.kind) ? x.kind : 'text', options: (Array.isArray(x.options) ? x.options : []).slice(0, 12).map((o) => text(o, 100)), min: Number.isFinite(Number(x.min)) ? Number(x.min) : 0, max: Number.isFinite(Number(x.max)) ? Number(x.max) : 100, step: Number.isFinite(Number(x.step)) && Number(x.step) > 0 ? Number(x.step) : 1 })); d.submit = { label: text((d.submit || {}).label || 'Send', 80), message: text((d.submit || {}).message, 1500) };
+    d.title = text(d.title); d.fields = (Array.isArray(d.fields) ? d.fields : []).slice(0, 8).filter((x) => x && /^[\w.-]{1,40}$/.test(String(x.key || '')) && x.label).map((x) => ({ key: text(x.key, 40), label: text(x.label, 100), placeholder: text(x.placeholder, 160), default: text(x.default, 500), kind: ['text','long','choice','select','radio','toggle','checkbox','slider','date'].includes(x.kind) ? x.kind : 'text', options: (Array.isArray(x.options) ? x.options : []).slice(0, 12).map((o) => text(o, 100)), min: Number.isFinite(Number(x.min)) ? Number(x.min) : 0, max: Number.isFinite(Number(x.max)) ? Number(x.max) : 100, step: Number.isFinite(Number(x.step)) && Number(x.step) > 0 ? Number(x.step) : 1 })); d.submit = { label: text((d.submit || {}).label || 'Send', 80), message: text((d.submit || {}).message, 1500) };
   }
   if (d.type === 'table') { d.caption = text(d.caption); d.columns = (Array.isArray(d.columns) ? d.columns : []).slice(0, 8).map((x) => text(x, 80)); d.rows = (Array.isArray(d.rows) ? d.rows : []).slice(0, 30).map((r) => (Array.isArray(r) ? r : []).slice(0, 8).map((x) => text(x, 500))); }
   if (d.type === 'chart') { d.title = text(d.title); d.kind = d.kind === 'line' ? 'line' : 'bar'; d.labels = (Array.isArray(d.labels) ? d.labels : []).slice(0, 12).map((x) => text(x, 50)); d.series = (Array.isArray(d.series) ? d.series : []).slice(0, 3).map((s) => ({ name: text(s && s.name, 80), values: (Array.isArray(s && s.values) ? s.values : []).slice(0, 12).map((v) => Number.isFinite(Number(v)) ? Number(v) : 0) })); }
@@ -147,7 +147,11 @@ function useSavedWidgetState(stateKey, initial) {
 
 function Form({ d, reply, stateKey }) {
   const fields = (d.fields || []).slice(0, 8).filter((f) => f && f.key && f.label);
-  const [vals, setVals] = useSavedWidgetState(stateKey, {});
+  // Pre-fill from the model's "default" values (context it already knows);
+  // saved widget state, when present, still wins on load.
+  const initialVals = {};
+  fields.forEach((f) => { if (f.default) initialVals[f.key] = f.default; });
+  const [vals, setVals] = useSavedWidgetState(stateKey, initialVals);
   const set = (k, v) => setVals((o) => ({ ...o, [k]: v }));
   const tmpl = String((d.submit || {}).message || '') || fields.map((f) => f.key + ': {' + f.key + '}').join('\n');
   const send = () => {
