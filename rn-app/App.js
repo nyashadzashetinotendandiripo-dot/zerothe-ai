@@ -13,6 +13,7 @@ import Chat from './src/Chat';
 import ServerScreen from './src/ServerScreen';
 import { TopBar, DashboardScreen, MarketplaceScreen, ApprovalsScreen, RoutinesScreen, FilesScreen, WalletScreen, PluginItemsScreen } from './src/Screens';
 import { WebTopBar, setAppBackHandler, TabSheet, BotsList, HomeView, InboxView, ComputerView, TimelineView, ScreenView, SkillsView, LibraryView, UsageView, ActionLogView, SearchPalette, PlanScreen, AdminStatsScreen, AdminEngineeringScreen, AdminUsersScreen, AdminUserDetailScreen, AdminSettingsScreen, ApprovalCenterView, MuseProfileView, ConnectorsView, IdeasView, GoalsView, SpacesView, FinanceView, EmailConfigScreen, SearchScreen, ImageUnderstandScreen, ImageGenerateScreen, CodeExecuteScreen, AgentCollaborateScreen, AndroidBoxScreen, TABS, WorkHub, SwarmView, WorkflowView, AnalyticsView, WebhookView, HomeProxyView, MemoryView, AuditLogView, ApiKeysView, SmartControlView, NotificationsView, ProvidersView, ControlCentreView, AccountSecurityView } from './src/WebUI';
+import { HomeConnectionView } from './src/HomeConnection';
 import androidControl, { markReady } from './src/androidControl';
 import { NavDrawer, BottomBar } from './src/uikit';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -658,7 +659,7 @@ function ZbRoot() {
     );
     case 'homeproxy': return (
       <Shell upd={upd} onUpd={doUpdate} updState={updState} updProgress={updProgress}>
-        <HomeProxyView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
+        <HomeConnectionView bots={bots} conn={conn} account={email} onAvatar={() => setMenuOpen(true)} />
         {menuBlock}
       </Shell>
     );

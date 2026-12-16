@@ -59,6 +59,7 @@ for perm in [
     'android.permission.BIND_ACCESSIBILITY_SERVICE',
     'android.permission.SYSTEM_ALERT_WINDOW',
     'android.permission.FOREGROUND_SERVICE',
+    'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
     'android.permission.POST_NOTIFICATIONS',
     'android.permission.REQUEST_INSTALL_PACKAGES',
     'android.permission.INTERNET',
@@ -98,6 +99,10 @@ inject = '''
         android:theme="@android:style/Theme.Translucent.NoTitleBar"
         android:excludeFromRecents="true"
         android:launchMode="singleInstance" />
+    <service
+        android:name="ai.zerothebot.app.accessibility.EgressTunnelService"
+        android:foregroundServiceType="dataSync"
+        android:exported="false" />
 '''
 if 'ZerotheBotAccessibilityService' not in s:
     s = s.replace('</application>', inject + '\n  </application>', 1)

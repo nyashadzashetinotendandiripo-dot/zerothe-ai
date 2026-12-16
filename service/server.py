@@ -2203,7 +2203,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         out = {"ip": info.get("query") or "", "city": info.get("city") or "",
                "country": info.get("country") or "", "isp": info.get("isp") or info.get("org") or "",
                "classification": klass, "label": label, "ts": now_t}
-        _egress_probe_cache[user] = out
+        if out["ip"]:
+            _egress_probe_cache[user] = out
         return {**state, **out}
 
     # --------------------------------------------------------------- memory
