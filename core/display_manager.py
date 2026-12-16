@@ -76,8 +76,13 @@ class DisplayManager:
 
     @classmethod
     def _runtime_healthy(cls, runtime: DisplayRuntime) -> bool:
-        return (all(p.poll() is None for p in runtime.processes)
-                and cls._port_open(runtime.vnc_port) and cls._port_open(runtime.web_port))
+        # Ports are the ground truth: after a service restart this process's
+        # Popen handles are gone (or belong to a dead incarnation) while the
+        # Xvfb/x11vnc/websockify processes from the previous incarnation may
+        # still be serving perfectly well. Trusting poll() alone reported
+        # healthy desktops as unreachable and made ensure() spawn duplicate
+        # stacks that then failed on the already-bound display/ports.
+        return cls._port_open(runtime.vnc_port) and cls._port_open(runtime.web_port)
 
     def display_for(self, bot_id: str) -> int:
         """X display number for a Bot's desktop (running runtime or hash-derived)."""
@@ -99,6 +104,17 @@ class DisplayManager:
                 self.stop(bot_id)
             self._available()
             display, cdp, vnc, web = self._ports(bot_id)
+            # A previous server incarnation may have orphaned Xvfb/websockify
+            # on these exact ports; a fresh spawn would die on the bound
+            # display/ports and leave a black takeover screen. Clear any
+            # stale listeners on OUR computed ports before spawning.
+            for _port in (vnc, web):
+                if self._port_open(_port) and shutil.which("fuser"):
+                    try:
+                        subprocess.run(["fuser", "-k", f"{_port}/tcp"], capture_output=True, timeout=10)
+                    except Exception:
+                        pass
+            time.sleep(0.3)
             # Avoid colliding with another active Bot after a hash collision.
             used = {r.display for r in self._runs.values()}
             for _ in range(80):
@@ -109,7 +125,11 @@ class DisplayManager:
             work.mkdir(parents=True, exist_ok=True)
             token = secrets.token_urlsafe(24)
             token_file = work / "tokens"
-            token_file.write_text(f"{token}:localhost:{vnc}\n", encoding="utf-8")
+            # websockify's TokenFile parser splits on r":\s" (colon + whitespace):
+            # "token:localhost:5981" is a syntax error there and the token is
+            # never registered, so every VNC connect was closed -> black
+            # takeover screen. Format must be "token: host:port".
+            token_file.write_text(f"{token}: localhost:{vnc}\n", encoding="utf-8")
             os.chmod(token_file, 0o600)
             env = dict(os.environ)
             env["DISPLAY"] = f":{display}"

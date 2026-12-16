@@ -16,6 +16,7 @@ import * as hiddenScreen from './hiddenScreen';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
+import * as Clipboard from 'expo-clipboard';
 import { C } from './theme';
 import { Icon, Dot, Chip, SectionHead, Card, StatTile, Btn, EmptyState, ExecutionCard, ApprovalBar } from './uikit';
 import { uiSplit, uiBlock } from './widgets';
@@ -1972,9 +1973,40 @@ export function ScreenView({ bot, onClose, onHandback }) {
   const hostType = async (text, enter) => {
     try { await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text, enter: !!enter, bot_id: id }) }); } catch (e) { /* ignore */ }
   };
+  // Screenshot-stream takeover: the published per-Bot VNC port rejects
+  // WebSocket upgrades at the instabox publisher (502), leaving a black
+  // screen. Poll the Bot page screenshot instead and map taps to clicks on
+  // the same persistent page via /screen/input. ~1 update/sec.
+  const [shotNonce, setShotNonce] = useState(0);
+  const [shotBox, setShotBox] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const t = setInterval(() => setShotNonce(Date.now()), 900);
+    return () => clearInterval(t);
+  }, []);
+  const screenTap = async (e) => {
+    const { width: w, height: h } = shotBox;
+    if (!w || !h) return;
+    const scale = Math.min(w / 1280, h / 800);
+    if (!(scale > 0)) return;
+    const x = Math.max(0, Math.min(1279, Math.round((e.nativeEvent.locationX - (w - 1280 * scale) / 2) / scale)));
+    const y = Math.max(0, Math.min(799, Math.round((e.nativeEvent.locationY - (h - 800 * scale) / 2) / scale)));
+    await post({ type: 'click', x, y });
+    setShotNonce(Date.now());
+  };
+  const pasteFromPhone = async () => {
+    // VNC-canvas paste is unreliable on mobile WebViews and the remote X
+    // clipboard starts empty, so paste explicitly: phone clipboard -> the
+    // same server-side typing path as the Type bar.
+    try {
+      const clip = await Clipboard.getStringAsync().catch(() => '');
+      if (!String(clip || '').trim()) { Alert.alert('Clipboard is empty', 'Copy text on your phone first, then tap Paste.'); return; }
+      await hostType(String(clip).slice(0, 4000), false);
+    } catch (e) { Alert.alert('Paste failed', String(e.message || e)); }
+  };
+  const ins = useSafeAreaInsets();
   return (
     <View style={W.screen}>
-      <View style={W.screenBar}>
+      <View style={[W.screenBar, { paddingTop: 8 + (ins?.top || 0) }]}>
         <Pressable onPress={onClose} style={W.pillBtn}><Text style={W.pillBtnT}>‹ Back</Text></Pressable>
         <Pressable onPress={() => post({ type: 'reload' })} style={W.pillBtn}><Text style={W.pillBtnT}>⟳</Text></Pressable>
         <TextInput
@@ -1989,15 +2021,13 @@ export function ScreenView({ bot, onClose, onHandback }) {
         />
         <Pressable onPress={() => post({ type: 'navigate', url })} style={W.pillBtn}><Text style={W.pillBtnT}>Go</Text></Pressable>
       </View>
-      <View style={W.screenWrap}>
-        {desktopUrl ? (
-          <WebView source={{ uri: desktopUrl }} style={{ width: '100%', flex: 1, backgroundColor: '#0b1020' }} javaScriptEnabled domStorageEnabled />
-        ) : (
-          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20 }}>
-            <Text style={W.mutedC}>{desktopErr || 'Opening the live desktop…'}</Text>
-          </View>
-        )}
+      <View style={W.screenWrap} onLayout={(e) => setShotBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}>
+        <Pressable style={{ flex: 1, alignSelf: 'stretch', backgroundColor: '#000' }} onPress={screenTap} accessibilityLabel="Bot browser page. Tap to click at that point.">
+          <Image source={{ uri: imgUrl('/api/bots/' + id + '/screen.jpg?t=' + shotNonce) }} style={{ width: '100%', height: '100%', backgroundColor: '#000' }} resizeMode="contain" />
+        </Pressable>
+        {!!desktopErr && <Text style={[W.mutedC, { position: 'absolute', bottom: 8, alignSelf: 'center' }]}>{desktopErr}</Text>}
       </View>
+      <Text style={[W.mutedC, { paddingHorizontal: 14, paddingTop: 4 }]}>Touch the page to tap it · use Type/Paste below for the keyboard</Text>
       <View style={W.screenBar}>
         <TextInput
           style={W.pillInput}
@@ -2009,6 +2039,7 @@ export function ScreenView({ bot, onClose, onHandback }) {
           autoCorrect={false}
         />
         <Pressable onPress={() => { hostType(typeText, false); setTypeText(''); }} style={W.pillBtn}><Text style={W.pillBtnT}>Type</Text></Pressable>
+        <Pressable onPress={pasteFromPhone} style={W.pillBtn} accessibilityLabel="Paste phone clipboard into the desktop"><Text style={W.pillBtnT}>Paste</Text></Pressable>
         <Pressable onPress={() => hostType('', true)} style={W.pillBtn}><Text style={W.pillBtnT}>⏎</Text></Pressable>
       </View>
       <Pressable onPress={async () => {

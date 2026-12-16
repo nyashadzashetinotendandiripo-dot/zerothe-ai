@@ -500,6 +500,34 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [browserOpen, setBrowserOpen] = useState(false);           // full-screen browser view visible
   const [controlling, setControlling] = useState(false);           // user is driving (takeover started)
   const [browserDesktopUrl, setBrowserDesktopUrl] = useState('');  // real InstaBox noVNC stream
+  // Screenshot-stream takeover (default): the published per-Bot VNC port
+  // cannot carry WebSocket upgrades through the instabox publisher (502),
+  // so the live view polls the Bot's own page screenshot and taps map to
+  // Playwright mouse clicks on the same persistent page. The VNC WebView
+  // remains available via the "Live stream" toggle when the port allows it.
+  const [shotNonce, setShotNonce] = useState(0);
+  const [shotBox, setShotBox] = useState({ w: 0, h: 0 });
+  const [useVncStream, setUseVncStream] = useState(false);
+  useEffect(() => {
+    if (!browserOpen || useVncStream) return undefined;
+    const t = setInterval(() => setShotNonce(Date.now()), 900);
+    return () => clearInterval(t);
+  }, [browserOpen, useVncStream]);
+  const browserTap = async (e) => {
+    const { width: w, height: h } = shotBox;
+    if (!w || !h || !activeBotId) return;
+    const loc = e.nativeEvent.locationX != null ? e.nativeEvent : null;
+    const px = loc ? e.nativeEvent.locationX : 0;
+    const py = loc ? e.nativeEvent.locationY : 0;
+    const scale = Math.min(w / 1280, h / 800);
+    if (!(scale > 0)) return;
+    const x = Math.max(0, Math.min(1279, Math.round((px - (w - 1280 * scale) / 2) / scale)));
+    const y = Math.max(0, Math.min(799, Math.round((py - (h - 800 * scale) / 2) / scale)));
+    try {
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'click', x, y }) });
+      setShotNonce(Date.now());
+    } catch (err) { setBrowserErr(String(err.message || err)); }
+  };
   const [browserErr, setBrowserErr] = useState('');
   const [browserText, setBrowserText] = useState('');
   const [browserTextBusy, setBrowserTextBusy] = useState(false);
@@ -605,8 +633,18 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     atBottom.current = bottom <= 40;
   }, []);
 
+  const applySigRef = useRef('');
   const apply = useCallback((d, quiet) => {
     const rows = asList(d && d.items);
+    // Poll-signature guard (perf): the idle poll fires every 15 s (1.5 s while
+    // busy) and used to setItems/setApps with fresh arrays every time, forcing
+    // a full FlatList re-render even when nothing changed -- taps felt sticky.
+    // Skip the state writes entirely when the server payload is unchanged.
+    const sig = rows.map((i) => keyOf(i) + ':' + asText(i.status) + ':' + asText(i.text || i.summary).length).join('|')
+      + '#' + asList(d && d.approvals).map((a) => a.id).join(',')
+      + '#' + asList(d && d.running).map((r) => r.turn_id + ':' + r.status + ':' + r.steps).join(',');
+    if (quiet && sig && sig === applySigRef.current) return;
+    applySigRef.current = sig;
     setItems((prev) => {
       if (!quiet) return rows;
       // Merge by row identity instead of only appending: a streaming answer and
@@ -619,9 +657,12 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       const keep = prev.filter((i) => !i.pending && !seen.has(keyOf(i)));
       return [...merged, ...keep];
     });
-    setApps(asList(d && d.approvals));
+    setApps((prev) => {
+      const nextApps = asList(d && d.approvals);
+      return prev.length === nextApps.length && prev.every((a, i) => a.id === nextApps[i].id) ? prev : nextApps;
+    });
     const running = !!(d && d.running && d.running.length);
-    if (!running) setStreams({});
+    if (!running) setStreams((prev) => (Object.keys(prev).length ? {} : prev));
     const next = running ? 'running' : ((asList(d && d.approvals).length) ? 'waiting_approval' : null);
     const nextBusy = next ? { status: next } : null;
     busyRef.current = nextBusy;
@@ -654,6 +695,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setItems([]);
     setApps([]);
     setStreams({});
+    applySigRef.current = '';
       busyRef.current = null;
     setBusy(null);
     setExecOpen(false);
@@ -1228,7 +1270,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setBrowserOpen(false);
     try { await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'handback' }) }); } catch (e) { /* best effort */ }
     setControlling(false); setBrowserErr(''); setBrowserText('');
-    setBrowserDesktopUrl('');
+    setBrowserDesktopUrl(''); setUseVncStream(false);
     // Handback keeps the browser session alive: the Bot resumes on the same
     // tab with its logins intact. Closing happens only from Computer settings.
   };
@@ -1243,6 +1285,20 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     try {
       await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text: value, enter: !!submit, bot_id: activeBotId }) });
       setBrowserText('');
+    } catch (e) { setBrowserErr(String(e.message || e)); }
+    finally { setBrowserTextBusy(false); }
+  };
+  // Paste is unreliable through a VNC canvas on mobile WebViews (the remote
+  // X clipboard is empty), so paste explicitly: read the PHONE clipboard and
+  // type it into the focused remote field via the same xdotool path the
+  // keyboard bar uses. This is the user explicitly providing text to paste.
+  const browserPaste = async () => {
+    if (browserTextBusy) return;
+    setBrowserTextBusy(true);
+    try {
+      const clip = await Clipboard.getStringAsync().catch(() => '');
+      if (!String(clip || '').trim()) { setBrowserErr('Phone clipboard is empty — copy text first, then tap Paste.'); return; }
+      await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text: String(clip).slice(0, 4000), enter: false, bot_id: activeBotId }) });
     } catch (e) { setBrowserErr(String(e.message || e)); }
     finally { setBrowserTextBusy(false); }
   };
@@ -1545,8 +1601,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const replyStable = useCallback((r) => sendRef.current(r), []);
   const streamAwareItem = useMemo(() => renderStreamAware(renderItem, replyStable), [renderItem, replyStable]);
 
-  const streamRows = Object.entries(streams).filter(([, t]) => t);
-  const acts = items.filter((i) => i.type === 'tool');
+  const streamRows = useMemo(() => Object.entries(streams).filter(([, t]) => t), [streams]);
+  const acts = useMemo(() => items.filter((i) => i.type === 'tool'), [items]);
+  // Stable FlatList data identity: a fresh array on every render (e.g. every
+  // composer keystroke) made the list re-render its cells while typing.
+  const listData = useMemo(
+    () => [...disp, ...streamRows.map(([sid, t]) => ({ id: 's' + sid, stream: t }))],
+    [disp, streamRows],
+  );
   const shotItems = acts.filter((i) => (i.images || []).length);
   const lastShot = shotItems.length ? String(shotItems[shotItems.length - 1].images.slice(-1)[0]) : null;
   const { base, token } = conf();
@@ -1658,7 +1720,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
           <FlatList
             ref={listRef}
             style={{ flex: 1 }}
-            data={[...disp, ...streamRows.map(([sid, t]) => ({ id: 's' + sid, stream: t }))]}
+            data={listData}
             keyExtractor={keyOf}
             renderItem={streamAwareItem}
             contentContainerStyle={st.list}
@@ -2030,7 +2092,11 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
         </View>
       )}
       {browserOpen && (
-        <View style={st.fullScr} onStartShouldSetResponder={() => true}>
+        // NOTE: no onStartShouldSetResponder here -- claiming the responder on
+        // the container stole every touch from the WebView/VNC canvas, so
+        // tapping page targets/scrolling felt dead and only the buttons below
+        // worked. The WebView must receive touches directly.
+        <View style={st.fullScr}>
           <View style={[st.fullBar, { paddingTop: (ins?.top || 0) + 8 }]}>
             <Text style={st.fullT}>{controlling ? 'Browser Â· you are driving' : 'Browser Â· follow along'}</Text>
             <View style={{ flex: 1 }} />
@@ -2063,8 +2129,14 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             </Pressable>
             <Pressable onPress={stopBrowserScreen} hitSlop={8}><Text style={st.fullX}>Close</Text></Pressable>
           </View>
-          <View style={{ flex: 1, backgroundColor: '#000' }}>
-            {browserDesktopUrl ? <WebView
+          <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 4, backgroundColor: '#000' }}>
+            <Text style={{ color: '#9fb4d8', fontSize: 11.5, flex: 1 }}>{useVncStream ? 'Live desktop stream (VNC)' : 'Touch the page to tap · updates ~1×/s'}</Text>
+            <Pressable onPress={() => setUseVncStream((v) => !v)} hitSlop={8} style={[st.fullBtn, { backgroundColor: '#1c2942', borderColor: '#33507e' }]}>
+              <Text style={[st.fullBtnT, { color: '#cfe1ff' }]}>{useVncStream ? 'Screenshot view' : 'Live stream'}</Text>
+            </Pressable>
+          </View>
+          <View style={{ flex: 1, backgroundColor: '#000' }} onLayout={(e) => setShotBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}>
+            {useVncStream ? (browserDesktopUrl ? <WebView
               source={{ uri: browserDesktopUrl }}
               style={{ flex: 1, backgroundColor: '#000' }}
               javaScriptEnabled
@@ -2081,13 +2153,25 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             /> : <View style={st.fullErr}>
               <ActivityIndicator color={MUTED} />
               <Text style={st.fullErrT}>{browserErr || 'Connecting to the Bot computer…'}</Text>
-            </View>}
+            </View>) : (
+              <Pressable style={{ flex: 1 }} onPress={browserTap} accessibilityLabel="Bot browser page. Tap to click at that point.">
+                <Image
+                  source={{ uri: API_BASE + '/api/bots/' + encodeURIComponent(activeBotId) + '/screen.jpg?token=' + encodeURIComponent(conf().token || '') + '&t=' + shotNonce }}
+                  style={{ width: '100%', height: '100%', backgroundColor: '#000' }}
+                  resizeMode="contain"
+                />
+                {!!browserErr && <Text style={[st.fullErrT, { position: 'absolute', bottom: 8, alignSelf: 'center', color: '#ffb4b4' }]}>{browserErr}</Text>}
+              </Pressable>
+            )}
           </View>
           <View style={[st.typeBar, { paddingBottom: 8 + (ins?.bottom || 0) }]}>
             <View style={st.typeKeys}>
-              {[['Backspace','Backspace'], ['Tab','Tab'], ['Enter','Enter']].map(([label, key]) => (
+              {[['Backspace','Backspace'], ['Tab','Tab'], ['Enter','Enter'], ['Ctrl+V','ctrl+v']].map(([label, key]) => (
                 <Pressable key={key} onPress={() => browserKey(key)} style={st.typeKey}><Text style={st.typeKeyT}>{label}</Text></Pressable>
               ))}
+              <Pressable onPress={browserPaste} disabled={browserTextBusy} style={[st.typeKey, { backgroundColor: ACCENT }]} accessibilityLabel="Paste phone clipboard into the browser">
+                <Text style={[st.typeKeyT, { color: '#fff' }]}>Paste</Text>
+              </Pressable>
             </View>
             <View style={st.typeRow}>
               <TextInput

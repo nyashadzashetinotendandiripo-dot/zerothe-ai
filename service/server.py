@@ -2434,22 +2434,25 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         runtime = eng.computer.browser.displays.runtime(eng.computer.browser.display_key_for(bot_id, user))
         run_state = "stopped"
         if runtime:
+            # Ports are ground truth (a restarted service holds no Popen
+            # handles for desktop processes orphaned from the previous
+            # incarnation, yet they may still be serving fine).
+            listeners = {}
+            for name, port in (("desktop", runtime.web_port), ("vnc", runtime.vnc_port)):
+                sock = socket.socket(); sock.settimeout(0.4)
+                try:
+                    sock.connect(("127.0.0.1", int(port))); listeners[name] = True
+                except OSError:
+                    listeners[name] = False
+                finally:
+                    sock.close()
             alive = all(p.poll() is None for p in runtime.processes)
-            if not alive:
+            if all(listeners.values()):
+                run_state = "ready"
+            elif not alive:
                 run_state = "unreachable"
             else:
-                # Verify actual services, not just their process handles. A
-                # hung VNC/websockify process must not be presented as ready.
-                listeners = {}
-                for name, port in (("desktop", runtime.web_port), ("vnc", runtime.vnc_port)):
-                    sock = socket.socket(); sock.settimeout(0.4)
-                    try:
-                        sock.connect(("127.0.0.1", int(port))); listeners[name] = True
-                    except OSError:
-                        listeners[name] = False
-                    finally:
-                        sock.close()
-                run_state = "ready" if all(listeners.values()) else "reconnecting"
+                run_state = "reconnecting"
         browser_state = (eng.computer.browser.status().get(bot_id) or {})
         if run_state == "ready" and browser_state and browser_state.get("open") is False and browser_state.get("computer", {}).get("state") == "ready":
             run_state = "reconnecting"
