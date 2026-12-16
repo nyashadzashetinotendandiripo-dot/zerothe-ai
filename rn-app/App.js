@@ -430,8 +430,11 @@ function ZbRoot() {
   };
 
   const newBot = async (name, job, emoji) => {
-    try { await api('/api/bots', { method: 'POST', body: JSON.stringify({ name, job, emoji }) }); await refresh(); }
-    catch (e) { /* ignore */ }
+    // Never swallow creation failures: the modal used to close and the user
+    // believed the Bot existed while nothing was created (e.g. Free-plan
+    // 3-Bot limit returns 403 -- QA-verified in emulator).
+    try { await api('/api/bots', { method: 'POST', body: JSON.stringify({ name, job, emoji }) }); await refresh(); return true; }
+    catch (e) { Alert.alert('Could not create that Bot', String(e.message || e)); return false; }
   };
 
   // Hiring a template gives the Bot its job, instructions and the connectors it
@@ -908,7 +911,7 @@ function ZbRoot() {
       {!!newBotOpen && (
         <NewBotModal
           templates={templates}
-          onDone={(nm, j, em) => { setNewBotOpen(false); nm && newBot(nm, j, em); }}
+          onDone={async (nm, j, em) => { if (!nm) { setNewBotOpen(false); return; } const ok = await newBot(nm, j, em); if (ok) setNewBotOpen(false); }}
           onHire={(tid, nm) => { setNewBotOpen(false); hireBot(tid, nm); }}
         />
       )}
