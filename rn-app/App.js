@@ -1025,7 +1025,7 @@ function Login({ onDone }) {
     : (!!mail.trim() && !!pass);
   return (
     <View style={lg.screen}>
-      <ScrollView contentContainerStyle={lg.wrap} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={lg.wrap} showsVerticalScrollIndicator={false}>
         <View style={lg.card}>
           <View style={lg.blobField} pointerEvents="none">
             <View style={[lg.bf, lg.bfGreen]} />
@@ -1089,7 +1089,7 @@ function NewBotModal({ onDone, onHire, templates }) {
       <View style={m.modal}>
         <Text style={l.h2}>New Bot</Text>
         <Text style={l.lbl}>Start from</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 2, paddingRight: 8 }}>
+        <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 2, paddingRight: 8 }}>
           <Pressable onPress={() => setTpl(null)} style={[m.chip, !tpl && m.chipOn]}>
             <Text style={{ fontSize: 15 }}>✏️</Text>
             <Text style={[m.chipT, !tpl && m.chipTOn]}>Blank</Text>
@@ -1103,7 +1103,7 @@ function NewBotModal({ onDone, onHire, templates }) {
         </ScrollView>
 
         {picked ? (
-          <ScrollView style={{ maxHeight: 240 }} nestedScrollEnabled>
+          <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 240 }} nestedScrollEnabled>
             <Text style={l.lbl}>Name (optional)</Text>
             <TextInput style={l.inl} value={name} onChangeText={setName} placeholder={picked.name} placeholderTextColor={C.muted} />
             <Text style={[l.cap, { marginTop: 8 }]}>{picked.blurb || picked.job}</Text>
@@ -1643,7 +1643,7 @@ function DiagModal({ onClose }) {
             <Text style={{ color: C.text, fontSize: 17, fontWeight: '800', flex: 1 }}>Diagnostics</Text>
             <Pressable onPress={onClose} hitSlop={8}><Text style={{ color: C.muted, fontSize: 14, fontWeight: '700' }}>Close</Text></Pressable>
           </View>
-          <ScrollView style={{ maxHeight: 460 }}>
+          <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 460 }}>
             <Text style={l.lbl}>This phone</Text>
             <Text style={[l.cap, { marginTop: 2 }]}>Version {APP_VERSION} (code {APP_CODE})</Text>
             <Text style={l.cap}>Bundle {OTA_ID ? String(OTA_ID).slice(0, 12) : 'built-in'}{OTA_CREATED ? ' · ' + OTA_CREATED : ''}</Text>

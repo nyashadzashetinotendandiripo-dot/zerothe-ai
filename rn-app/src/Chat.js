@@ -285,7 +285,7 @@ function ImageMarkupEditor({ image, onClose, onSave }) {
           <TextInput value={noteText} onChangeText={setNoteText} placeholder={`Comment for point ${comments.length + 1}`} placeholderTextColor="#6B7280" style={{ flex: 1, backgroundColor: '#fff', borderWidth: 1, borderColor: '#E5E9F2', borderRadius: 12, paddingHorizontal: 12, color: '#0F172A' }} />
           <Pressable onPress={addComment} style={{ backgroundColor: '#EAF0FE', borderRadius: 12, justifyContent: 'center', paddingHorizontal: 14 }}><Text style={{ color: '#2563EB', fontWeight: '800' }}>Add point</Text></Pressable>
         </View>
-        <ScrollView style={{ maxHeight: 130 }}>
+        <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 130 }}>
           {comments.map((c, i) => <View key={i} style={{ flexDirection: 'row', gap: 8, marginVertical: 3, alignItems: 'center' }}><Text style={{ color: '#2563EB', fontWeight: '900' }}>{i + 1}.</Text><Text style={{ color: '#0F172A', flex: 1, fontSize: 12 }}>{c.text}</Text><Pressable onPress={() => setComments((prev) => prev.filter((_x, j) => j !== i))}><Text style={{ color: '#E5484D' }}>Remove</Text></Pressable></View>)}
         </ScrollView>
         <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
@@ -1798,7 +1798,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
           </View>
           {execOpen && (
             <View style={{ backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 14, padding: 10, marginTop: 6 }}>
-              <ScrollView style={{ maxHeight: 150 }} nestedScrollEnabled>
+              <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 150 }} nestedScrollEnabled>
                 {steps.map((s, i) => (
                   <View key={String(s.label) + i} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 3 }}>
                     <Text style={{ color: s.state === 'error' ? ST_BAD : (s.state === 'done' ? ST_OK : ST_WORK), fontSize: 12, fontWeight: '900', width: 16, textAlign: 'center' }}>{s.state === 'done' ? '✓' : (s.state === 'error' ? '!' : '●')}</Text>
@@ -2014,7 +2014,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               <Text style={st.sheetBtnT}>ï¼‹ New chat</Text>
             </Pressable>
             <TextInput style={st.histIn} value={histQ} onChangeText={setHistQ} placeholder="Search chats" placeholderTextColor={MUTED} autoCorrect={false} />
-            <ScrollView style={{ maxHeight: 320 }} nestedScrollEnabled>
+            <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 320 }} nestedScrollEnabled>
               {(threads || []).filter((t) => !histQ.trim() || String(t.title || '').toLowerCase().includes(histQ.trim().toLowerCase())).map((t) => (
                 <Pressable key={t.id} onPress={() => { onSwitch(t.id); setHistOpen(false); }} style={[st.histRow, t.id === thread.id && { backgroundColor: PANEL }]}>
                   <Text style={{ fontSize: 15 }}>{t.main ? 'Home' : 'Chat'}</Text>
@@ -2337,7 +2337,7 @@ function FilePreviewBody({ f }) {
       );
     }
     return (
-      <ScrollView style={st.fpTextWrap} contentContainerStyle={st.fpTextPad} showsVerticalScrollIndicator>
+      <ScrollView keyboardShouldPersistTaps="handled" style={st.fpTextWrap} contentContainerStyle={st.fpTextPad} showsVerticalScrollIndicator>
         <Text selectable style={st.fpText}>{text || '(no text extracted)'}</Text>
       </ScrollView>
     );

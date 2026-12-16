@@ -336,7 +336,7 @@ export function TabSheet({ open, tab, inboxBadge, onGo, onClose, initial, tabs, 
         <Pressable style={W.scrim} onPress={onClose} />
         <View style={[W.sheet, { paddingBottom: 6 + (ins.bottom || 0) }]}>
           <View style={W.grip} collapsable={false} />
-          <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: '82%' }}>
+          <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} style={{ maxHeight: '82%' }}>
             {sections.map(([heading, keys]) => <View key={heading}>
               <Text style={{ color: C.muted, fontSize: 11, fontWeight: '800', letterSpacing: .5, paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4 }}>{heading.toUpperCase()}</Text>
               {keys.map((k) => {
@@ -384,7 +384,7 @@ export function WorkHub({ onMenu, onGo }) {
   ];
   return <View style={{ flex: 1, backgroundColor: C.bg }}>
     <WebTopBar title="Work" onMenu={onMenu} />
-    <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 32 }}>
+    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 32 }}>
       <Text style={{ color: C.text, fontSize: 23, fontWeight: '900', marginBottom: 4 }}>Your work, in one place</Text>
       <Text style={{ color: C.muted, fontSize: 13, marginBottom: 16 }}>Goals, tasks, schedules, and approvals.</Text>
       {items.map(([key, title, subtitle, icon]) => <Pressable key={key} onPress={() => onGo(key)} style={({ pressed }) => [W.card, { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, marginBottom: 9, opacity: pressed ? .82 : 1 }]}>
@@ -630,7 +630,7 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
     <View style={W.screen}>
       <WebTopBar title="Home" showBack onBack={onBack} conn={conn} showSearch onSearch={onSearch}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 + (ins.bottom || 0) }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 + (ins.bottom || 0) }} showsVerticalScrollIndicator={false}>
         {/* Hero greeting */}
         <Card style={{
           marginHorizontal: 14, marginTop: 14, padding: 0, backgroundColor: C.primary,
@@ -699,7 +699,7 @@ export function HomeView({ bots, busy, apps, onOpen, onOpenThread, conn, account
               <Text style={{ color: C.text, fontSize: 15, fontWeight: '800' }}>Active agents</Text>
               <Text style={{ color: C.muted, fontSize: 11 }}>{workingBots.length} online</Text>
             </View>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 2, gap: 14, paddingBottom: 4 }}>
+            <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 2, gap: 14, paddingBottom: 4 }}>
               {(bots || []).filter((b) => !b.archived).slice(0, 5).map((b) => {
                 const s = stateOf(busy, b.id);
                 const dotColor = s.key === 'work' ? C.ok : s.key === 'wait' ? C.warn : C.idle;
@@ -944,7 +944,7 @@ export function InboxView({ bots, apps: appsProp, decide, onScreen, onGoView, on
           </Pressable>
         ))}
       </View>
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         {tab === 'pend' ? (
           pend === null ? <Text style={W.mutedC}>Loading…</Text> : !pend.length ? (
             <Text style={W.mutedC}>Nothing waiting — all clear.</Text>
@@ -1088,7 +1088,7 @@ export function TimelineView({ bots, busy, conn, account, onAvatar, onScreen }) 
     <View style={W.screen}>
       <WebTopBar title="Tasks" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           <Text style={[W.section, { marginBottom: 8 }]}>Select a Bot</Text>
           <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
@@ -1192,7 +1192,7 @@ export function SwarmView({ bots, busy, conn, account, onAvatar, onScreen }) {
     <View style={W.screen}>
       <WebTopBar title="Swarm Ops" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14, alignItems: 'center' }}>
             <TextInput style={[W.rowInput, { flex: 1 }]} value={newName} onChangeText={setNewName} placeholder="New swarm name" placeholderTextColor={C.muted} />
@@ -1348,7 +1348,7 @@ export function WorkflowView({ bots, conn, account, onAvatar }) {
     <View style={W.screen}>
       <WebTopBar title="Workflow Builder" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14, alignItems: 'center' }}>
             <TextInput style={[W.rowInput, { flex: 1 }]} value={newName} onChangeText={setNewName} placeholder="New workflow name" placeholderTextColor={C.muted} />
@@ -1495,7 +1495,7 @@ export function AnalyticsView({ bots, conn, account, onAvatar }) {
     <View style={W.screen}>
       <WebTopBar title="Analytics" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           <Text style={[W.section, { marginBottom: 8 }]}>System Overview</Text>
           <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
@@ -1638,13 +1638,13 @@ export function WebhookView({ conn, account, onAvatar }) {
       <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingTop: 10 }}>
         {['outbound', 'triggers'].map((v) => <Pressable key={v} onPress={() => setMode(v)} style={[W.tlChip, mode === v && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, mode === v && { color: C.onSolid }]}>{v === 'outbound' ? 'Outgoing webhooks' : 'Event triggers'}</Text></Pressable>)}
       </View>
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           {mode === 'triggers' ? <>
             <View style={[W.museCard, { padding: 13, gap: 8, marginBottom: 14 }]}>
               <Text style={W.tlWho}>Start a bot from an external event</Text>
               <Text style={W.museSub}>Create a private webhook URL. A POST with JSON starts a new bot task. Treat its URL like a password.</Text>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7 }}>
+              <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7 }}>
                 {bots.map((b) => <Pressable key={b.id} onPress={() => setTriggerBot(b.id)} style={[W.tlChip, triggerBot === b.id && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, triggerBot === b.id && { color: C.onSolid }]}>{b.name}</Text></Pressable>)}
               </ScrollView>
               {!bots.length && <Text style={W.mutedC}>Create a bot before adding a trigger.</Text>}
@@ -1790,7 +1790,7 @@ export function MemoryView({ bots, conn, account, onAvatar, onOpenThread }) {
             <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}><TextInput value={recallQuery} onChangeText={setRecallQuery} onSubmitEditing={recall} placeholder="Search past conversations…" placeholderTextColor={C.muted} style={[W.input, { flex: 1 }]} /><Pressable onPress={recall} style={[W.tlChip, { backgroundColor: C.solid }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>Search</Text></Pressable></View>
             {recallResults === null ? <Text style={W.mutedC}>Search agent conversations and messages. Results are limited to your agents.</Text> : !recallResults.length ? <Text style={W.mutedC}>No matching conversation history.</Text> : recallResults.map((r) => <Pressable key={r.type + r.id} onPress={() => r.thread_id && onOpenThread && onOpenThread(r.thread_id, r.title, r.bot_id)} style={[W.museCard, { padding: 12, marginBottom: 8 }]}><Text style={W.tlWho}>{r.bot_name || 'Agent'} · {r.type}</Text><Text style={[W.museSub, { marginTop: 3 }]} numberOfLines={4}>{r.snippet || r.title}</Text><Text style={[W.museSub, { color: C.primary, marginTop: 5 }]}>{r.thread_id ? 'Open conversation →' : 'Conversation summary'}</Text></Pressable>)}
           </> : <>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 14 }} contentContainerStyle={{ flexDirection: 'row', gap: 8 }}>
+          <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 14 }} contentContainerStyle={{ flexDirection: 'row', gap: 8 }}>
             <Pressable onPress={() => setBotId(null)} style={W.tlChip}>
               <Text style={W.tlChipT}>Select Bot</Text>
             </Pressable>
@@ -1821,7 +1821,7 @@ export function MemoryView({ bots, conn, account, onAvatar, onOpenThread }) {
                 onChangeText={setQ}
                 style={[W.input, { marginBottom: 10 }]}
               />
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexDirection: 'row', gap: 7, marginBottom: 9 }}>
+              <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexDirection: 'row', gap: 7, marginBottom: 9 }}>
                 {['all', 'facts', 'preferences', 'context', 'files'].map((k) => <Pressable key={k} onPress={() => setKindFilter(k)} style={[W.tlChip, kindFilter === k && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, kindFilter === k && { color: C.primary }]}>{k[0].toUpperCase() + k.slice(1)}</Text></Pressable>)}
               </ScrollView>
               {!shownMem.length ? <Text style={W.mutedC}>{loading ? 'Searching…' : 'No matching memories yet.'}</Text> : (
@@ -1879,7 +1879,7 @@ export function ComputerView({ bots, busy, conn, account, onAvatar, onScreen }) 
   return (
     <View style={W.screen}>
       <WebTopBar title="Computer" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 14, paddingTop: 10 }}>
           <Pressable onPress={recover} style={W.pillBtn}><Text style={W.pillBtnT}>Recover browser</Text></Pressable>
           <Pressable onPress={reset} style={[W.pillBtn, { backgroundColor: C.badSoft }]}>
@@ -2124,7 +2124,7 @@ export function SkillsView({ bots, conn, account, onAvatar, onOpenThread }) {
     return (
       <View style={W.screen}>
         <WebTopBar title={sel.name} showBack onBack={() => setSel(null)} conn={conn} account={account} onAvatar={onAvatar} />
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 10 }} showsVerticalScrollIndicator={false}>
+        <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 10 }} showsVerticalScrollIndicator={false}>
           <TextInput
             style={[W.input, { fontFamily: 'monospace', minHeight: 320, textAlignVertical: 'top' }]}
             value={sel.raw}
@@ -2346,7 +2346,7 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
   };
   if (page) return <View style={W.screen}>
     <WebTopBar title="Edit Page" showBack onBack={() => setPage(null)} conn={conn} account={account} onAvatar={onAvatar} />
-    <ScrollView contentContainerStyle={{ padding: 14, gap: 10 }}>
+    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 14, gap: 10 }}>
       <TextInput style={W.input} value={page.title || ''} onChangeText={(title) => setPage({ ...page, title })} placeholder="Page title" placeholderTextColor={C.muted} />
       {!!editors.length && !pagePreview ? <Text style={W.gSub}>Also editing now: {editors.join(', ')}</Text> : null}
       {pagePreview
@@ -2368,7 +2368,7 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
         <View style={[W.card, { maxHeight: '75%', padding: 16 }]}>
           <Text style={[W.gName, { marginBottom: 4 }]}>Page access</Text>
           <Text style={[W.gSub, { marginBottom: 12 }]}>Choose which Bot can use this Page. All Bots means it is shared across this account.</Text>
-          <ScrollView>
+          <ScrollView keyboardShouldPersistTaps="handled">
             <Pressable onPress={() => setPageAudience('')} style={[W.museCard, { padding: 12, marginBottom: 7 }]}><Text style={W.gName}>All Bots</Text></Pressable>
             {(bots || []).map((bot) => <Pressable key={bot.id} onPress={() => setPageAudience(bot.id)} style={[W.museCard, { padding: 12, marginBottom: 7 }]}><Text style={W.gName}>{bot.name}</Text></Pressable>)}
           </ScrollView>
@@ -2381,13 +2381,13 @@ export function LibraryView({ bots, conn, account, onAvatar, onOpenFile }) {
   return <View style={W.screen}>
     <WebTopBar title="Library" showBack conn={conn} showSearch={false} showNew={false} account={account} onAvatar={onAvatar} />
     <View style={{ flexDirection: 'row', gap: 7, padding: 12, alignItems: 'center' }}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, alignItems: 'center' }}>
+      <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, alignItems: 'center' }}>
         <Pressable onPress={() => setBotId('')} style={[W.pillBtn, !botId && { backgroundColor: C.primary }]}><Text style={[W.pillBtnT, !botId && { color: C.onSolid }]}>All Bots</Text></Pressable>
         {(bots || []).map((b) => <Pressable key={b.id} onPress={() => setBotId(b.id)} style={[W.pillBtn, botId === b.id && { backgroundColor: C.primary }]}><Text style={[W.pillBtnT, botId === b.id && { color: C.onSolid }]}>{b.name}</Text></Pressable>)}
       </ScrollView>
       <Pressable onPress={createPage} style={W.pillBtn}><Text style={W.pillBtnT}>＋ Page</Text></Pressable>
     </View>
-    <ScrollView contentContainerStyle={{ paddingHorizontal: 14, paddingBottom: 28 }}>
+    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingHorizontal: 14, paddingBottom: 28 }}>
       {data === null && <Text style={W.mutedC}>Loading Library…</Text>}
       {[['pinned', 'Pinned'], ['today', 'Today'], ['this_week', 'This week'], ['older', 'Older']].map(([key, title]) => {
         const items = groups[key] || [];
@@ -2462,8 +2462,8 @@ export function UsageView({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Usage" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 16, paddingBottom: 10 }}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+        <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 16, paddingBottom: 10 }}>
           {[7, 30, 90, 365].map((n) => <Pressable key={n} onPress={() => setDaysRange(n)} style={[W.tlChip, daysRange === n && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, daysRange === n && { color: C.onSolid }]}>{n === 365 ? '1Y' : n + 'D'}</Text></Pressable>)}
         </ScrollView>
         {!!loadErr && <View style={{ paddingHorizontal: 16, paddingBottom: 8, flexDirection: 'row', alignItems: 'center', gap: 10 }}><Text style={{ color: C.bad, flex: 1 }}>{loadErr}</Text><Pressable onPress={() => load(daysRange)} style={W.tlChip}><Text style={W.tlChipT}>Retry</Text></Pressable></View>}
@@ -2760,7 +2760,7 @@ export function SearchPalette({ onClose, onOpenBot, onOpenThread, onGoView }) {
             />
             <Pressable onPress={onClose} hitSlop={6}><Text style={{ color: C.muted, fontSize: 14, fontWeight: '700' }}>✕</Text></Pressable>
           </View>
-          <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: '100%' }} contentContainerStyle={{ paddingBottom: 12 }}>
+          <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} style={{ maxHeight: '100%' }} contentContainerStyle={{ paddingBottom: 12 }}>
             {!q.trim() ? <Text style={W.mutedC}>Type to search everything.</Text> : res === null ? (
               <View style={{ padding: 16 }}><ActivityIndicator /></View>
             ) : (
@@ -2813,7 +2813,7 @@ export function PlanScreen({ me: meProp, onUpgrade }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Plan & billing" showBack conn={false} account={meProp.email} onAvatar={() => {}} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={{ color: C.muted, fontSize: 12, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 10 }}>Current plan</Text>
           <View style={[W.card, { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, marginBottom: 16, borderLeftWidth: 4, borderColor: C.ok }]}>
@@ -2879,7 +2879,7 @@ export function AdminStatsScreen({ stats, onRefresh, onOpenEngineering }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Admin · stats" showBack conn={false} account="admin" onAvatar={() => {}} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           {loading ? <View style={{ padding: 20 }}><ActivityIndicator /></View> : (
             <>
@@ -2949,7 +2949,7 @@ export function AdminEngineeringScreen({ onOpenBot }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Admin · engineering" showBack conn={false} account="admin" onAvatar={() => {}} />
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 32, gap: 12 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 32, gap: 12 }} showsVerticalScrollIndicator={false}>
         <View style={[W.card, { padding: 16, gap: 8 }]}>
           <Text style={{ color: C.text, fontSize: 18, fontWeight: '900' }}>Fix ZerotheBot with an engineering agent</Text>
           <Text style={W.gSub}>The Admin Engineer works in a private copy of the source. It can inspect files, make edits, run a short list of isolated checks, and show you the diff in chat.</Text>
@@ -3024,7 +3024,7 @@ export function AdminUsersScreen({ users: usersProp, onSetPlan, onSetAdmin, onOp
   return (
     <View style={W.screen}>
       <WebTopBar title="Admin · users" showBack conn={false} account="admin" onAvatar={() => {}} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10, paddingBottom: 8, borderBottomWidth: 1, borderColor: C.line }}>
             <View style={{ flex: 1, minWidth: 0 }}><Text style={W.tileCap}>Account</Text></View>
@@ -3092,7 +3092,7 @@ export function AdminUserDetailScreen({ user: userProp, onSetPlan, onSetAdmin })
   return (
     <View style={W.screen}>
       <WebTopBar title={"Admin · " + (d ? d.email : 'user') + " account"} showBack conn={false} account="admin" onAvatar={() => {}} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           {!d ? <View style={{ padding: 20 }}><ActivityIndicator /></View> : (
             <>
@@ -3184,7 +3184,7 @@ export function AdminSettingsScreen({ settings: settingsProp, onRefresh }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Admin · settings" showBack conn={false} account="admin" onAvatar={() => {}} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <View style={[W.card, { padding: 14, marginBottom: 10 }]}>
             <Text style={{ color: C.text, fontWeight: '700', fontSize: 13 }}>{d.api_base || '—'}</Text>
@@ -3243,7 +3243,7 @@ export function ApprovalCenterView({ conn, account, onAvatar, onOpenThread }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Approvals" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           {loading ? <View style={{ padding: 20 }}><ActivityIndicator /></View> :
             items.length === 0 ? (
@@ -3323,7 +3323,7 @@ export function MuseProfileView({ conn, account, onAvatar, onGoView }) {
           <Pressable style={W.museActionBtn}><Icon name="info" size={17} color={C.text} /><Text style={W.museActionT}>ID</Text></Pressable>
         </View>
       </View>
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 2 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 2 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <Text style={W.museSection}>Needs review</Text>
@@ -4034,7 +4034,7 @@ export function ConnectorsView({ conn, account, onAvatar, returnBot = '', return
           <Text style={{ color: connectorTab === tab ? C.primary : C.muted, fontSize: 13, fontWeight: '800' }}>{tab === 'apps' ? 'Apps' : tab === 'plugins' ? 'Plugins' : 'MCPs'}</Text>
         </Pressable>)}
       </View>
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           {connectorTab === 'apps' ? <DeviceBridge onMsg={(message) => Alert.alert('Device Bridge', String(message || ''))} /> : null}
           <View style={[W.card, { padding: 12, marginBottom: 14 }]}>
@@ -4130,7 +4130,7 @@ export function ConnectorsView({ conn, account, onAvatar, returnBot = '', return
               <View style={{ marginTop: 18 }}>
                 <Text style={[W.museSection, { marginBottom: 3 }]}>Verified Plugins · {directoryItems.length.toLocaleString()}</Text>
                 <Text style={{ color: C.muted, fontSize: 11, marginBottom: 9 }}>{liveSummary('plugins', liveStatuses) ? liveSummary('plugins', liveStatuses) + '. ' : ''}Skill-pack plugins import their published workflows; MCP-backed plugins connect to a verified publisher endpoint. Listings without a verified integration remain references.</Text>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
+                <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
                   {directoryCategories.map((category) => <Pressable key={category} onPress={() => { setDirectoryCategory(category); setDirectoryLimit(36); }} style={{ backgroundColor: directoryCategory === category ? C.primary : C.panel2, borderRadius: 999, paddingHorizontal: 11, paddingVertical: 7, marginRight: 6 }}><Text style={{ color: directoryCategory === category ? '#fff' : C.text, fontWeight: '700', fontSize: 10.5 }}>{category}</Text></Pressable>)}
                 </ScrollView>
                 {visibleDirectory.map((entry) => directoryCard(entry, 'plugins'))}
@@ -4186,7 +4186,7 @@ export function ConnectorsView({ conn, account, onAvatar, returnBot = '', return
               <View style={{ marginTop: 18 }}>
                 <Text style={[W.museSection, { marginBottom: 3 }]}>Verified MCPs · {directoryItems.length.toLocaleString()}</Text>
                 <Text style={{ color: C.muted, fontSize: 11, marginBottom: 9 }}>{liveSummary('mcp', liveStatuses) ? liveSummary('mcp', liveStatuses) + '. ' : ''}Listings with a verified endpoint can connect. OAuth servers open sign-in; token servers accept a securely stored credential. Other listings need a verified endpoint or adapter before they can be used.</Text>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
+                <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
                   {directoryCategories.map((category) => <Pressable key={category} onPress={() => { setDirectoryCategory(category); setDirectoryLimit(36); }} style={{ backgroundColor: directoryCategory === category ? C.primary : C.panel2, borderRadius: 999, paddingHorizontal: 11, paddingVertical: 7, marginRight: 6 }}><Text style={{ color: directoryCategory === category ? '#fff' : C.text, fontWeight: '700', fontSize: 10.5 }}>{category}</Text></Pressable>)}
                 </ScrollView>
                 {visibleDirectory.map((entry) => directoryCard(entry, 'mcp'))}
@@ -4317,7 +4317,7 @@ export function IdeasView({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Ideas" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Setup ideas</Text>
           {ideas.map((idea, i) => (
@@ -4384,7 +4384,7 @@ export function GoalsView({ conn, account, onAvatar, onOpenThread }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Goals" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           {!form ? (
             <Pressable onPress={() => setForm({ bot_id: (bots[0] || {}).id || '', title: '', target: '', cadence: 360 })}
@@ -4401,7 +4401,7 @@ export function GoalsView({ conn, account, onAvatar, onOpenThread }) {
             <View style={[W.museCard, { padding: 14, gap: 8 }]}>
               <Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>{form.id ? 'Edit goal' : 'New goal'}</Text>
               <View style={{ flexDirection: 'row', gap: 8 }}>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
+                <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
                   {bots.map((b) => (
                     <Pressable key={b.id} onPress={() => setForm((f) => ({ ...f, bot_id: b.id }))}
                       style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, marginRight: 6, backgroundColor: form.bot_id === b.id ? C.solid : C.panel2 }}>
@@ -4436,7 +4436,7 @@ export function GoalsView({ conn, account, onAvatar, onOpenThread }) {
           {Array.isArray(goals) && <View style={[W.museCard, { padding: 13, marginTop: 10, marginBottom: 12, backgroundColor: C.primarySoft }]}><Text style={{ color: C.text, fontSize: 15, fontWeight: '800' }}>{goals.filter((g) => g.status === 'active').length} active goals</Text><Text style={[W.museSub, { marginTop: 3 }]}>{goals.filter((g) => ['done', 'completed'].includes(g.status)).length} completed · {goals.filter((g) => g.status === 'paused').length} paused</Text></View>}
           <Text style={W.museSection}>Scheduled follow-ups</Text>
           {!followups.length ? <Text style={[W.museSub,{marginBottom:10}]}>No follow-ups are scheduled for your agents.</Text> : followups.map((f) => <View key={f.id} style={[W.museCard,{padding:11,marginBottom:7,flexDirection:'row',alignItems:'center',gap:9}]}><View style={{flex:1}}><Text style={{color:C.text,fontWeight:'800'}}>{f.note || 'Agent follow-up'}</Text><Text style={W.museSub}>{(bots.find((b)=>b.id===f.bot_id)||{}).name || 'Agent'} · due {f.due_at ? new Date(Number(f.due_at)*1000).toLocaleString() : 'time unavailable'}</Text></View>{f.thread_id && onOpenThread ? <Pressable onPress={()=>onOpenThread(f.thread_id,'Follow-up',f.bot_id)} style={W.tlChip}><Text style={W.tlChipT}>Open</Text></Pressable> : null}<Pressable onPress={()=>act(f.id,()=>api('/api/followups/'+encodeURIComponent(f.id),{method:'DELETE'}))} style={W.tlChip}><Text style={[W.tlChipT,{color:C.bad}]}>Cancel</Text></Pressable></View>)}
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingVertical: 8 }}>
+          <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingVertical: 8 }}>
             {['active', 'completed', 'paused', 'failed', 'all'].map((f) => <Pressable key={f} onPress={() => setGoalFilter(f)} style={[W.tlChip, goalFilter === f && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, goalFilter === f && { color: C.onSolid }]}>{f[0].toUpperCase() + f.slice(1)}</Text></Pressable>)}
           </ScrollView>
           <Text style={W.museSection}>Your goals</Text>
@@ -4539,7 +4539,7 @@ export function SpacesView({ conn, account, onAvatar, onOpenThread }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Spaces" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.gSub}>Save an interactive app from a Bot chat to keep it handy. Space controls send requests back to that Bot, where action approvals still apply.</Text>
           {error ? <Text style={{ color: C.bad, fontSize: 12, marginTop: 10 }}>{error}</Text> : null}
@@ -4591,7 +4591,7 @@ export function FinanceView({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Spending" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <View style={[W.financeCard, { flexDirection: 'row', gap: 12 }]}>
             <View style={{ flex: 1 }}>
@@ -4659,7 +4659,7 @@ export function EmailConfigScreen({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Email (IMAP)" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Connect your email</Text>
           <Text style={W.gSub} marginBottom={12}>ZerotheBot reads your inbox and proposes actions — like filling out forms or sending follow-ups — so you only approve what gets sent.</Text>
@@ -4740,7 +4740,7 @@ export function SearchScreen({ conn, account, onAvatar, onOpenBot, onOpenThread,
   return (
     <View style={W.screen}>
       <WebTopBar title="Search" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <View style={[W.museCard, { flexDirection: 'row', gap: 8, marginBottom: 14, padding: 12 }]}>
             <TextInput style={{ flex: 1, color: C.text, fontSize: 14 }} placeholder="Search agents, chats, files, goals…" value={query} onChangeText={setQuery} onSubmitEditing={doSearch} returnKeyType="search" />
@@ -4748,7 +4748,7 @@ export function SearchScreen({ conn, account, onAvatar, onOpenBot, onOpenThread,
               <Text style={{ color: '#fff', fontWeight: '800' }}>Search</Text>
             </Pressable>
           </View>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 12 }}>
+          <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 12 }}>
             {['all', 'agents', 'conversations', 'messages', 'files', 'skills', 'goals', 'tasks', 'activity', 'memory', 'web'].map((k) => <Pressable key={k} onPress={() => { setKind(k); setSearched(false); }} style={[W.tlChip, kind === k && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, kind === k && { color: C.primary }]}>{k[0].toUpperCase() + k.slice(1)}</Text></Pressable>)}
           </ScrollView>
           {loading && <View style={{ padding: 20 }}><ActivityIndicator /></View>}
@@ -4815,7 +4815,7 @@ export function ImageUnderstandScreen({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Image Understanding" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Upload Image</Text>
           <View style={[W.museCard, { alignItems: 'center', padding: 20, marginBottom: 12 }]}>
@@ -4870,7 +4870,7 @@ export function ImageGenerateScreen({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Image Generation" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Generate Image</Text>
           <TextInput style={[W.input, { marginBottom: 10 }]} value={prompt} onChangeText={setPrompt} placeholder="A futuristic city with flying cars…" />
@@ -4918,7 +4918,7 @@ export function CodeExecuteScreen({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Code Sandbox" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Python Code</Text>
           <Text style={W.gSub} marginBottom={8}>Runs in a temporary InstaBox Linux VM for up to 30 seconds. Its own filesystem and network are available; do not include secrets.</Text>
@@ -4974,11 +4974,11 @@ export function AgentCollaborateScreen({ conn, account, onAvatar, onOpenThread }
   return (
     <View style={W.screen}>
       <WebTopBar title="Multi-Agent" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Agent Collaboration</Text>
           <Text style={W.gSub} marginBottom={12}>Pick two or three Bots: the first plans, the next executes, the last reviews — each in its own chat.</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, marginBottom: 10 }}>
+          <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, marginBottom: 10 }}>
             {bots.map((b) => (
               <Pressable key={b.id} onPress={() => toggle(b.id)}
                 style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, marginRight: 6, backgroundColor: picked.includes(b.id) ? C.solid : C.panel2 }}>
@@ -5101,7 +5101,7 @@ export function AndroidBoxScreen({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Android Box" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>InstaBox Android Boxes</Text>
           <Text style={W.gSub} marginBottom={12}>Bots drive Android on InstaBox machines (Redroid, no emulator), not on your phone. No AccessibilityService needed.</Text>
@@ -5301,7 +5301,7 @@ export function SmartControlView({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Smart Control" showBack conn={conn} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30, paddingTop: 10 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16 }}>
           <Text style={W.museSection}>Smart Android Control</Text>
           <Text style={W.gSub} marginBottom={12}>
@@ -5641,12 +5641,12 @@ export function AuditLogView({ conn, account, onAvatar, bots = [] }) {
     <View style={W.screen}>
       <WebTopBar title="Audit Logs" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}><TextInput value={q} onChangeText={setQ} placeholder="Search actions, details, files…" placeholderTextColor={C.muted} style={[W.input, { flex: 1 }]} /><Pressable onPress={load} style={[W.tlChip, { backgroundColor: C.solid }]}><Text style={[W.tlChipT, { color: C.onSolid }]}>{loading ? '…' : 'Refresh'}</Text></Pressable></View>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingVertical: 10 }}>{['all', 'approvals', 'tools', 'files', 'handoffs', 'system'].map((c) => <Pressable key={c} onPress={() => setCategory(c)} style={[W.tlChip, category === c && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, category === c && { color: C.primary }]}>{c[0].toUpperCase() + c.slice(1)}</Text></Pressable>)}</ScrollView>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 8 }}>{['all', '1', '7', '30'].map((d) => <Pressable key={d} onPress={() => setDateFilter(d)} style={[W.tlChip, dateFilter === d && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, dateFilter === d && { color: C.primary }]}>{d === 'all' ? 'Any time' : d + ' days'}</Text></Pressable>)}</ScrollView>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 6 }}>{[['all', 'All agents'], ...(bots || []).filter((b) => !b.archived).map((b) => [String(b.id), b.name])].map(([id, name]) => <Pressable key={id} onPress={() => setAgentFilter(id)} style={[W.tlChip, agentFilter === id && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, agentFilter === id && { color: C.primary }]}>{name}</Text></Pressable>)}</ScrollView>
+          <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingVertical: 10 }}>{['all', 'approvals', 'tools', 'files', 'handoffs', 'system'].map((c) => <Pressable key={c} onPress={() => setCategory(c)} style={[W.tlChip, category === c && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, category === c && { color: C.primary }]}>{c[0].toUpperCase() + c.slice(1)}</Text></Pressable>)}</ScrollView>
+          <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 8 }}>{['all', '1', '7', '30'].map((d) => <Pressable key={d} onPress={() => setDateFilter(d)} style={[W.tlChip, dateFilter === d && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, dateFilter === d && { color: C.primary }]}>{d === 'all' ? 'Any time' : d + ' days'}</Text></Pressable>)}</ScrollView>
+          <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 7, paddingBottom: 6 }}>{[['all', 'All agents'], ...(bots || []).filter((b) => !b.archived).map((b) => [String(b.id), b.name])].map(([id, name]) => <Pressable key={id} onPress={() => setAgentFilter(id)} style={[W.tlChip, agentFilter === id && { backgroundColor: C.primarySoft }]}><Text style={[W.tlChipT, agentFilter === id && { color: C.primary }]}>{name}</Text></Pressable>)}</ScrollView>
           {!!err && <Text style={{ color: C.bad, fontSize: 12, marginBottom: 8 }}>{err}</Text>}
           <Text style={[W.section, { marginBottom: 8, marginTop: 14 }]}>Audit Trail</Text>
           {!visible.length ? <Text style={W.mutedC}>{q || category !== 'all' ? 'No matching audit entries.' : 'No audit entries yet.'}</Text> : (
@@ -5703,7 +5703,7 @@ export function ControlCentreView({ conn, account, onAvatar, bots = [], busy = {
   ];
   return <View style={W.screen}>
     <WebTopBar title="Control Centre" showBack conn={conn} showSearch showNew={false} account={account} onAvatar={onAvatar} />
-    <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
+    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
       <View style={[W.museCard, { flexDirection: 'row', alignItems: 'center', padding: 14, gap: 10, marginBottom: 12 }]}><View style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: err ? C.bad : C.ok }} /><View style={{ flex: 1 }}><Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>{err ? 'Platform status partially unavailable' : 'Live platform health'}</Text><Text style={W.museSub}>{err || (conn ? 'Live connection active' : 'Service API responding')}</Text></View><Pressable onPress={load} style={W.tlChip}><Text style={W.tlChipT}>Refresh</Text></Pressable></View>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>{tiles.map(([label, value, color]) => <View key={label} style={[W.museCard, { width: '48%', minHeight: 82, padding: 12 }]}><Text style={[W.museSub, { color }]}>{label}</Text><Text style={{ color: C.text, fontWeight: '900', fontSize: 20, marginTop: 5 }} numberOfLines={1}>{value}</Text></View>)}</View>
       <Text style={W.museSection}>Active processes</Text>
@@ -5749,7 +5749,7 @@ export function NotificationsView({ conn, account, onAvatar, onOpenThread }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Notifications" showBack conn={conn} showSearch showNew={false} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 14 }}>
           {['all', 'unread', 'approval', 'completed', 'failed', 'handoff', 'reminder', 'system'].map((f) => <Pressable key={f} onPress={() => setFilter(f)} style={[W.tlChip, filter === f && { backgroundColor: C.solid }]}><Text style={[W.tlChipT, filter === f && { color: C.onSolid }]}>{f === 'all' ? 'All' : f === 'unread' ? 'Unread' : f[0].toUpperCase() + f.slice(1)}</Text></Pressable>)}
           <View style={{ flex: 1 }} />
@@ -5810,7 +5810,7 @@ export function ProvidersView({ conn, account, onAvatar }) {
   return (
     <View style={W.screen}>
       <WebTopBar title="Models & Providers" showBack conn={conn} showSearch showNew={false} account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 36 }} showsVerticalScrollIndicator={false}>
         <View style={[W.museCard, { padding: 14, marginBottom: 14, backgroundColor: C.primarySoft }]}><Text style={{ color: C.text, fontWeight: '800', fontSize: 14 }}>Provider connections</Text><Text style={[W.museSub, { marginTop: 4 }]}>Set the default provider, endpoint and model; save credentials securely; configure fallback keys; and test the saved connection. Stored keys are never displayed.</Text></View>
         <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 9, marginBottom: 12 }}><Pressable onPress={addCustomProvider} style={[W.pillBtn, { backgroundColor: C.solid }]}><Text style={{ color: C.onSolid, fontWeight: '800' }}>＋ Add custom provider</Text></Pressable><Text style={[W.museSub, { flex: 1, minWidth: 170 }]}>OpenAI-compatible APIs and Anthropic-compatible endpoints are supported.</Text></View>
         {!!error && <Text style={{ color: C.bad, marginBottom: 10 }}>{error}</Text>}
@@ -5864,7 +5864,7 @@ export function AccountSecurityView({ conn, account, onAvatar, onGoView, onSignO
   };
   return <View style={W.screen}>
     <WebTopBar title="Account & Security" showBack conn={conn} account={account} onAvatar={onAvatar} />
-    <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 36 }}>
+    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, paddingBottom: 36 }}>
       {!!error && <Text style={{ color: C.bad, marginBottom: 10 }}>{error}</Text>}
       <View style={[W.museCard,{padding:15,marginBottom:12}]}><Text style={{color:C.text,fontSize:17,fontWeight:'900'}}>{profile && (profile.name || profile.email) || account || 'Account'}</Text><Text style={[W.museSub,{marginTop:3}]}>{profile && profile.email || account || 'Signed in account'}</Text><View style={{flexDirection:'row',gap:8,marginTop:10}}><Text style={[W.tlChipT,{color:C.primary,backgroundColor:C.primarySoft,padding:6,borderRadius:9}]}>{profile && profile.plan ? String(profile.plan).toUpperCase() : 'Plan information unavailable'}</Text>{profile && profile.is_admin ? <Text style={[W.tlChipT,{color:C.ok,backgroundColor:C.okSoft,padding:6,borderRadius:9}]}>Administrator</Text> : null}</View></View>
       <Text style={W.museSection}>Sessions</Text>
@@ -5908,7 +5908,7 @@ export function ApiKeysView({ conn, account, onAvatar }) {
     <View style={W.screen}>
       <WebTopBar title="API Keys" showBack conn={conn} showSearch showNew={false}
         account={account} onAvatar={onAvatar} />
-      <ScrollView contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 30 }} showsVerticalScrollIndicator={false}>
         <View style={{ paddingHorizontal: 16, paddingTop: 10 }}>
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10, alignItems: 'center' }}>
             <TextInput style={[W.rowInput, { flex: 1 }]} value={keyName} onChangeText={setKeyName} placeholder="Key name, e.g. My Script" placeholderTextColor={C.muted} />
