@@ -249,18 +249,18 @@ class EgressTunnelService : Service() {
         val mask = ByteArray(4)
         random.nextBytes(mask)
         synchronized(writeLock) {
-            out.write((0x80 or opcode).toByte())
+            out.write(0x80 or opcode)
             val len = payload.size
             when {
-                len < 126 -> out.write((0x80 or len).toByte())
+                len < 126 -> out.write(0x80 or len)
                 len <= 0xFFFF -> {
-                    out.write((0x80 or 126).toByte())
-                    out.write((len shr 8).toByte())
-                    out.write(len.toByte())
+                    out.write(0x80 or 126)
+                    out.write(len shr 8)
+                    out.write(len)
                 }
                 else -> {
-                    out.write((0x80 or 127).toByte())
-                    for (shift in 56 downTo 0 step 8) out.write(((len.toLong() shr shift) and 0xFF).toByte())
+                    out.write(0x80 or 127)
+                    for (shift in 56 downTo 0 step 8) out.write(((len.toLong() shr shift) and 0xFF).toInt())
                 }
             }
             out.write(mask)
