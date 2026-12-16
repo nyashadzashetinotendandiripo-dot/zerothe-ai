@@ -24,9 +24,63 @@ def _pick(d: dict, *keys: str, default: str = "") -> str:
     return default
 
 
-def _raw(query: str, max_results: int) -> list[dict[str, Any]]:
-    from ddgs import DDGS
+def _raw_html(query: str, max_results: int) -> list[dict[str, Any]]:
+    """Dependency-free fallback: DuckDuckGo's HTML endpoint via httpx.
 
+    The VM service install missed the ddgs package (it was only in
+    requirements.txt, not requirements-service.txt), which made web_search
+    fail with ModuleNotFoundError and forced every search into the slow
+    browser path (QA-verified). This parser needs only stdlib + httpx.
+    """
+    import httpx
+    from html.parser import HTMLParser
+    from urllib.parse import parse_qs, unquote, urlparse as _up
+
+    class _P(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.results: list[dict[str, Any]] = []
+            self._cur = None
+            self._field = None
+
+        def handle_starttag(self, tag, attrs):
+            a = {k: (v or "") for k, v in attrs}
+            cls = a.get("class", "")
+            if tag == "a" and "result__a" in cls:
+                href = a.get("href", "")
+                m = parse_qs(_up(href).query).get("uddg", [""])[0]
+                self._cur = {"title": "", "url": unquote(m) or href, "body": ""}
+                self._field = "title"
+            elif tag == "a" and "result__snippet" in cls and self._cur is not None:
+                self._field = "body"
+
+        def handle_data(self, data):
+            if self._cur is not None and self._field:
+                self._cur[self._field] = (self._cur[self._field] + data).strip()
+
+        def handle_endtag(self, tag):
+            if tag == "a" and self._cur is not None and self._field == "title":
+                if self._cur.get("url"):
+                    self.results.append(self._cur)
+                self._cur = None
+                self._field = None
+            elif tag == "a":
+                self._field = None
+
+    resp = httpx.get("https://html.duckduckgo.com/html/",
+                      params={"q": query}, timeout=20,
+                      headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ZerotheBot search/1.0"})
+    resp.raise_for_status()
+    parser = _P()
+    parser.feed(resp.text)
+    return parser.results[:max_results]
+
+
+def _raw(query: str, max_results: int) -> list[dict[str, Any]]:
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return _raw_html(query, max_results)
     with DDGS() as ddgs:
         return list(ddgs.text(query, max_results=max_results))
 

@@ -27,5 +27,8 @@ pillow>=10.0
 pytesseract>=0.3.13
 # In-app document previews: PDF pages as PNG for the phone app and web UI
 pypdfium2>=4.30
+# Web search tool (free DuckDuckGo client; search.py also falls back to the
+# dependency-free HTML endpoint when this is absent)
+ddgs>=9.0
 # Bot hot-wallet USDT payments (BSC/TRON signing; keys stay in encrypted vault)
 eth-account>=0.13

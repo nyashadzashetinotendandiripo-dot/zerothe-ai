@@ -1174,7 +1174,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     add("memory_save", "Save something worth remembering across sessions: the user's stable preferences, role context, their writing voice, edge cases, or facts (for THIS bot). "
         "One short, specific sentence each. Do not save secrets or one-off details.",
-        {"kind": s("preference | role | voice | edge_case | fact | work_summary"), "text": s("What to remember"),
+        {"kind": s("preference | role | voice | edge_case | fact | work_summary | site_playbook"), "text": s("What to remember"),
          "verify_before_use": b("True for facts that change (prices, statuses, who owns what) so you re-check the source before relying on them")}, ["kind", "text"],
         memory_save, label=lambda a: f"Remember: {short(a.get('text', ''), 60)}")
 
@@ -1733,6 +1733,13 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
     def b_goto(ctx: ToolContext, a: dict) -> ToolResult:
         scr = scr_of(ctx)
         st = br.call(scr.goto, a["url"], timeout=70)
+        # Loading discipline: let the page actually finish (network idle +
+        # dwell) before observe() snapshots it, instead of acting on a
+        # spinner/skeleton mid-render.
+        try:
+            br.call(scr.wait_settled, timeout=25)
+        except Exception:
+            pass
         return observe(ctx, scr, st, f"Opened {a['url']}.")
 
     add("browser_goto", "Open a URL in this Bot's account-scoped browser tab. Returns a screenshot (or an element list if your model cannot see images).", {"url": s("URL")}, ["url"],
@@ -1954,7 +1961,10 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     def b_click(ctx: ToolContext, a: dict) -> ToolResult:
         scr = scr_of(ctx)
-        st = br.call(scr.click, element=a.get("element"), x=a.get("x"), y=a.get("y"), double=bool(a.get("double")), right=bool(a.get("right")), timeout=40)
+        # Human-paced by default: mouse move with steps, hover dwell, varied
+        # press duration (the LinkedIn layer's human_click, now the default
+        # path for ALL browser clicks, with double/right passed through).
+        st = br.call(scr.human_click, element=a.get("element"), x=a.get("x"), y=a.get("y"), double=bool(a.get("double")), right=bool(a.get("right")), timeout=40)
         return observe(ctx, scr, st, "Clicked." + (" The page navigated." if st.get("navigated") else ""))
 
     def r_click(ctx: ToolContext, a: dict) -> Risk | None:
@@ -1965,7 +1975,14 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
     def classify_target(info: dict, verb: str) -> Risk | None:
         if not info.get("found"):
             return None
-        text = f"{info.get('text', '')} {info.get('href', '')}".strip()
+        # Match purchase/send wording against the VISIBLE text and the link
+        # PATH only -- never the query string. Booking.com search URLs carry
+        # ?checkin=...&checkout=...&order=price, which false-positived a
+        # plain "open this listing" click into a never-auto purchase approval
+        # (QA-verified live). Query params are logistics, not intent.
+        from urllib.parse import urlparse as _urlparse
+        _href_path = _urlparse(str(info.get("href") or "")).path or ""
+        text = f"{info.get('text', '')} {_href_path}".strip()
         host = host_of(info.get("pageUrl", ""))
         base = {"target": info.get("text"), "page": info.get("pageUrl"), "pattern": f"{host}|{(info.get('text') or '').lower()[:40]}"}
         if PURCHASE_RE.search(text):
@@ -1984,8 +2001,22 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     def b_type(ctx: ToolContext, a: dict) -> ToolResult:
         scr = scr_of(ctx)
-        st = br.call(scr.type_text, a["text"], element=a.get("element"), clear=bool(a.get("clear", True)), submit=bool(a.get("submit")), timeout=40)
-        return observe(ctx, scr, st, f"Typed {len(a['text'])} characters.")
+        # Typed, never paste-filled: human_type clicks the field, dwells to
+        # "read", then types word-by-word with human rhythm (same secret-
+        # field blocks as type_text apply inside human_type). Long texts get
+        # a longer tool timeout. The field readback is reported back so a
+        # typo/truncation is visible instead of narrated success.
+        wait_s = 120 if len(str(a.get("text") or "")) > 600 else 40
+        st = br.call(scr.human_type, a["text"], element=a.get("element"), clear=bool(a.get("clear", True)), timeout=wait_s)
+        if a.get("submit"):
+            br.call(scr.press, "Enter", timeout=15)
+        headline = f"Typed {len(a['text'])} characters."
+        landed = str(st.get("field_value") or "")
+        if landed:
+            headline += f" Field now reads: {landed[:120]!r}"
+            if landed.strip()[:60] != str(a["text"]).strip()[:60] and not a.get("submit"):
+                headline += " NOTE: field content differs from what was typed — re-read the field before continuing."
+        return observe(ctx, scr, st, headline)
 
     def r_type(ctx: ToolContext, a: dict) -> Risk | None:
         if not a.get("submit"):
@@ -2027,7 +2058,14 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
 
     def b_scroll(ctx: ToolContext, a: dict) -> ToolResult:
         scr = scr_of(ctx)
-        st = br.call(scr.scroll, a.get("direction", "down"), int(a.get("amount", 600)), timeout=20)
+        amount = int(a.get("amount", 600))
+        # Gradual reading scroll (pauses trigger lazy-loaded content), with
+        # direction applied; falls back to the plain wheel scroll on error.
+        try:
+            dy = -amount if str(a.get("direction", "down")).lower() == "up" else amount
+            st = br.call(scr.human_scroll, dy, 4, timeout=30)
+        except Exception:
+            st = br.call(scr.scroll, a.get("direction", "down"), amount, timeout=20)
         return observe(ctx, scr, st, f"Scrolled {a.get('direction', 'down')}.")
 
     add("browser_scroll", "Scroll the page.", {"direction": s("up | down | left | right"), "amount": i("Pixels, default 600")}, [], b_scroll, screen=True, label=lambda a: f"Scroll {a.get('direction', 'down')}")

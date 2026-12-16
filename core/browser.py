@@ -638,7 +638,8 @@ class Screen:
         await self._settle(0.3)
         return await self.state()
 
-    async def human_click(self, *, element: int | None = None, x: int | None = None, y: int | None = None) -> dict:
+    async def human_click(self, *, element: int | None = None, x: int | None = None, y: int | None = None,
+                          double: bool = False, right: bool = False) -> dict:
         """Click like a person: move the mouse to the target with steps and a
         small aim offset inside the element, hover briefly, then press with a
         short randomized hold. Falls back to plain click when no box exists."""
@@ -665,15 +666,15 @@ class Screen:
                 ty = box["y"] + box["height"] / 2 + jy
                 await page.mouse.move(tx, ty, steps=_random.randint(8, 16))
                 await asyncio.sleep(_random.uniform(0.25, 0.75))
-                await page.mouse.click(tx, ty, delay=_random.randint(60, 170))
+                await page.mouse.click(tx, ty, delay=_random.randint(60, 170), click_count=2 if double else 1, button="right" if right else "left")
             elif element and loc is not None:
                 await loc.hover(timeout=4000)
                 await asyncio.sleep(_random.uniform(0.2, 0.6))
-                await loc.click(timeout=8000, delay=_random.randint(60, 170))
+                await loc.click(timeout=8000, delay=_random.randint(60, 170), click_count=2 if double else 1, button="right" if right else "left")
             elif x is not None and y is not None:
                 await page.mouse.move(x, y, steps=_random.randint(8, 16))
                 await asyncio.sleep(_random.uniform(0.2, 0.6))
-                await page.mouse.click(x, y, delay=_random.randint(60, 170))
+                await page.mouse.click(x, y, delay=_random.randint(60, 170), click_count=2 if double else 1, button="right" if right else "left")
             else:
                 raise BrowserError("Provide element (from browser_snapshot) or x and y.")
         except BrowserError:
@@ -726,6 +727,9 @@ class Screen:
                 await page.keyboard.press("Control+a")
                 await page.keyboard.press("Backspace")
                 await asyncio.sleep(_random.uniform(0.15, 0.35))
+            # Read before typing: a short dwell on the focused field/page,
+            # like a person orienting before they start.
+            await asyncio.sleep(_random.uniform(0.3, 0.8))
             words = str(text).split(" ")
             for wi, word in enumerate(words):
                 if not word and wi:
@@ -754,7 +758,18 @@ class Screen:
             raise BrowserError(f"Typing failed: {str(e).splitlines()[0]}") from e
         self._invalidate_snapshot()
         await self._settle(0.3)
-        return await self.state()
+        st = await self.state()
+        # Read back what actually landed in the field so the caller can catch
+        # typos/truncation instead of narrating success (perception loop).
+        try:
+            readback = await loc.input_value(timeout=2000)
+        except Exception:
+            try:
+                readback = await loc.inner_text(timeout=2000)
+            except Exception:
+                readback = ""
+        st["field_value"] = str(readback or "")[:300]
+        return st
 
     async def fill_credentials(self, username: str, password: str,
                                username_selector: str | None = None, password_selector: str | None = None,
