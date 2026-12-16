@@ -93,11 +93,18 @@ export function humanSize(b) {
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
   return (n / 1048576).toFixed(1) + ' MB';
 }
-// image URL with the per-request ?_token= the instabox port may require
+// image URL with the per-request tokens the instabox port may require.
+// BOTH params are needed: _token= for the instabox-port publisher, and
+// token= because the backend presented() only accepts ?token= (or the
+// zt_token cookie / Bearer header, neither of which RN Image sends).
+// With _token alone the backend saw an unauthenticated request and the
+// screenshot stream 404'd ("No such Bot.") -- black takeover screen
+// (QA-verified on emulator 1.17.82 against the live API).
 export function imgUrl(path) {
   const { base, token } = conf();
   const sep = String(path).includes('?') ? '&' : '?';
-  return base + path + sep + '_token=' + encodeURIComponent(token || '');
+  const t = encodeURIComponent(token || '');
+  return base + path + sep + 'token=' + t + '&_token=' + t;
 }
 function dotColor(s) {
   if (s === 'ok' || s === 'running' || s === 'done') return C.ok;
