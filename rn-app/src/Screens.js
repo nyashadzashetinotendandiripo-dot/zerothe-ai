@@ -463,6 +463,22 @@ export function RoutinesScreen({ onMenu }) {
     setBusy('');
     load();
   };
+  // The backend has DELETE /api/routines/{id} all along, but the app never
+  // called it -- routines could be created/paused in-app yet never deleted
+  // (QA loop pass on 1.17.82: created QALoopRoutine in the UI, no delete
+  // anywhere in list or edit form). Confirm first, then delete + reload.
+  const remove = (r) => {
+    Alert.alert('Delete routine?', '"' + (r.name || 'Routine') + '" will be permanently deleted.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => {
+        setBusy(r.id);
+        try { await api('/api/routines/' + encodeURIComponent(r.id), { method: 'DELETE' }); }
+        catch (e) { Alert.alert('Could not delete routine', String(e.message || e)); }
+        setBusy('');
+        load();
+      } },
+    ]);
+  };
   const create = async () => {
     if (!newRoutine.bot_id || !newRoutine.name.trim() || !newRoutine.prompt.trim()) {
       Alert.alert('Complete routine details', 'Choose a bot and enter a name and task.'); return;
@@ -505,6 +521,7 @@ export function RoutinesScreen({ onMenu }) {
               <Pressable onPress={() => testNow(r)} disabled={busy === 'test:' + r.id} style={s0.btn}><Text style={s0.btnT}>{busy === 'test:' + r.id ? '...' : 'Test'}</Text></Pressable>
               <Pressable onPress={() => viewRuns(r)} style={s0.btn}><Text style={s0.btnT}>History</Text></Pressable>
               <Pressable onPress={() => { setEditingId(r.id); setNewRoutine({ ...emptyRoutine, ...r, source_connectors: Array.isArray(r.source_connectors) ? r.source_connectors : [], dry_run: !!r.dry_run, catch_up: !!r.catch_up }); setCreateOpen(true); }} style={s0.btn}><Text style={s0.btnT}>Edit</Text></Pressable>
+              <Pressable onPress={() => remove(r)} disabled={busy === r.id} style={[s0.btn, { borderColor: C.bad }]}><Text style={[s0.btnT, { color: C.bad }]}>{busy === r.id ? '...' : 'Delete'}</Text></Pressable>
             </View>
           </View>
         )}
