@@ -143,7 +143,7 @@ class EgressTunnelService : Service() {
             else -> 80
         }
         val socket: Socket = if (secure) {
-            val ss = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
+            val ss = SSLSocketFactory.getDefault().createSocket() as SSLSocket
             val params = ss.sslParameters
             params.endpointIdentificationAlgorithm = "HTTPS"
             ss.sslParameters = params
