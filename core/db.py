@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS workflows(
 );
 CREATE TABLE IF NOT EXISTS workflow_runs(
   id TEXT PRIMARY KEY, workflow_id TEXT DEFAULT '', status TEXT DEFAULT 'running', started_at REAL,
-  result TEXT DEFAULT '', trigger_type TEXT DEFAULT 'manual'
+  result TEXT DEFAULT '', trigger_type TEXT DEFAULT 'manual', ended_at REAL
 );
 CREATE TABLE IF NOT EXISTS webhooks(
   id TEXT PRIMARY KEY, owner TEXT DEFAULT '', name TEXT DEFAULT '', url TEXT DEFAULT '', events TEXT DEFAULT '[]',
@@ -471,7 +471,8 @@ MIGRATIONS = [("bots", "daily_token_limit", "INTEGER DEFAULT 0"),
              ("projects", "status", "TEXT DEFAULT ''"),
              ("projects", "created_at", "REAL DEFAULT 0"),
              ("wallet_payments", "direction", "TEXT DEFAULT 'in'"),
-             ("pages", "version", "INTEGER DEFAULT 1")]
+             ("workflow_runs", "ended_at", "REAL"),
+              ("pages", "version", "INTEGER DEFAULT 1")]
 
 
 def new_id(n: int = 12) -> str:
