@@ -2540,13 +2540,17 @@ def build_python(path: Path, manifest: dict) -> Callable[[Conn], list[ToolSpec]]
                 risk = R(t["risk"] if t["risk"] in ("send", "write", "delete", "submit", "purchase", "command") else "write",
                          lambda a, _n=t["name"]: f"{manifest['name']}: {_n} {short(json.dumps(a, default=str), 200)}", lambda a, _n=t["name"]: _n)
 
-            def handler(ctx: ToolContext, args: dict, _fn=fn) -> ToolResult:
+            def handler(ctx: ToolContext, args: dict, _fn=fn, _tool_name=t["name"]) -> ToolResult:
                 if sandbox.should_isolate(manifest):
                     fields = manifest.get("fields") or []
                     config = {f["key"]: c.cfg(f["key"], f.get("default", "")) for f in fields
                               if isinstance(f, dict) and f.get("key")}
                     layers = c.mgr.engine.net.export(ctx.bot["id"] if ctx and ctx.bot else None)
-                    d = sandbox.run_tool(plugin_dir=str(path), tool=t["name"], args=args,
+                    # _tool_name must be bound as a default arg: closing over the
+                    # loop variable t made EVERY isolated tool dispatch to the
+                    # last registered tool (QA: linkwa_payment_link_create ran
+                    # payout_instruct). The sandbox worker dispatches by name.
+                    d = sandbox.run_tool(plugin_dir=str(path), tool=_tool_name, args=args,
                                          bot=(ctx.bot if ctx else {}), thread_id=ctx.thread_id if ctx else "",
                                          turn_id=ctx.turn_id if ctx else "", config=config, net_layers=layers,
                                          workspace=str(c.mgr.engine.computer.workspace),

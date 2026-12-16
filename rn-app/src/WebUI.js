@@ -4429,7 +4429,7 @@ export function GoalsView({ conn, account, onAvatar, onOpenThread }) {
                     <Text style={{ color: C.text, fontSize: 12 }} numberOfLines={3}>{g.progress}</Text>
                   </View>
                 )}
-                <View style={{ flexDirection: 'row', gap: 6, marginTop: 4 }}>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
                   <Pressable onPress={() => setForm({ id: g.id, bot_id: g.bot_id, title: g.title || '', target: g.target || '', cadence: Number(g.cadence_minutes || 360) })} style={[W.pillBtn, { backgroundColor: C.panel2, paddingHorizontal: 12 }]}><Text style={{ color: C.text, fontWeight: '700', fontSize: 12 }}>Edit</Text></Pressable>
                   <Pressable onPress={() => toggleActivity(g)} style={[W.pillBtn, { backgroundColor: C.panel2, paddingHorizontal: 12 }]}><Text style={{ color: C.primary, fontWeight: '700', fontSize: 12 }}>{goalActivity[g.id] ? 'Hide activity' : 'Activity'}</Text></Pressable>
                   {g.status === 'active' && (

@@ -1273,7 +1273,8 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         note = ""
         if r.get("ceiling_items") or r.get("anomaly_pct") or r.get("kill_condition"):
             note = " Limits set: ceiling/tripwire/kill condition will be injected into every run."
-        return ToolResult(f"Routine '{r['name']}' scheduled ({r['cron']}).{note}")
+        state = "scheduled" if r.get("enabled") else "created but DISABLED (paused)"
+        return ToolResult(f"Routine '{r['name']}' {state} ({r['cron']}).{note}")
 
     add("routine_create", "Schedule a recurring unattended job for yourself (cron, 5 fields, local time). Requires approval. "
                           "Always set a ceiling (max items) and a kill condition for unattended work.",
@@ -1281,6 +1282,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
          "skill": s("Optional active skill to follow"),
          "ceiling_items": s("Max items per run, 0 = none (e.g. 50)"),
          "anomaly_pct": s("Stop the run if more than this % of items look unusual, 0 = off"),
+         "enabled": s("true (default) or false to create the routine paused/disabled"),
          "kill_condition": s("Condition that should pause this routine and notify the user")},
         ["name", "cron"], routine_create,
         risk=lambda ctx, a: Risk("schedule", f"Schedule routine '{a.get('name')}' with cron '{a.get('cron')}' for {ctx.bot['name']}",
@@ -1304,6 +1306,39 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
                                     f"last: {r['last_status'] or 'never'}{_lim(r)}" for r in rows) or "No routines.")
 
     add("routine_list", "List your routines.", {}, [], routine_list, read_only=True, label=lambda a: "List routines")
+
+    def _routine_by_ref(ctx: ToolContext, a: dict):
+        ref = str(a.get("routine_id") or a.get("name") or a.get("id") or "").strip()
+        if not ref:
+            return None
+        for r in eng.routines.list(ctx.bot["id"]):
+            if str(r.get("id")) == ref or str(r.get("name") or "").lower() == ref.lower():
+                return r
+        one = eng.routines.get(ref)
+        return one if one and str(one.get("bot_id")) == str(ctx.bot["id"]) else None
+
+    def routine_set_enabled(ctx: ToolContext, a: dict) -> ToolResult:
+        r = _routine_by_ref(ctx, a)
+        if not r:
+            return ToolResult("No such routine for this Bot.", is_error=True)
+        enabled = _routine_enabled_arg(a)
+        eng.routines.update(r["id"], enabled=enabled)
+        return ToolResult(f"Routine '{r['name']}' is now {'enabled' if enabled else 'paused/disabled'}.")
+
+    def routine_delete(ctx: ToolContext, a: dict) -> ToolResult:
+        r = _routine_by_ref(ctx, a)
+        if not r:
+            return ToolResult("No such routine for this Bot.", is_error=True)
+        eng.routines.delete(r["id"])
+        return ToolResult(f"Deleted routine '{r['name']}'.")
+
+    add("routine_set_enabled", "Pause or resume one of this Bot's routines by name or ID.",
+        {"name": s("Routine name or ID"), "enabled": s("true to resume, false to pause")}, ["name"],
+        routine_set_enabled, risk=lambda a: Risk("write", "Change a routine's enabled state"),
+        label=lambda a: f"Routine enabled={a.get('enabled', '')}: {a.get('name', '')}")
+    add("routine_delete", "Delete one of this Bot's routines by name or ID.",
+        {"name": s("Routine name or ID")}, ["name"], routine_delete,
+        risk=lambda a: Risk("delete", "Delete a routine"), label=lambda a: f"Delete routine: {a.get('name', '')}")
 
     # ------------------------------------------------------------------ teamwork
     def bots_list(ctx: ToolContext, a: dict) -> ToolResult:
