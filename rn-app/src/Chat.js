@@ -501,8 +501,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [typeText, setTypeText] = useState('');                    // text posted to the live desktop
   const [typeBusy, setTypeBusy] = useState(false);
   const [zoom, setZoom] = useState(1);                             // live desktop fit scale
-  // Bot-browser takeover uses the persistent VM desktop stream. There is no
-  // screenshot polling surface in the user-facing takeover flow.
+  // Bot-browser takeover: screenshot-stream by default (see below), with the
+  // persistent VM desktop VNC stream behind the "Live stream" toggle.
   const [browserOpen, setBrowserOpen] = useState(false);           // full-screen browser view visible
   const [controlling, setControlling] = useState(false);           // user is driving (takeover started)
   const [browserDesktopUrl, setBrowserDesktopUrl] = useState('');  // real InstaBox noVNC stream
@@ -520,7 +520,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     return () => clearInterval(t);
   }, [browserOpen, useVncStream]);
   const browserTap = async (e) => {
-    const { width: w, height: h } = shotBox;
+    const { w, h } = shotBox;
     if (!w || !h || !activeBotId) return;
     const loc = e.nativeEvent.locationX != null ? e.nativeEvent : null;
     const px = loc ? e.nativeEvent.locationX : 0;

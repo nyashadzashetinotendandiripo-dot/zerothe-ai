@@ -1984,7 +1984,7 @@ export function ScreenView({ bot, onClose, onHandback }) {
     return () => clearInterval(t);
   }, []);
   const screenTap = async (e) => {
-    const { width: w, height: h } = shotBox;
+    const { w, h } = shotBox;
     if (!w || !h) return;
     const scale = Math.min(w / 1280, h / 800);
     if (!(scale > 0)) return;
