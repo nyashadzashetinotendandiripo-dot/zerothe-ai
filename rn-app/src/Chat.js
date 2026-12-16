@@ -680,6 +680,11 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     try {
       const d = await api('/api/threads/' + thread.id, { timeout: 15000 });
       apply(d, !!quiet);
+      // NOTE: loading must clear HERE, on the success path too -- returning
+      // true first made setLoading(false) unreachable from both branches,
+      // leaving the spinner up forever with messages never rendered
+      // (QA-verified on 1.17.81/1.17.82: thread API answers in ~1s).
+      setLoading(false);
       return true;
     } catch (e) {
       // Keep the screen usable even if the first load is slow â€” polling will
