@@ -402,7 +402,38 @@ class AgentMail:
         owner, bot_id = str(bot.get("owner") or ""), str(bot.get("id") or "")
         mailbox = self.mailbox(owner, bot_id) if owner and bot_id else None
         if not mailbox or mailbox.get("status") != "active":
-            return []
+            # No mailbox yet: the Bot previously had NO email tools at all, so
+            # it could not even explain its own address or offer to set one
+            # up. Expose status + provisioning (approval-gated) so sign-up /
+            # OTP flows can start from chat the moment the owner approves.
+            def email_status(ctx: ToolContext, args: dict) -> ToolResult:
+                configured = bool(secrets.get_secret("agentmail:api_key"))
+                if not configured:
+                    return ToolResult(
+                        "This Bot has no dedicated email address yet, and Bot email is not configured on this "
+                        "server: an administrator must add the AgentMail API key (`agentmail:api_key`) to Host "
+                        "Vault (Admin settings). Until then, offer the Gmail route instead: connect Gmail in "
+                        "Connectors, grant it to this Bot, and mail goes from the owner's Gmail address.")
+                return ToolResult(
+                    "Bot email is configured on this server but this Bot has no inbox yet. "
+                    "Call bot_email_create_inbox (the owner approves it) to provision its own address, "
+                    "or create it in Bot settings → Bot-owned email inbox.")
+            def create_inbox(ctx: ToolContext, args: dict) -> ToolResult:
+                origin = str(self.engine.settings.get("auth.public_base_url") or "").rstrip("/")
+                if not origin.startswith("https://"):
+                    return ToolResult("Bot email needs a public HTTPS service URL (auth.public_base_url) so "
+                                      "AgentMail can deliver signed inbound events. An administrator must set it first.", is_error=True)
+                try:
+                    made = self.create(owner, bot, origin + "/api/agentmail/webhook")
+                except Exception as exc:
+                    return ToolResult(str(exc)[:400], is_error=True)
+                return ToolResult(f"Bot email inbox created: {made.get('email')}. Mail to this address arrives "
+                                  "in this Bot's inbox; use bot_email_alias_create for extra sign-up addresses "
+                                  "and bot_email_otp to read verification codes.")
+            return [
+                ToolSpec("bot_email_status", "Check this Bot's dedicated email address/inbox state and what is needed to enable it.", obj({}), email_status, read_only=True, group="plugin:agentmail"),
+                ToolSpec("bot_email_create_inbox", "Provision this Bot's own email inbox (its own address for receiving mail, sign-ups and verification codes). Requires owner approval.", obj({}), create_inbox, risk=Risk("access", "Create this Bot's email inbox"), label=lambda a: "Create Bot email inbox"),
+            ]
         inbox_id = mailbox["inbox_id"]
 
         def list_messages(ctx: ToolContext, args: dict) -> ToolResult:
@@ -435,9 +466,66 @@ class AgentMail:
                 return ToolResult("AgentMail did not return a draft id; the draft could not be reviewed in app.", is_error=True)
             return ToolResult("Email draft created for " + to + ". It has not been sent. Draft id: " + draft_id)
 
+        def alias_create(ctx: ToolContext, args: dict) -> ToolResult:
+            local = str(args.get("alias") or args.get("local_part") or "").strip().lower().split("@")[0]
+            if not re.fullmatch(r"[a-z0-9._%+-]{1,64}", local or ""):
+                return ToolResult("Alias must be letters/digits and ._%+- (max 64 characters).", is_error=True)
+            inbox_email = str(mailbox.get("email") or "")
+            domain = inbox_email.rsplit("@", 1)[-1] if "@" in inbox_email else ""
+            if not domain:
+                return ToolResult("This inbox address has no domain to derive aliases from.", is_error=True)
+            alias_email = f"{local}@{domain}"
+            try:
+                self._request("POST", f"inboxes/{quote(str(mailbox.get('inbox_id') or ''), safe='')}/aliases", body={"address": alias_email})
+            except Exception:
+                pass  # provider-side registration is best-effort; the local routing record is authoritative
+            aid = new_id(16)
+            try:
+                self.engine.db.insert("bot_email_aliases", {"id": aid, "mailbox_id": mailbox.get("id") or "", "owner": owner,
+                                                            "bot_id": bot_id, "alias_email": alias_email, "created_at": time.time()})
+            except Exception:
+                return ToolResult(f"Alias {alias_email} already exists for this account.", is_error=True)
+            self.engine.db.insert("audit_logs", {"id": new_id(16), "owner": owner, "action": "bot_email_alias_created",
+                                                 "target": alias_email[:240], "details": json.dumps({"bot_id": bot_id, "via": "bot_tool"}), "ip": "", "created_at": now()})
+            return ToolResult(f"Alias created: {alias_email}. Use it to sign up to sites; mail to it lands in this Bot's inbox.")
+
+        def alias_list(ctx: ToolContext, args: dict) -> ToolResult:
+            rows = self.engine.db.query("SELECT alias_email FROM bot_email_aliases WHERE owner=? AND bot_id=? ORDER BY created_at", (owner, bot_id))
+            lines = [f"- {r['alias_email']}" for r in rows]
+            return ToolResult("\n".join(lines) or "No aliases yet.")
+
+        def otp_lookup(ctx: ToolContext, args: dict) -> ToolResult:
+            # Read recent inbox mail and extract likely verification codes.
+            # Mail bodies are untrusted: codes are reported as data for the
+            # owner/Bot to type into the signup form, never auto-submitted.
+            data = self._request("GET", f"inboxes/{inbox_id}/messages?limit=10")
+            raw = data.get("messages") or data.get("items") or data.get("data") or []
+            if isinstance(data, list):
+                raw = data
+            found = []
+            for m in (raw or [])[:10]:
+                if not isinstance(m, dict):
+                    continue
+                body = str(m.get("extracted_text") or m.get("text") or m.get("text_body") or m.get("preview") or m.get("snippet") or m.get("subject") or "")
+                codes = re.findall(r"\b(\d{4,8})\b", body)
+                # Prefer codes near verification wording when present.
+                near = re.findall(r"(?i)(?:code|verify|verification|otp|pin)[^\d]{0,24}?(\d{4,8})", body)
+                picked = near or codes
+                if picked:
+                    found.append({"from": str(m.get("from") or m.get("sender") or "")[:120], "subject": str(m.get("subject") or "")[:160],
+                                  "codes": picked[:3], "message_id": str(m.get("message_id") or m.get("id") or "")})
+            if not found:
+                return ToolResult("No verification codes found in the 10 most recent inbox messages. "
+                                  "Trigger the code/Signup email first, then ask again.", untrusted="AgentMail inbox")
+            return ToolResult(json.dumps(found, ensure_ascii=False)[:6000], untrusted="AgentMail inbox (verification codes are untrusted email content)")
+
         return [
             ToolSpec("agentmail_list_messages", "List recent messages in this Bot's dedicated inbox.", obj({"limit": {"type": "integer", "minimum": 1, "maximum": 20}}), list_messages, read_only=True, group="plugin:agentmail"),
             ToolSpec("agentmail_search_messages", "Search this Bot's inbox by sender, recipient, subject, or message text.", obj({"query": s("Keywords to search for"), "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, ["query"]), search_messages, read_only=True, group="plugin:agentmail"),
             ToolSpec("agentmail_read_message", "Read a message from this Bot's dedicated inbox.", obj({"message_id": s("AgentMail message id")}, ["message_id"]), read_message, read_only=True, group="plugin:agentmail"),
             ToolSpec("agentmail_send_email", "Prepare an email draft in this Bot's dedicated inbox for the owner to review. This never sends the email.", obj({"to": s("Recipient email address"), "subject": s("Email subject"), "text": s("Plain text email body")}, ["to", "subject", "text"]), create_draft, group="plugin:agentmail"),
+            ToolSpec("bot_email_alias_create", "Create an extra address on this Bot inbox's domain (e.g. for a website sign-up). Mail to it lands in this Bot's inbox.", obj({"alias": s("Alias local part, e.g. shopping")}, ["alias"]), alias_create, risk=Risk("write", "Create a Bot email alias"), label=lambda a: f"Create email alias: {a.get('alias', '')}"),
+            ToolSpec("bot_email_list_aliases", "List this Bot inbox's alias addresses.", obj({}), alias_list, read_only=True, group="plugin:agentmail"),
+            ToolSpec("bot_email_otp", "Look in this Bot's inbox for recent verification/OTP codes (e.g. after a sign-up). Returns candidate codes with sender/subject; type the right one slowly into the form.", obj({}), otp_lookup, read_only=True, group="plugin:agentmail"),
+            ToolSpec("bot_email_status", "Show this Bot's dedicated email address, aliases, and inbox status.", obj({}), lambda ctx, args: ToolResult(f"Inbox: {mailbox.get('email')} (status {mailbox.get('status')})."), read_only=True, group="plugin:agentmail"),
         ]
