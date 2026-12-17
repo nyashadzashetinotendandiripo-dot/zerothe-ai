@@ -1079,6 +1079,12 @@ class BrowserHost:
         # Each account gets its own persistent browser profile. Keep contexts
         # lazy so an account only consumes browser resources after using it.
         self._contexts: dict[str, Any] = {}
+        # Proxy each cached context was LAUNCHED with. Playwright/Chrome pin
+        # the proxy at launch, so when egress changes (phone tunnel connects
+        # or its local port churns) the cached context must be relaunched or
+        # traffic keeps exiting via the datacenter IP (QA-verified Dec 17:
+        # tunnel live + residential, Bot ipify still showed the VM IP).
+        self._ctx_proxy: dict[str, str] = {}
         self._cdp_browsers: dict[str, Any] = {}
         self._chrome_processes: dict[str, subprocess.Popen] = {}
         self._shared_sessions: dict[str, dict] = {}
@@ -1313,6 +1319,22 @@ class BrowserHost:
                 "is your phone's own mobile/Wi-Fi IP. "
                 "Public browsing of non-login sites remains allowed from the cloud.")
 
+    def _desired_proxy(self, bot_id: str, comp: dict) -> str:
+        """Egress proxy a NEW launch for this Bot should use right now:
+        per-Bot tunnel/private proxy wins over the account-wide default.
+        Malformed values are denied rather than failing the launch."""
+        proxy_url = ""
+        if bot_id and self.proxy_for_bot:
+            try:
+                proxy_url = str(self.proxy_for_bot(bot_id) or "").strip()
+            except Exception:
+                proxy_url = ""
+        if not proxy_url:
+            proxy_url = str(comp.get("proxy") or "").strip()
+        if proxy_url and urlparse(proxy_url).scheme not in ("http", "https", "socks5"):
+            proxy_url = ""
+        return proxy_url
+
     async def _context(self, owner: str = "", bot_id: str = ""):
         if self._ctx_lock is None:
             self._ctx_lock = asyncio.Lock()
@@ -1333,8 +1355,24 @@ class BrowserHost:
                 try:
                     _ = ctx.pages
                     if not getattr(ctx, "_gb_dead", False):
-                        self._ctx = ctx
-                        return ctx
+                        if self._desired_proxy(bot_id, comp) == self._ctx_proxy.get(context_key, ""):
+                            self._ctx = ctx
+                            return ctx
+                        # Egress changed since launch (phone tunnel connected,
+                        # disconnected, or its local port churned): this
+                        # context/Chrome process was launched with the old
+                        # proxy and would keep exiting via the datacenter IP.
+                        # Kill the process + context below; the persistent
+                        # profile keeps cookies and logins across the relaunch.
+                        proc = self._chrome_processes.pop(context_key, None)
+                        if proc is not None:
+                            try: proc.terminate()
+                            except Exception: pass
+                        cdp = self._cdp_browsers.pop(context_key, None)
+                        if cdp is not None:
+                            try: await cdp.close()
+                            except Exception: pass
+                        self._ctx_proxy.pop(context_key, None)
                 except Exception:
                     pass
                 self._contexts.pop(context_key, None)
@@ -1391,16 +1429,8 @@ class BrowserHost:
             # Per-Bot egress proxy (user tunnel/private network) wins over the
             # account-wide default. Deny malformed values rather than letting
             # Playwright fail the whole computer launch.
-            proxy_url = ""
-            if bot_id and self.proxy_for_bot:
-                try:
-                    proxy_url = str(self.proxy_for_bot(bot_id) or "").strip()
-                except Exception:
-                    proxy_url = ""
-            if not proxy_url:
-                proxy_url = str(comp.get("proxy") or "").strip()
-            if proxy_url and urlparse(proxy_url).scheme not in ("http", "https", "socks5"):
-                proxy_url = ""
+            proxy_url = self._desired_proxy(bot_id, comp)
+            self._ctx_proxy[context_key] = proxy_url
             if proxy_url:
                 launch_kw["proxy"] = {"server": proxy_url}
                 # With a residential/tunnel proxy, WebRTC must never leak the
@@ -1430,6 +1460,12 @@ class BrowserHost:
                             "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage",
                             "--renderer-process-limit=4"]
                 if proxy_url:
+                    # The visible desktop Chrome is launched as a raw process
+                    # here (not via Playwright launch kwargs), so the egress
+                    # proxy must go in as a Chrome flag or it is silently
+                    # ignored and every Bot page exits via the datacenter IP
+                    # even with the phone tunnel connected (QA Dec 17).
+                    cdp_args.append(f"--proxy-server={proxy_url}")
                     cdp_args.append("--force-webrtc-ip-handling-policy=proxy-only")
                 try:
                     self._enable_live_captions(profile_dir)
@@ -1510,6 +1546,7 @@ class BrowserHost:
             setattr(ctx, "_gb_dead", True)
             if self._contexts.get(profile_key) is ctx:
                 self._contexts.pop(profile_key, None)
+                self._ctx_proxy.pop(profile_key, None)
             if self._ctx is ctx:
                 self._ctx = None
 
@@ -1617,6 +1654,7 @@ class BrowserHost:
             self._cdp_browsers.clear()
             self._chrome_processes.clear()
             self._contexts.clear()
+            self._ctx_proxy.clear()
             self._ctx = None
             for s in self.screens.values():
                 s.page, s.pages = None, []

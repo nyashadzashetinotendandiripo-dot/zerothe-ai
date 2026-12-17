@@ -501,37 +501,60 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [typeText, setTypeText] = useState('');                    // text posted to the live desktop
   const [typeBusy, setTypeBusy] = useState(false);
   const [zoom, setZoom] = useState(1);                             // live desktop fit scale
-  // Bot-browser takeover: screenshot-stream by default (see below), with the
-  // persistent VM desktop VNC stream behind the "Live stream" toggle.
+  // Bot-browser takeover: LIVE stream only — there is no screenshot mode.
+  // The instabox publisher rejects WebSocket upgrades on every port (502 on
+  // the per-Bot VNC port, 403 on 8765 even on known-good paths — verified
+  // Dec 17), so noVNC cannot work through it. The live view is instead an
+  // MJPEG stream served by the backend on this same origin
+  // (/api/bots/{id}/live + screen.mjpg, service/server.py), shown in a
+  // WebView: continuous frames of the SAME persistent page that
+  // /screen/input drives. Taps map through the REAL frame size the page
+  // reports (1271x708 on the VM desktop) — the old assumed 1280x800 skewed
+  // taps ~13% vertically and sent typing into the wrong field. If the VM
+  // is asleep the view shows a reconnecting state with Retry, never stills.
   const [browserOpen, setBrowserOpen] = useState(false);           // full-screen browser view visible
   const [controlling, setControlling] = useState(false);           // user is driving (takeover started)
-  const [browserDesktopUrl, setBrowserDesktopUrl] = useState('');  // real InstaBox noVNC stream
-  // Screenshot-stream takeover (default): the published per-Bot VNC port
-  // cannot carry WebSocket upgrades through the instabox publisher (502),
-  // so the live view polls the Bot's own page screenshot and taps map to
-  // Playwright mouse clicks on the same persistent page. The VNC WebView
-  // remains available via the "Live stream" toggle when the port allows it.
-  const [shotNonce, setShotNonce] = useState(0);
+  const [liveNonce, setLiveNonce] = useState(0);                   // bumped to remount the live WebView on Retry
+  const [liveFailed, setLiveFailed] = useState(false);             // stream not connected (VM waking / down)
+  const [frameDims, setFrameDims] = useState({ w: 1280, h: 800 }); // replaced by the page-reported true size
   const [shotBox, setShotBox] = useState({ w: 0, h: 0 });
-  const [useVncStream, setUseVncStream] = useState(false);
+  const botLiveUrl = activeBotId ? API_BASE + '/api/bots/' + encodeURIComponent(activeBotId) + '/live?token=' + encodeURIComponent(conf().token || '') + '&_token=' + encodeURIComponent(conf().token || '') : '';
+  const liveTimerRef = useRef(null);
   useEffect(() => {
-    if (!browserOpen || useVncStream) return undefined;
-    const t = setInterval(() => setShotNonce(Date.now()), 900);
-    return () => clearInterval(t);
-  }, [browserOpen, useVncStream]);
+    if (!browserOpen) return undefined;
+    setLiveFailed(false);
+    const t = setTimeout(() => setLiveFailed(true), 14000);
+    liveTimerRef.current = t;
+    return () => clearTimeout(t);
+  }, [browserOpen, liveNonce]);
+  const onLiveMessage = (e) => {
+    const m = String(e.nativeEvent.data || '');
+    if (m === 'live-failed') { setLiveFailed(true); return; }
+    const dm = m.match(/^live-dims:(\d+)x(\d+)$/);
+    if (dm) {
+      if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
+      setLiveFailed(false);
+      setFrameDims({ w: Number(dm[1]), h: Number(dm[2]) });
+    }
+  };
   const browserTap = async (e) => {
     const { w, h } = shotBox;
+    const fw = frameDims.w || 1280;
+    const fh = frameDims.h || 800;
     if (!w || !h || !activeBotId) return;
-    const loc = e.nativeEvent.locationX != null ? e.nativeEvent : null;
-    const px = loc ? e.nativeEvent.locationX : 0;
-    const py = loc ? e.nativeEvent.locationY : 0;
-    const scale = Math.min(w / 1280, h / 800);
+    const px = e.nativeEvent.locationX != null ? e.nativeEvent.locationX : 0;
+    const py = e.nativeEvent.locationY != null ? e.nativeEvent.locationY : 0;
+    const scale = Math.min(w / fw, h / fh);
     if (!(scale > 0)) return;
-    const x = Math.max(0, Math.min(1279, Math.round((px - (w - 1280 * scale) / 2) / scale)));
-    const y = Math.max(0, Math.min(799, Math.round((py - (h - 800 * scale) / 2) / scale)));
+    const x = Math.max(0, Math.min(fw - 1, Math.round((px - (w - fw * scale) / 2) / scale)));
+    const y = Math.max(0, Math.min(fh - 1, Math.round((py - (h - fh * scale) / 2) / scale)));
     try {
       await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'click', x, y }) });
-      setShotNonce(Date.now());
+    } catch (err) { setBrowserErr(String(err.message || err)); }
+  };
+  const browserScroll = async (dy) => {
+    try {
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'scroll', dy }) });
     } catch (err) { setBrowserErr(String(err.message || err)); }
   };
   const [browserErr, setBrowserErr] = useState('');
@@ -1280,26 +1303,25 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     if (!activeBotId) { setBrowserErr('This conversation is not linked to a bot.'); return; }
     setBrowserErr('');
     setControlling(true);
-    try {
-      // Open the real VM desktop (visible Chrome + noVNC). There is no image
-      // fallback: an unavailable computer is an explicit recovery error.
-      try {
-        const desktop = await api('/api/bots/' + encodeURIComponent(activeBotId) + '/computer', {
-          method: 'POST', body: JSON.stringify({ action: 'open', takeover: true, viewOnly: false, ttl: 3600 })
-        });
-      if (desktop && desktop.url) setBrowserDesktopUrl(desktop.url);
-      else throw new Error('The computer service did not return an interactive desktop stream.');
-      } catch (desktopError) {
-        setBrowserDesktopUrl('');
-        setBrowserErr(String(desktopError && desktopError.message || desktopError));
-        setControlling(false);
-        return;
-      }
-    } catch (e) {
-      setControlling(false); setBrowserErr(String(e.message || e)); return;
-    }
+    setLiveFailed(false);
     setBrowserOpen(true);
     browserOpenRef.current = true;
+    try {
+      // Ensure the persistent desktop/page exists (the live MJPEG view then
+      // attaches to that same page). If the VM is still waking, the view
+      // stays open in its reconnecting state — never a screenshot fallback.
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/computer', {
+        method: 'POST', body: JSON.stringify({ action: 'open', takeover: true, viewOnly: false, ttl: 3600 })
+      });
+    } catch (desktopError) {
+      setLiveFailed(true);
+      setBrowserErr(String(desktopError && desktopError.message || desktopError));
+    }
+  };
+  const retryLive = () => {
+    setLiveFailed(false);
+    setLiveNonce((n) => n + 1);
+    startBrowserScreen();
   };
   const stopBrowserScreen = async () => {
     if (teachState === 'recording' || teachState === 'paused') await finishTeaching();
@@ -1307,7 +1329,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setBrowserOpen(false);
     try { await api('/api/bots/' + encodeURIComponent(activeBotId) + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'handback' }) }); } catch (e) { /* best effort */ }
     setControlling(false); setBrowserErr(''); setBrowserText('');
-    setBrowserDesktopUrl(''); setUseVncStream(false);
+    setLiveFailed(false); setFrameDims({ w: 1280, h: 800 });
     // Handback keeps the browser session alive: the Bot resumes on the same
     // tab with its logins intact. Closing happens only from Computer settings.
   };
@@ -1580,8 +1602,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               <Image source={{ uri: shotUrl(images[images.length - 1]) }} style={st.toolShot} resizeMode="contain" />
             </Pressable>
             <View style={st.artifactActions}>
-              <Text style={st.artifactHint}>The Bot captured this page</Text>
-              <Pressable onPress={startBrowserScreen} style={st.artifactBtn}><Text style={st.artifactBtnT}>Open & control</Text></Pressable>
+              <Text style={st.artifactHint}>Snapshot when the Bot finished this step</Text>
+              <Pressable onPress={startBrowserScreen} style={st.artifactBtn}><Text style={st.artifactBtnT}>Open live browser</Text></Pressable>
             </View>
           </View>}
           {!!mcpApp && !appHtml && <View style={st.toolArtifact}><Text style={st.artifactLabel}>Connector app</Text><Text style={st.artifactHint}>{String(mcpApp.uri || 'App')} returned no renderable interface; its text result is shown with this step.</Text></View>}
@@ -2176,14 +2198,12 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             <Pressable onPress={stopBrowserScreen} hitSlop={8}><Text style={st.fullX}>Close</Text></Pressable>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 4, backgroundColor: '#000' }}>
-            <Text style={{ color: '#9fb4d8', fontSize: 11.5, flex: 1 }}>{useVncStream ? 'Live desktop stream (VNC)' : 'Touch the page to tap · updates ~1×/s'}</Text>
-            <Pressable onPress={() => setUseVncStream((v) => !v)} hitSlop={8} style={[st.fullBtn, { backgroundColor: '#1c2942', borderColor: '#33507e' }]}>
-              <Text style={[st.fullBtnT, { color: '#cfe1ff' }]}>{useVncStream ? 'Screenshot view' : 'Live stream'}</Text>
-            </Pressable>
+            <Text style={{ color: liveFailed ? '#ffb4b4' : '#9fb4d8', fontSize: 11.5, flex: 1 }}>{liveFailed ? 'Live stream unavailable — the VM may be waking up' : 'Live browser · tap to click · typing lands in the focused field'}</Text>
           </View>
           <View style={{ flex: 1, backgroundColor: '#000' }} onLayout={(e) => setShotBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}>
-            {useVncStream ? (browserDesktopUrl ? <WebView
-              source={{ uri: browserDesktopUrl }}
+            <WebView
+              key={'live' + liveNonce}
+              source={{ uri: botLiveUrl }}
               style={{ flex: 1, backgroundColor: '#000' }}
               javaScriptEnabled
               domStorageEnabled
@@ -2191,23 +2211,20 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               mediaPlaybackRequiresUserAction={false}
               setSupportMultipleWindows={false}
               mixedContentMode="always"
-              useWideViewPort
-              loadWithOverviewMode
-              scalesPageToFit
               originWhitelist={['*']}
-              onError={() => setBrowserErr('The interactive computer stream could not connect. Use Retry to reconnect the VM computer.')}
-            /> : <View style={st.fullErr}>
-              <ActivityIndicator color={MUTED} />
-              <Text style={st.fullErrT}>{browserErr || 'Connecting to the Bot computer…'}</Text>
-            </View>) : (
-              <Pressable style={{ flex: 1 }} onPress={browserTap} accessibilityLabel="Bot browser page. Tap to click at that point.">
-                <Image
-                  source={{ uri: API_BASE + '/api/bots/' + encodeURIComponent(activeBotId) + '/screen.jpg?token=' + encodeURIComponent(conf().token || '') + '&t=' + shotNonce }}
-                  style={{ width: '100%', height: '100%', backgroundColor: '#000' }}
-                  resizeMode="contain"
-                />
-                {!!browserErr && <Text style={[st.fullErrT, { position: 'absolute', bottom: 8, alignSelf: 'center', color: '#ffb4b4' }]}>{browserErr}</Text>}
-              </Pressable>
+              onMessage={onLiveMessage}
+              onError={() => setLiveFailed(true)}
+            />
+            <Pressable style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} onPress={browserTap} accessibilityLabel="Bot browser page. Tap to click at that point." />
+            {liveFailed && (
+              <View style={[st.fullErr, { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.85)' }]}>
+                <ActivityIndicator color={MUTED} />
+                <Text style={st.fullErrT}>VM is waking / reconnecting…</Text>
+                {!!browserErr && <Text style={[st.fullErrT, { color: '#ffb4b4', fontSize: 12 }]}>{browserErr}</Text>}
+                <Pressable onPress={retryLive} hitSlop={8} style={[st.fullBtn, { backgroundColor: '#1769e0', borderColor: '#1769e0', marginTop: 10 }]}>
+                  <Text style={[st.fullBtnT, { color: '#fff' }]}>Retry live stream</Text>
+                </Pressable>
+              </View>
             )}
           </View>
           <View style={[st.typeBar, { paddingBottom: 8 + (ins?.bottom || 0) }]}>
@@ -2215,6 +2232,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               {[['Backspace','Backspace'], ['Tab','Tab'], ['Enter','Enter'], ['Ctrl+V','ctrl+v']].map(([label, key]) => (
                 <Pressable key={key} onPress={() => browserKey(key)} style={st.typeKey}><Text style={st.typeKeyT}>{label}</Text></Pressable>
               ))}
+              <Pressable onPress={() => browserScroll(-600)} style={st.typeKey} accessibilityLabel="Scroll page up"><Text style={st.typeKeyT}>↑</Text></Pressable>
+              <Pressable onPress={() => browserScroll(600)} style={st.typeKey} accessibilityLabel="Scroll page down"><Text style={st.typeKeyT}>↓</Text></Pressable>
               <Pressable onPress={browserPaste} disabled={browserTextBusy} style={[st.typeKey, { backgroundColor: ACCENT }]} accessibilityLabel="Paste phone clipboard into the browser">
                 <Text style={[st.typeKeyT, { color: '#fff' }]}>Paste</Text>
               </Pressable>

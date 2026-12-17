@@ -1963,42 +1963,71 @@ export function ScreenView({ bot, onClose, onHandback }) {
   const id = bot.id;
   const [url, setUrl] = useState('');
   const [typeText, setTypeText] = useState('');
-  const [desktopUrl, setDesktopUrl] = useState('');
   const [desktopErr, setDesktopErr] = useState('');
+  // Live takeover ONLY (no screenshot mode): MJPEG stream served by the
+  // backend on this origin — the publisher rejects WebSocket upgrades on
+  // every port (502 VNC port / 403 on 8765, verified Dec 17), so noVNC
+  // cannot work through it. Taps map through the REAL frame size reported
+  // by the viewer page (1271x708 on the VM), never an assumed 1280x800.
+  const [liveNonce, setLiveNonce] = useState(0);
+  const [liveFailed, setLiveFailed] = useState(false);
+  const [frameDims, setFrameDims] = useState({ w: 1280, h: 800 });
+  const [shotBox, setShotBox] = useState({ w: 0, h: 0 });
+  const liveTimerRef = useRef(null);
+  const aliveRef = useRef(true);
   const post = async (body) => {
     try { await api('/api/bots/' + id + '/screen/input', { method: 'POST', body: JSON.stringify(body) }); }
     catch (e) { /* ignore */ }
   };
+  const ensureComputer = async () => {
+    try {
+      await api('/api/bots/' + encodeURIComponent(id) + '/computer', { method: 'POST', body: JSON.stringify({ action: 'open', takeover: true, viewOnly: false, ttl: 3600 }) });
+      if (aliveRef.current) setDesktopErr('');
+    } catch (e) {
+      if (aliveRef.current) { setDesktopErr(String(e.message || e)); setLiveFailed(true); }
+    }
+  };
   useEffect(() => {
-    let alive = true;
+    aliveRef.current = true;
     api('/api/bots/' + id + '/takeover', { method: 'POST', body: JSON.stringify({ action: 'start' }) }).catch(() => {});
-    api('/api/bots/' + encodeURIComponent(id) + '/computer', { method: 'POST', body: JSON.stringify({ action: 'open', takeover: true, viewOnly: false, ttl: 3600 }) })
-      .then((d) => { if (!alive) return; if (d && d.url) setDesktopUrl(d.url); else setDesktopErr('The computer did not return a live desktop stream.'); })
-      .catch((e) => { if (alive) setDesktopErr(String(e.message || e)); });
-    return () => { alive = false; };
+    ensureComputer();
+    return () => { aliveRef.current = false; };
   }, [id]);
+  useEffect(() => {
+    setLiveFailed(false);
+    const t = setTimeout(() => setLiveFailed(true), 14000);
+    liveTimerRef.current = t;
+    return () => clearTimeout(t);
+  }, [liveNonce]);
+  const onLiveMessage = (e) => {
+    const m = String(e.nativeEvent.data || '');
+    if (m === 'live-failed') { setLiveFailed(true); return; }
+    const dm = m.match(/^live-dims:(\d+)x(\d+)$/);
+    if (dm) {
+      if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
+      setLiveFailed(false);
+      setFrameDims({ w: Number(dm[1]), h: Number(dm[2]) });
+    }
+  };
+  const retryLive = () => {
+    setLiveFailed(false);
+    setDesktopErr('');
+    setLiveNonce((n) => n + 1);
+    ensureComputer();
+  };
   const hostType = async (text, enter) => {
     try { await api('/api/host/type', { method: 'POST', body: JSON.stringify({ text, enter: !!enter, bot_id: id }) }); } catch (e) { /* ignore */ }
   };
-  // Screenshot-stream takeover: the published per-Bot VNC port rejects
-  // WebSocket upgrades at the instabox publisher (502), leaving a black
-  // screen. Poll the Bot page screenshot instead and map taps to clicks on
-  // the same persistent page via /screen/input. ~1 update/sec.
-  const [shotNonce, setShotNonce] = useState(0);
-  const [shotBox, setShotBox] = useState({ w: 0, h: 0 });
-  useEffect(() => {
-    const t = setInterval(() => setShotNonce(Date.now()), 900);
-    return () => clearInterval(t);
-  }, []);
   const screenTap = async (e) => {
     const { w, h } = shotBox;
+    const fw = frameDims.w || 1280;
+    const fh = frameDims.h || 800;
     if (!w || !h) return;
-    const scale = Math.min(w / 1280, h / 800);
+    const scale = Math.min(w / fw, h / fh);
     if (!(scale > 0)) return;
-    const x = Math.max(0, Math.min(1279, Math.round((e.nativeEvent.locationX - (w - 1280 * scale) / 2) / scale)));
-    const y = Math.max(0, Math.min(799, Math.round((e.nativeEvent.locationY - (h - 800 * scale) / 2) / scale)));
+    const x = Math.max(0, Math.min(fw - 1, Math.round((e.nativeEvent.locationX - (w - fw * scale) / 2) / scale)));
+    const y = Math.max(0, Math.min(fh - 1, Math.round((e.nativeEvent.locationY - (h - fh * scale) / 2) / scale)));
     await post({ type: 'click', x, y });
-    setShotNonce(Date.now());
   };
   const pasteFromPhone = async () => {
     // VNC-canvas paste is unreliable on mobile WebViews and the remote X
@@ -2029,12 +2058,31 @@ export function ScreenView({ bot, onClose, onHandback }) {
         <Pressable onPress={() => post({ type: 'navigate', url })} style={W.pillBtn}><Text style={W.pillBtnT}>Go</Text></Pressable>
       </View>
       <View style={W.screenWrap} onLayout={(e) => setShotBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}>
-        <Pressable style={{ flex: 1, alignSelf: 'stretch', backgroundColor: '#000' }} onPress={screenTap} accessibilityLabel="Bot browser page. Tap to click at that point.">
-          <Image source={{ uri: imgUrl('/api/bots/' + id + '/screen.jpg?t=' + shotNonce) }} style={{ width: '100%', height: '100%', backgroundColor: '#000' }} resizeMode="contain" />
-        </Pressable>
-        {!!desktopErr && <Text style={[W.mutedC, { position: 'absolute', bottom: 8, alignSelf: 'center' }]}>{desktopErr}</Text>}
+        <WebView
+          key={'live' + liveNonce}
+          source={{ uri: imgUrl('/api/bots/' + id + '/live') }}
+          style={{ flex: 1, backgroundColor: '#000' }}
+          javaScriptEnabled
+          domStorageEnabled
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          setSupportMultipleWindows={false}
+          mixedContentMode="always"
+          originWhitelist={['*']}
+          onMessage={onLiveMessage}
+          onError={() => setLiveFailed(true)}
+        />
+        <Pressable style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} onPress={screenTap} accessibilityLabel="Bot browser page. Tap to click at that point." />
+        {liveFailed && (
+          <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.85)', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+            <ActivityIndicator color={C.muted} />
+            <Text style={[W.mutedC, { color: '#fff', marginTop: 10, textAlign: 'center' }]}>VM is waking / reconnecting…</Text>
+            {!!desktopErr && <Text style={[W.mutedC, { color: '#ffb4b4', marginTop: 6, textAlign: 'center' }]}>{desktopErr}</Text>}
+            <Pressable onPress={retryLive} style={[W.pillBtn, { marginTop: 12, backgroundColor: C.primary }]}><Text style={[W.pillBtnT, { color: '#fff' }]}>Retry live stream</Text></Pressable>
+          </View>
+        )}
       </View>
-      <Text style={[W.mutedC, { paddingHorizontal: 14, paddingTop: 4 }]}>Touch the page to tap it · use Type/Paste below for the keyboard</Text>
+      <Text style={[W.mutedC, { paddingHorizontal: 14, paddingTop: 4 }]}>Live browser · tap a field, then type below — text lands where the caret is</Text>
       <View style={W.screenBar}>
         <TextInput
           style={W.pillInput}

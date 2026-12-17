@@ -2355,6 +2355,68 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         url = scr.page.url if scr.page is not None and not scr.page.is_closed() else ""
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Page-Url": base64.b64encode(url.encode()).decode()})
 
+    # Live takeover stream (MJPEG over HTTPS through this backend).
+    # The instabox publisher rejects WebSocket upgrades on every published
+    # port (verified live Dec 17: 502 on the per-Bot VNC port, 403 on 8765
+    # even with Upgrade headers on a known-good endpoint), so a noVNC/WS
+    # proxy cannot work through it. MJPEG multipart rides plain chunked
+    # HTTPS on the same origin the app already reaches, at ~10fps — a
+    # continuous live view of the SAME persistent page that /screen/input
+    # drives, not a poll of stills. The frame is the real page viewport
+    # (1271x708 on the VM desktop), NOT an assumed 1280x800: the viewer
+    # page reports the true natural size to the app so tap coordinates map
+    # 1:1 (the old 1280x800 assumption skewed taps ~13% vertically and
+    # sent typing into the wrong field — QA-reproduced Dec 17).
+    @app.get("/api/bots/{bot_id}/screen.mjpg")
+    def screen_mjpg(bot_id: str, request: Request, q: int = 55) -> Response:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        scr = eng.computer.browser.screen(bot_id)
+        boundary = "zbframe"
+        q = max(20, min(q, 90))
+
+        def gen():
+            deadline = time.time() + 900  # 15 min per connection; the app reconnects
+            try:
+                while time.time() < deadline:
+                    try:
+                        data, _ = eng.computer.browser.call(scr.screenshot, False, q, False, timeout=20)
+                    except Exception:  # noqa: BLE001 - VM/browser waking: keep trying
+                        time.sleep(0.4)
+                        continue
+                    yield (f"--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(data)}\r\n\r\n").encode() + data + b"\r\n"
+                    time.sleep(0.06)
+            except GeneratorExit:
+                return
+
+        return StreamingResponse(gen(), media_type=f"multipart/x-mixed-replace; boundary={boundary}",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/bots/{bot_id}/live")
+    def bot_live(bot_id: str, request: Request) -> Response:
+        """Viewer page for the live takeover stream (served from this origin
+        so the stream needs no WebSocket and no second published port)."""
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        tok = str(request.query_params.get("token") or "")
+        page = (
+            "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}"
+            "img{width:100%;height:100%;object-fit:contain;display:block}</style></head><body>"
+            "<img id='s' alt='Live browser'>"
+            "<script>var im=document.getElementById('s'),last='',fails=0;"
+            "function pm(m){try{window.ReactNativeWebView.postMessage(m)}catch(e){}}"
+            "im.onerror=function(){fails++;if(fails>=3)pm('live-failed')};"
+            "im.onload=function(){var d=im.naturalWidth+'x'+im.naturalHeight;"
+            "if(d!=='0x0'&&d!==last){last=d;pm('live-dims:'+d)}};"
+            "im.src='screen.mjpg?token='+" + json.dumps(tok) + ";"
+            "setTimeout(function(){if(!last)pm('live-failed')},12000);"
+            "</script></body></html>"
+        )
+        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/bots/{bot_id}/screen/input", dependencies=[api])
     def screen_input(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
         user = current_user(request)
