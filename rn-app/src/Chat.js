@@ -501,32 +501,36 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const [typeText, setTypeText] = useState('');                    // text posted to the live desktop
   const [typeBusy, setTypeBusy] = useState(false);
   const [zoom, setZoom] = useState(1);                             // live desktop fit scale
-  // Bot-browser takeover: LIVE stream only — there is no screenshot mode.
-  // The instabox publisher rejects WebSocket upgrades on every port (502 on
-  // the per-Bot VNC port, 403 on 8765 even on known-good paths — verified
-  // Dec 17), so noVNC cannot work through it. The live view is instead an
-  // MJPEG stream served by the backend on this same origin
-  // (/api/bots/{id}/live + screen.mjpg, service/server.py), shown in a
-  // WebView: continuous frames of the SAME persistent page that
-  // /screen/input drives. Taps map through the REAL frame size the page
-  // reports (1271x708 on the VM desktop) — the old assumed 1280x800 skewed
-  // taps ~13% vertically and sent typing into the wrong field. If the VM
-  // is asleep the view shows a reconnecting state with Retry, never stills.
+  // Bot-browser takeover: LIVE desktop stream (MJPEG over HTTPS via backend
+  // 8765). Publisher blocks WS upgrades, so noVNC is impossible. The view is a
+  // WebView showing the REAL VM desktop (Chrome tabs + address bar) so the user
+  // can tap the real address bar and type. Desktop mode (default) injects
+  // input via xdotool at desktop coords; Page mode falls back to Playwright
+  // page screenshot+input. Pinch-zoom/pan is handled RN-side so tap mapping
+  // stays correct at zoom.
   const [browserOpen, setBrowserOpen] = useState(false);           // full-screen browser view visible
   const [controlling, setControlling] = useState(false);           // user is driving (takeover started)
   const [liveNonce, setLiveNonce] = useState(0);                   // bumped to remount the live WebView on Retry
   const [liveFailed, setLiveFailed] = useState(false);             // stream not connected (VM waking / down)
   const [frameDims, setFrameDims] = useState({ w: 1280, h: 800 }); // replaced by the page-reported true size
   const [shotBox, setShotBox] = useState({ w: 0, h: 0 });
-  const botLiveUrl = activeBotId ? API_BASE + '/api/bots/' + encodeURIComponent(activeBotId) + '/live?token=' + encodeURIComponent(conf().token || '') + '&_token=' + encodeURIComponent(conf().token || '') : '';
+  const [viewMode, setViewMode] = useState('desktop');             // 'desktop' (real Chrome UI) | 'page'
+  const [viewZoom, setViewZoom] = useState(1);                     // user zoom (1 = fit)
+  const [viewPan, setViewPan] = useState({ x: 0, y: 0 });
+  const panRef = useRef({ x: 0, y: 0, zoom: 1, tracking: false, moved: false, sx: 0, sy: 0, ox: 0, oy: 0, pinching: false, pinchDist: 0, pinchZoom: 1, lastTap: 0 });
+  const botLiveUrl = activeBotId
+    ? API_BASE + '/api/bots/' + encodeURIComponent(activeBotId) + '/' + (viewMode === 'desktop' ? 'desktop_live' : 'live') + '?token=' + encodeURIComponent(conf().token || '') + '&_token=' + encodeURIComponent(conf().token || '') + (viewMode === 'desktop' ? '&q=6' : '')
+    : '';
   const liveTimerRef = useRef(null);
+  useEffect(() => { panRef.current.zoom = viewZoom; }, [viewZoom]);
+  useEffect(() => { panRef.current.x = viewPan.x; panRef.current.y = viewPan.y; }, [viewPan]);
   useEffect(() => {
     if (!browserOpen) return undefined;
     setLiveFailed(false);
     const t = setTimeout(() => setLiveFailed(true), 14000);
     liveTimerRef.current = t;
     return () => clearTimeout(t);
-  }, [browserOpen, liveNonce]);
+  }, [browserOpen, liveNonce, viewMode]);
   const onLiveMessage = (e) => {
     const m = String(e.nativeEvent.data || '');
     if (m === 'live-failed') { setLiveFailed(true); return; }
@@ -537,24 +541,79 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       setFrameDims({ w: Number(dm[1]), h: Number(dm[2]) });
     }
   };
-  const browserTap = async (e) => {
+  const clampPan = (x, y, z, w, h, fw, fh) => {
+    const base = Math.min(w / fw, h / fh) || 1;
+    const sw = fw * base * z; const sh = fh * base * z;
+    const minX = Math.min(0, w - sw); const minY = Math.min(0, h - sh);
+    return { x: Math.max(minX, Math.min(0, x)), y: Math.max(minY, Math.min(0, y)) };
+  };
+  const browserTapAt = async (px, py) => {
     const { w, h } = shotBox;
-    const fw = frameDims.w || 1280;
-    const fh = frameDims.h || 800;
+    const fw = frameDims.w || 1280; const fh = frameDims.h || 800;
     if (!w || !h || !activeBotId) return;
-    const px = e.nativeEvent.locationX != null ? e.nativeEvent.locationX : 0;
-    const py = e.nativeEvent.locationY != null ? e.nativeEvent.locationY : 0;
-    const scale = Math.min(w / fw, h / fh);
-    if (!(scale > 0)) return;
-    const x = Math.max(0, Math.min(fw - 1, Math.round((px - (w - fw * scale) / 2) / scale)));
-    const y = Math.max(0, Math.min(fh - 1, Math.round((py - (h - fh * scale) / 2) / scale)));
+    const z = panRef.current.zoom || 1;
+    const pan = { x: panRef.current.x || 0, y: panRef.current.y || 0 };
+    const base = Math.min(w / fw, h / fh);
+    if (!(base > 0)) return;
+    const contentX = (px - pan.x) / z;
+    const contentY = (py - pan.y) / z;
+    const imgX = (w - fw * base) / 2; const imgY = (h - fh * base) / 2;
+    const x = Math.max(0, Math.min(fw - 1, Math.round((contentX - imgX) / base)));
+    const y = Math.max(0, Math.min(fh - 1, Math.round((contentY - imgY) / base)));
     try {
-      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'click', x, y }) });
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'click', x, y, target: viewMode }) });
     } catch (err) { setBrowserErr(String(err.message || err)); }
+  };
+  const onBrowserTouchStart = (e) => {
+    const touches = e.nativeEvent.touches || [];
+    const p = panRef.current;
+    if (touches.length === 2) {
+      const dx = touches[0].pageX - touches[1].pageX; const dy = touches[0].pageY - touches[1].pageY;
+      p.pinching = true; p.pinchDist = Math.sqrt(dx*dx+dy*dy) || 1; p.pinchZoom = p.zoom || 1; p.tracking = false; p.moved = true;
+      return;
+    }
+    const t = touches[0] || e.nativeEvent;
+    p.tracking = true; p.moved = false; p.sx = t.pageX; p.sy = t.pageY; p.ox = p.x; p.oy = p.y; p.pinching = false;
+  };
+  const onBrowserTouchMove = (e) => {
+    const touches = e.nativeEvent.touches || [];
+    const p = panRef.current;
+    if (touches.length === 2) {
+      const dx = touches[0].pageX - touches[1].pageX; const dy = touches[0].pageY - touches[1].pageY;
+      const dist = Math.sqrt(dx*dx+dy*dy) || 1;
+      const nz = Math.max(1, Math.min(4, p.pinchZoom * (dist / (p.pinchDist || dist))));
+      const { w, h } = shotBox; const fw = frameDims.w || 1280; const fh = frameDims.h || 800;
+      const next = clampPan(p.x, p.y, nz, w, h, fw, fh);
+      setViewZoom(nz); setViewPan(next);
+      return;
+    }
+    if (!p.tracking) return;
+    const t = touches[0] || e.nativeEvent;
+    const dx = t.pageX - p.sx; const dy = t.pageY - p.sy;
+    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) p.moved = true;
+    if ((p.zoom || 1) > 1 && p.moved) {
+      const { w, h } = shotBox; const fw = frameDims.w || 1280; const fh = frameDims.h || 800;
+      const next = clampPan(p.ox + dx, p.oy + dy, p.zoom || 1, w, h, fw, fh);
+      setViewPan(next);
+    }
+  };
+  const onBrowserTouchEnd = (e) => {
+    const p = panRef.current;
+    if (p.pinching) { p.pinching = false; p.tracking = false; return; }
+    if (!p.tracking) return;
+    p.tracking = false;
+    if (!p.moved) {
+      const t = (e.nativeEvent.changedTouches && e.nativeEvent.changedTouches[0]) || e.nativeEvent;
+      browserTapAt(t.locationX != null ? t.locationX : 0, t.locationY != null ? t.locationY : 0);
+    }
+  };
+  const browserTap = async (e) => { // legacy fallback
+    const t = e.nativeEvent || {};
+    return browserTapAt(t.locationX != null ? t.locationX : 0, t.locationY != null ? t.locationY : 0);
   };
   const browserScroll = async (dy) => {
     try {
-      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'scroll', dy }) });
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'scroll', dy, target: viewMode }) });
     } catch (err) { setBrowserErr(String(err.message || err)); }
   };
   const [browserErr, setBrowserErr] = useState('');
@@ -1304,6 +1363,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setBrowserErr('');
     setControlling(true);
     setLiveFailed(false);
+    setViewZoom(1); setViewPan({ x: 0, y: 0 });
     setBrowserOpen(true);
     browserOpenRef.current = true;
     try {
@@ -1363,7 +1423,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   };
   const browserKey = async (key) => {
     try {
-      await api('/api/host/key', { method: 'POST', body: JSON.stringify({ key: String(key || '').toLowerCase(), bot_id: activeBotId }) });
+      await api('/api/bots/' + encodeURIComponent(activeBotId) + '/screen/input', { method: 'POST', body: JSON.stringify({ type: 'key', key: String(key || ''), target: viewMode }) });
     } catch (e) { setBrowserErr(String(e.message || e)); }
   };
 
@@ -2197,43 +2257,56 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             </Pressable>
             <Pressable onPress={stopBrowserScreen} hitSlop={8}><Text style={st.fullX}>Close</Text></Pressable>
           </View>
-          <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 4, backgroundColor: '#000' }}>
-            <Text style={{ color: liveFailed ? '#ffb4b4' : '#9fb4d8', fontSize: 11.5, flex: 1 }}>{liveFailed ? 'Live stream unavailable — the VM may be waking up' : 'Live browser · tap to click · typing lands in the focused field'}</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 4, backgroundColor: '#000', gap: 6 }}>
+            <Text style={{ color: liveFailed ? '#ffb4b4' : '#9fb4d8', fontSize: 11.5, flex: 1 }} numberOfLines={1}>{liveFailed ? 'Live stream unavailable ? VM may be waking up' : (viewMode === 'desktop' ? 'Real desktop ? tap address bar/tabs/page' : 'Page view ? tap to click')}</Text>
+            <Pressable onPress={() => { setViewMode((m) => m === 'desktop' ? 'page' : 'desktop'); setLiveNonce((n)=>n+1); setLiveFailed(false); }} style={[st.typeKey, { paddingHorizontal: 8 }]} accessibilityLabel="Switch desktop/page view">
+              <Text style={st.typeKeyT}>{viewMode === 'desktop' ? 'Page' : 'Desktop'}</Text>
+            </Pressable>
           </View>
-          <View style={{ flex: 1, backgroundColor: '#000' }} onLayout={(e) => setShotBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}>
-            <WebView
-              key={'live' + liveNonce}
-              source={{ uri: botLiveUrl }}
-              style={{ flex: 1, backgroundColor: '#000' }}
-              javaScriptEnabled
-              domStorageEnabled
-              allowsInlineMediaPlayback
-              mediaPlaybackRequiresUserAction={false}
-              setSupportMultipleWindows={false}
-              mixedContentMode="always"
-              originWhitelist={['*']}
-              onMessage={onLiveMessage}
-              onError={() => setLiveFailed(true)}
-            />
-            <Pressable style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} onPress={browserTap} accessibilityLabel="Bot browser page. Tap to click at that point." />
+          <View style={{ flex: 1, backgroundColor: '#000', overflow: 'hidden' }} onLayout={(e) => setShotBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}>
+            <View style={{ flex: 1, transform: [{ translateX: viewPan.x }, { translateY: viewPan.y }, { scale: viewZoom }] }} collapsable={false}>
+              <WebView
+                key={'live-' + viewMode + '-' + liveNonce}
+                source={{ uri: botLiveUrl }}
+                style={{ flex: 1, backgroundColor: '#000' }}
+                javaScriptEnabled
+                domStorageEnabled
+                allowsInlineMediaPlayback
+                mediaPlaybackRequiresUserAction={false}
+                setSupportMultipleWindows={false}
+                mixedContentMode="always"
+                originWhitelist={['*']}
+                onMessage={onLiveMessage}
+                onError={() => setLiveFailed(true)}
+              />
+            </View>
+            <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true} onResponderGrant={onBrowserTouchStart} onResponderMove={onBrowserTouchMove} onResponderRelease={onBrowserTouchEnd} onResponderTerminationRequest={() => false} accessibilityLabel="Bot desktop. Tap to click. Pinch to zoom, drag to pan when zoomed." />
             {liveFailed && (
               <View style={[st.fullErr, { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.85)' }]}>
                 <ActivityIndicator color={MUTED} />
-                <Text style={st.fullErrT}>VM is waking / reconnecting…</Text>
+                <Text style={st.fullErrT}>VM is waking / reconnecting?</Text>
                 {!!browserErr && <Text style={[st.fullErrT, { color: '#ffb4b4', fontSize: 12 }]}>{browserErr}</Text>}
                 <Pressable onPress={retryLive} hitSlop={8} style={[st.fullBtn, { backgroundColor: '#1769e0', borderColor: '#1769e0', marginTop: 10 }]}>
                   <Text style={[st.fullBtnT, { color: '#fff' }]}>Retry live stream</Text>
                 </Pressable>
               </View>
             )}
+            <View style={{ position: 'absolute', right: 10, bottom: 10, gap: 6 }}>
+              <Pressable onPress={() => { const z = Math.min(4, +(viewZoom + 0.25).toFixed(2)); const {w,h}=shotBox; const fw=frameDims.w||1280; const fh=frameDims.h||800; setViewZoom(z); setViewPan((p)=>clampPan(p.x,p.y,z,w,h,fw,fh)); }} style={[st.typeKey, { minWidth: 40, alignItems: 'center' }]} accessibilityLabel="Zoom in view"><Text style={st.typeKeyT}>+</Text></Pressable>
+              <Pressable onPress={() => { const z = Math.max(1, +(viewZoom - 0.25).toFixed(2)); const {w,h}=shotBox; const fw=frameDims.w||1280; const fh=frameDims.h||800; setViewZoom(z); setViewPan((p)=>clampPan(p.x,p.y,z,w,h,fw,fh)); }} style={[st.typeKey, { minWidth: 40, alignItems: 'center' }]} accessibilityLabel="Zoom out view"><Text style={st.typeKeyT}>-</Text></Pressable>
+              <Pressable onPress={() => { setViewZoom(1); setViewPan({x:0,y:0}); }} style={[st.typeKey, { minWidth: 40, alignItems: 'center' }]} accessibilityLabel="Fit view"><Text style={st.typeKeyT}>Fit</Text></Pressable>
+            </View>
           </View>
           <View style={[st.typeBar, { paddingBottom: 8 + (ins?.bottom || 0) }]}>
             <View style={st.typeKeys}>
-              {[['Backspace','Backspace'], ['Tab','Tab'], ['Enter','Enter'], ['Ctrl+V','ctrl+v']].map(([label, key]) => (
+              {[['Ctrl+L','ctrl+l'], ['Backspace','Backspace'], ['Tab','Tab'], ['Enter','Enter']].map(([label, key]) => (
                 <Pressable key={key} onPress={() => browserKey(key)} style={st.typeKey}><Text style={st.typeKeyT}>{label}</Text></Pressable>
               ))}
-              <Pressable onPress={() => browserScroll(-600)} style={st.typeKey} accessibilityLabel="Scroll page up"><Text style={st.typeKeyT}>↑</Text></Pressable>
-              <Pressable onPress={() => browserScroll(600)} style={st.typeKey} accessibilityLabel="Scroll page down"><Text style={st.typeKeyT}>↓</Text></Pressable>
+              <Pressable onPress={() => browserScroll(-600)} style={st.typeKey} accessibilityLabel="Scroll up"><Text style={st.typeKeyT}>?</Text></Pressable>
+              <Pressable onPress={() => browserScroll(600)} style={st.typeKey} accessibilityLabel="Scroll down"><Text style={st.typeKeyT}>?</Text></Pressable>
+              <Pressable onPress={() => browserKey('ctrl+-')} style={st.typeKey} accessibilityLabel="Chrome zoom out"><Text style={st.typeKeyT}>A-</Text></Pressable>
+              <Pressable onPress={() => browserKey('ctrl+equal')} style={st.typeKey} accessibilityLabel="Chrome zoom in"><Text style={st.typeKeyT}>A+</Text></Pressable>
+              <Pressable onPress={() => browserKey('ctrl+0')} style={st.typeKey} accessibilityLabel="Chrome zoom reset"><Text style={st.typeKeyT}>A0</Text></Pressable>
               <Pressable onPress={browserPaste} disabled={browserTextBusy} style={[st.typeKey, { backgroundColor: ACCENT }]} accessibilityLabel="Paste phone clipboard into the browser">
                 <Text style={[st.typeKeyT, { color: '#fff' }]}>Paste</Text>
               </Pressable>
@@ -2242,7 +2315,7 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
               <TextInput
                 value={browserText}
                 onChangeText={setBrowserText}
-                placeholder="Type into the browser"
+                placeholder={viewMode === 'desktop' ? 'Type (address bar or focused field)' : 'Type into the page'}
                 placeholderTextColor={MUTED}
                 style={st.typeIn}
                 autoCapitalize="none"
@@ -2253,10 +2326,10 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
                 accessibilityLabel="Browser keyboard input"
               />
               <Pressable onPress={() => browserType(false)} disabled={browserTextBusy || !browserText.length} style={[st.typeSend, (browserTextBusy || !browserText.length) && { backgroundColor: '#e7e7e7' }]}>
-                <Text style={st.typeSendT}>{browserTextBusy ? '…' : 'Type'}</Text>
+                <Text style={st.typeSendT}>{browserTextBusy ? '?' : 'Type'}</Text>
               </Pressable>
             </View>
-            <Text style={st.fullErrS}>Tap the page to focus a field · use the phone keyboard to type · Hand back when finished</Text>
+            <Text style={st.fullErrS}>Tap to focus/click ? pinch or +/- to zoom view ? A-/A+ zooms Chrome text ? Hand back when finished</Text>
           </View>
         </View>
       )}

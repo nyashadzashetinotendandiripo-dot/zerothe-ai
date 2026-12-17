@@ -2368,6 +2368,51 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     # page reports the true natural size to the app so tap coordinates map
     # 1:1 (the old 1280x800 assumption skewed taps ~13% vertically and
     # sent typing into the wrong field — QA-reproduced Dec 17).
+    def _desktop_display(bot_id: str, user: str) -> tuple[str, int, int]:
+        """Return (X display like ':10', width, height) for a Bot's desktop.
+        Raises HTTPException when the desktop is not running."""
+        runtime = eng.computer.browser.displays.runtime(eng.computer.browser.display_key_for(bot_id, user))
+        if not runtime:
+            raise HTTPException(409, "The Bot desktop is not running. Open the computer first.")
+        return f":{runtime.display}", 1280, 800
+
+    def _capture_desktop_jpeg(display: str, width: int, height: int, q: int = 55) -> bytes:
+        """One JPEG frame of an X11 desktop. Tries ffmpeg, then scrot, then import.
+        Runs on the VM (Linux); returns raw JPEG bytes or raises RuntimeError."""
+        q = max(2, min(q, 31))  # ffmpeg mjpeg qscale (2=best, 31=worst)
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
+                   "-f", "x11grab", "-video_size", f"{width}x{height}",
+                   "-draw_mouse", "1", "-i", str(display),
+                   "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg",
+                   "-q:v", str(q), "pipe:1"]
+            r = subprocess.run(cmd, capture_output=True, timeout=12)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        # Fallback: scrot (writes a file)
+        scrot = shutil.which("scrot")
+        if scrot:
+            tmp = Path(os.environ.get("TMPDIR") or "/tmp") / f"zbdesk-{os.getpid()}-{threading.get_ident()}.jpg"
+            try:
+                r = subprocess.run([scrot, "-o", "-q", str(max(10, min(95, 100 - q * 2))), str(tmp)],
+                                   capture_output=True, timeout=12,
+                                   env={**os.environ, "DISPLAY": str(display)})
+                if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+                    return tmp.read_bytes()
+            finally:
+                try: tmp.unlink()
+                except Exception: pass
+        # Fallback: ImageMagick import
+        im_import = shutil.which("import")
+        if im_import:
+            r = subprocess.run([im_import, "-window", "root", "-display", str(display),
+                                "-quality", str(max(10, min(95, 100 - q * 2))), "jpg:-"],
+                               capture_output=True, timeout=12)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout
+        raise RuntimeError("No desktop capture tool available (need ffmpeg, scrot, or ImageMagick import).")
+
     @app.get("/api/bots/{bot_id}/screen.mjpg")
     def screen_mjpg(bot_id: str, request: Request, q: int = 55) -> Response:
         user = current_user(request)
@@ -2418,6 +2463,66 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         )
         return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/bots/{bot_id}/desktop.mjpg")
+    def desktop_mjpg(bot_id: str, request: Request, q: int = 6) -> Response:
+        """Live MJPEG stream of the Bot's full X11 desktop (real Chrome UI:
+        tabs + address bar). Served over plain HTTPS chunked response so it
+        works through the instabox publisher (WS upgrades are blocked)."""
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        boundary = "zbframe"
+        # ffmpeg qscale: 2 best, 10 decent. Clamp to sane range.
+        q = max(2, min(int(q or 6), 15))
+
+        def gen():
+            deadline = time.time() + 900
+            try:
+                while time.time() < deadline:
+                    try:
+                        display, w, h = _desktop_display(bot_id, user)
+                        data = _capture_desktop_jpeg(display, w, h, q=q)
+                    except HTTPException:
+                        time.sleep(0.8)
+                        continue
+                    except Exception:  # noqa: BLE001 - desktop waking / capture hiccup
+                        time.sleep(0.4)
+                        continue
+                    yield (f"--{boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(data)}\r\n\r\n").encode() + data + b"\r\n"
+                    time.sleep(0.10)  # ~6-8 fps; gentler on CPU than 10fps ffmpeg spawns
+            except GeneratorExit:
+                return
+
+        return StreamingResponse(gen(), media_type=f"multipart/x-mixed-replace; boundary={boundary}",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/bots/{bot_id}/desktop_live")
+    def bot_desktop_live(bot_id: str, request: Request) -> Response:
+        """Viewer page for the FULL desktop live stream (real Chrome UI).
+        Reports the true frame dimensions to the RN WebView so taps map 1:1.
+        Zoom/pan is handled by the RN side (not inside this WebView) so tap
+        coordinates stay accurate at zoom."""
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        tok = str(request.query_params.get("token") or "")
+        q = str(request.query_params.get("q") or "6")
+        page = (
+            "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
+            "<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}"
+            "img{width:100%;height:100%;object-fit:contain;display:block}</style></head><body>"
+            "<img id='s' alt='Live desktop'>"
+            "<script>var im=document.getElementById('s'),last='',fails=0;"
+            "function pm(m){try{window.ReactNativeWebView.postMessage(m)}catch(e){}}"
+            "im.onerror=function(){fails++;if(fails>=3)pm('live-failed')};"
+            "im.onload=function(){var d=im.naturalWidth+'x'+im.naturalHeight;"
+            "if(d!=='0x0'&&d!==last){last=d;pm('live-dims:'+d)}};"
+            "im.src='desktop.mjpg?token='+" + json.dumps(tok) + "+'&q='+" + json.dumps(q) + ";"
+            "setTimeout(function(){if(!last)pm('live-failed')},15000);"
+            "</script></body></html>"
+        )
+        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
     # --- Phone browser control channel (in-app WebView browser, primary surface)
     # The app polls for Bot-issued commands and posts results back; Bot tools
     # route here when the owner's app is connected (core/phonebrowser.py),
@@ -2446,12 +2551,99 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def phonebrowser_status(request: Request) -> dict:
         return phonebrowser_mod.status_for(current_user(request))
 
+    def _desktop_xdotool(bot_id: str, user: str, args: list[str], timeout: float = 15.0) -> None:
+        display, _, _ = _desktop_display(bot_id, user)
+        host_mod._xdotool(args, timeout=timeout, display=display)
+
+    def _desktop_input(bot_id: str, user: str, ev: dict) -> dict:
+        t = ev.get("type")
+        if t == "click":
+            x = int(float(ev.get("x", 0))); y = int(float(ev.get("y", 0)))
+            button = str(ev.get("button") or "left").lower()
+            btn = {"left": "1", "middle": "2", "right": "3"}.get(button, "1")
+            count = max(1, min(int(ev.get("count", 1)), 3))
+            args = ["mousemove", "--sync", str(x), str(y), "click", "--repeat", str(count), btn]
+            _desktop_xdotool(bot_id, user, args)
+        elif t == "scroll":
+            # Scroll at position (center by default). xdotool uses button 4=up,5=down.
+            x = int(float(ev.get("x", 640))); y = int(float(ev.get("y", 400)))
+            dy = float(ev.get("dy", 0))
+            dx = float(ev.get("dx", 0))
+            _desktop_xdotool(bot_id, user, ["mousemove", "--sync", str(x), str(y)])
+            # Convert pixel-ish delta to wheel ticks (~120px per tick).
+            def ticks(v: float) -> tuple[str, int]:
+                n = max(1, min(int(abs(v) / 120) or 1, 20))
+                return ("5" if v > 0 else "4"), n  # down=5, up=4
+            if abs(dy) >= 5:
+                btn, n = ticks(dy)
+                _desktop_xdotool(bot_id, user, ["click", "--repeat", str(n), btn])
+            if abs(dx) >= 5:
+                btn, n = (("7" if dx > 0 else "6"), max(1, min(int(abs(dx) / 120) or 1, 20)))
+                _desktop_xdotool(bot_id, user, ["click", "--repeat", str(n), btn])
+        elif t == "key":
+            key = str(ev.get("key") or "")
+            raw = key.strip().lower()
+            k = host_mod._KEYS.get(raw)
+            if not k:
+                # normalize common names for xdotool
+                norm = {"ctrl+l":"ctrl+l","ctrl+=":"ctrl+equal","ctrl+plus":"ctrl+plus","ctrl+-":"ctrl+minus","ctrl+0":"ctrl+0",
+                        "ctrl+v":"ctrl+v","ctrl+c":"ctrl+c","ctrl+a":"ctrl+a","ctrl+t":"ctrl+t","ctrl+w":"ctrl+w",
+                        "escape":"Escape","esc":"Escape","enter":"Return","return":"Return","tab":"Tab","backspace":"BackSpace"}
+                k = norm.get(raw, key)
+            _desktop_xdotool(bot_id, user, ["key", "--clearmodifiers", k])
+        elif t == "text":
+            text = str(ev.get("text") or "")
+            if text:
+                if len(text) > 4000:
+                    raise HTTPException(400, "Too much text (max 4000 chars).")
+                _desktop_xdotool(bot_id, user, ["type", "--clearmodifiers", "--delay", "12", "--", text], timeout=30.0)
+            if ev.get("submit"):
+                _desktop_xdotool(bot_id, user, ["key", "--clearmodifiers", "Return"])
+        elif t == "navigate":
+            url = str(ev.get("url") or "").strip()
+            if not url:
+                return {"ok": True}
+            if not re.match(r"^[a-z][a-z0-9+.-]*://", url, re.I):
+                url = "https://" + url
+            # Focus Chrome address bar and navigate (real Chrome UI).
+            _desktop_xdotool(bot_id, user, ["key", "--clearmodifiers", "ctrl+l"])
+            time.sleep(0.1)
+            _desktop_xdotool(bot_id, user, ["type", "--clearmodifiers", "--delay", "5", "--", url], timeout=20.0)
+            _desktop_xdotool(bot_id, user, ["key", "--clearmodifiers", "Return"])
+        elif t == "back":
+            _desktop_xdotool(bot_id, user, ["key", "--clearmodifiers", "alt+Left"])
+        elif t == "reload":
+            _desktop_xdotool(bot_id, user, ["key", "--clearmodifiers", "ctrl+r"])
+        elif t == "forward":
+            _desktop_xdotool(bot_id, user, ["key", "--clearmodifiers", "alt+Right"])
+        else:
+            raise HTTPException(400, f"Unknown input type {t!r}")
+        return {"ok": True}
+
     @app.post("/api/bots/{bot_id}/screen/input", dependencies=[api])
     def screen_input(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
         user = current_user(request)
         if not eng.bots.get(bot_id, owner=user):
             raise HTTPException(404, "No such Bot.")
+        # target=desktop injects into the real X11 desktop (so taps/type land on
+        # real Chrome UI incl. address bar/tabs). Default remains the Playwright
+        # page input for backward compat.
+        if str(body.get("target") or "").lower() == "desktop":
+            try:
+                return _desktop_input(bot_id, user, body)
+            except host_mod.HostError as e:
+                raise HTTPException(400, str(e)) from e
         return eng.computer.browser.call(eng.computer.browser.screen(bot_id).user_input, body, timeout=40)
+
+    @app.post("/api/bots/{bot_id}/desktop/input", dependencies=[api])
+    def desktop_input(request: Request, bot_id: str, body: dict = Body(...)) -> dict:
+        user = current_user(request)
+        if not eng.bots.get(bot_id, owner=user):
+            raise HTTPException(404, "No such Bot.")
+        try:
+            return _desktop_input(bot_id, user, body)
+        except host_mod.HostError as e:
+            raise HTTPException(400, str(e)) from e
 
     @app.post("/api/bots/{bot_id}/takeover", dependencies=[api])
     def takeover(request: Request, bot_id: str, body: dict = Body(...)) -> dict:

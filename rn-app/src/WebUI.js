@@ -9,6 +9,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { api, conf, pluginsList, pluginInstall, pluginConnect, pluginDisconnect, pluginConfig, pluginTest, mcpList, mcpSave, mcpDelete, mcpRestart, mcpAuthStart, mcpRegistrySearch, connectorLive, connectorConnect, connectorConnectAll, connectorVerify, imageUnderstand, imageGenerate } from './session';
+import { pbRegisterExecutor, pbHandleMessage } from './phoneBrowserBus';
 import { DeviceBridge } from './Connect';
 import * as androidControl from './androidControl';
 import * as silentControl from './silentControl';
@@ -1976,7 +1977,7 @@ export function ScreenView({ bot, onClose, onHandback }) {
   const liveTimerRef = useRef(null);
   const aliveRef = useRef(true);
   const post = async (body) => {
-    try { await api('/api/bots/' + id + '/screen/input', { method: 'POST', body: JSON.stringify(body) }); }
+    try { await api('/api/bots/' + id + '/screen/input', { method: 'POST', body: JSON.stringify({ ...body, target: 'desktop' }) }); }
     catch (e) { /* ignore */ }
   };
   const ensureComputer = async () => {
@@ -2060,7 +2061,7 @@ export function ScreenView({ bot, onClose, onHandback }) {
       <View style={W.screenWrap} onLayout={(e) => setShotBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}>
         <WebView
           key={'live' + liveNonce}
-          source={{ uri: imgUrl('/api/bots/' + id + '/live') }}
+          source={{ uri: imgUrl('/api/bots/' + id + '/desktop_live') }}
           style={{ flex: 1, backgroundColor: '#000' }}
           javaScriptEnabled
           domStorageEnabled
@@ -2104,6 +2105,125 @@ export function ScreenView({ bot, onClose, onHandback }) {
       }} style={[W.wideBlack, W.wide]}>
         <Text style={W.wideBlackT}>Hand back to the Bot</Text>
       </Pressable>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- phone browser (in-app WebView)
+// PRIMARY browser surface: the phone's own Chromium engine inside ZerotheBot —
+// app-built address bar/tabs/back/forward/reload, native pinch zoom and phone
+// keyboard typing into real fields, traffic via the phone's mobile/Wi-Fi IP.
+// Bot tools drive this tab over the phonebrowser control channel
+// (phoneBrowserBus) while this screen is open, and pause automatically while
+// the user is interacting with the page. The VM MJPEG takeover (ScreenView)
+// remains the fallback for when the app is closed. Tabs preserve URLs only in
+// v1: switching tabs reloads that tab's page. No custom JavascriptInterface
+// is exposed to web content (see phoneBrowserBus.js security note).
+export function PhoneBrowserView({ conn, account, onAvatar }) {
+  const ins = useSafeAreaInsets();
+  const [tabs, setTabs] = useState([{ id: 1, url: 'https://example.com/', title: '' }]);
+  const [activeId, setActiveId] = useState(1);
+  const [addr, setAddr] = useState('https://example.com/');
+  const nextId = useRef(2);
+  const refs = useRef({});
+  const activeRef = useRef(1);
+  activeRef.current = activeId;
+  const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
+
+  const setTab = (id, url, title) => setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, url: url || t.url, title: title || t.title } : t)));
+  const goAddr = () => {
+    let u = String(addr || '').trim();
+    if (!u) return;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(u)) u = 'https://' + u;
+    setTab(activeId, u, '');
+  };
+  const newTab = () => {
+    if (tabs.length >= 5) return;
+    const id = nextId.current++;
+    setTabs((ts) => [...ts, { id, url: 'about:blank', title: 'New tab' }]);
+    setActiveId(id);
+    setAddr('');
+  };
+  const closeTab = (id) => {
+    if (tabs.length <= 1) return;
+    const rest = tabs.filter((t) => t.id !== id);
+    setTabs(rest);
+    if (id === activeId) { setActiveId(rest[0].id); setAddr(rest[0].url || ''); }
+  };
+  const injectTouchBeacon = (id) => {
+    const r = refs.current[id];
+    if (r) r.injectJavaScript("(function(){if(window.__pbTouch)return;window.__pbTouch=true;var h=function(){window.ReactNativeWebView.postMessage(JSON.stringify({pbid:'interaction'}))};document.addEventListener('touchstart',h,true);document.addEventListener('mousedown',h,true)})();true;");
+  };
+
+  useEffect(() => {
+    pbRegisterExecutor({
+      inject: (js) => { const r = refs.current[activeRef.current]; if (r) r.injectJavaScript(js); },
+    });
+    return () => pbRegisterExecutor(null);
+  }, []);
+
+  return (
+    <View style={W.screen}>
+      <WebTopBar title="Browser (this phone)" showBack conn={conn} account={account} onAvatar={onAvatar} />
+      <View style={[W.screenBar, { paddingTop: 6 }]}>
+        <Pressable onPress={() => { const r = refs.current[activeId]; if (r) r.goBack(); }} style={W.pillBtn}><Text style={W.pillBtnT}>‹</Text></Pressable>
+        <Pressable onPress={() => { const r = refs.current[activeId]; if (r) r.goForward(); }} style={W.pillBtn}><Text style={W.pillBtnT}>›</Text></Pressable>
+        <Pressable onPress={() => { const r = refs.current[activeId]; if (r) r.reload(); }} style={W.pillBtn}><Text style={W.pillBtnT}>⟳</Text></Pressable>
+        <TextInput
+          style={W.pillInput}
+          value={addr}
+          onChangeText={setAddr}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="go"
+          onSubmitEditing={goAddr}
+          placeholder="Search or type a URL"
+          placeholderTextColor={C.muted}
+        />
+        <Pressable onPress={goAddr} style={W.pillBtn}><Text style={W.pillBtnT}>Go</Text></Pressable>
+        <Pressable onPress={newTab} style={W.pillBtn} accessibilityLabel="New tab"><Text style={W.pillBtnT}>＋</Text></Pressable>
+      </View>
+      {tabs.length > 0 && (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 8, paddingVertical: 5, gap: 6 }}>
+          {tabs.map((t) => (
+            <Pressable key={t.id} onPress={() => { setActiveId(t.id); setAddr(t.url || ''); }} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, borderWidth: 1, borderColor: C.line, backgroundColor: t.id === activeId ? C.solid : C.bg }}>
+              <Text style={{ fontSize: 12, fontWeight: '600', color: t.id === activeId ? C.onSolid : C.text }} numberOfLines={1}>{String(t.title || t.url || 'New tab').slice(0, 24)}</Text>
+              {tabs.length > 1 && (
+                <Pressable onPress={() => closeTab(t.id)} hitSlop={6} accessibilityLabel="Close tab">
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: t.id === activeId ? C.onSolid : C.muted }}>×</Text>
+                </Pressable>
+              )}
+            </Pressable>
+          ))}
+        </ScrollView>
+      )}
+      <View style={{ flex: 1, backgroundColor: '#fff' }}>
+        {activeTab && (
+          <WebView
+            key={'tab' + activeTab.id}
+            ref={(r) => { refs.current[activeTab.id] = r; }}
+            source={{ uri: activeTab.url || 'about:blank' }}
+            style={{ flex: 1, backgroundColor: '#fff' }}
+            javaScriptEnabled
+            domStorageEnabled
+            allowsInlineMediaPlayback
+            mediaPlaybackRequiresUserAction={false}
+            setSupportMultipleWindows={false}
+            mixedContentMode="always"
+            originWhitelist={['*']}
+            startInLoadingState={false}
+            onNavigationStateChange={(s) => {
+              if (s.url && s.url !== 'about:blank') {
+                setTab(activeTab.id, s.url, s.title);
+                if (activeRef.current === activeTab.id) setAddr(s.url);
+              }
+            }}
+            onMessage={(e) => pbHandleMessage(e.nativeEvent.data)}
+            onLoadEnd={() => injectTouchBeacon(activeTab.id)}
+          />
+        )}
+      </View>
+      <Text style={[W.mutedC, { paddingHorizontal: 14, paddingTop: 4, paddingBottom: 8 + (ins?.bottom || 0) }]}>Your real phone browser inside ZerotheBot. While you use it, your Bots can drive this tab for you — and pause the moment you touch the page.</Text>
     </View>
   );
 }
