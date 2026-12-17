@@ -1698,6 +1698,95 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         scr.pending_login_domain = ""
         return saved
 
+    # -- Phone browser (the in-app WebView browser on the user's phone) -----
+    # Same Bot brain and tool logic as the VM browser; only the surface
+    # differs (the phone's own Chromium engine, its own IP, real phone
+    # chrome). Commands ride core/phonebrowser.py; when the owner's app is
+    # not connected/open these fail clearly and the VM browser tools below
+    # remain the fallback. Perception on this surface is DOM/text based
+    # (phone_snapshot lists labelled interactive elements + page text);
+    # there is no pixel screenshot in v1.
+    def _pb_run(ctx: ToolContext, cmd: str, args: dict):
+        from core import phonebrowser as _pbmod
+        ok, data, err = _pbmod.run_command(str(ctx.bot.get("owner") or ""), cmd, args)
+        if not ok:
+            return ToolResult(err, is_error=True)
+        return data
+
+    def _pb_headline(data: object, fallback: str) -> str:
+        if isinstance(data, dict):
+            bits = [fallback]
+            if data.get("url"):
+                bits.append(f"URL: {data['url']}")
+            if data.get("title"):
+                bits.append(f"Title: {data['title']}")
+            return "\n".join(bits)
+        return fallback
+
+    def pb_navigate(ctx: ToolContext, a: dict) -> ToolResult:
+        data = _pb_run(ctx, "navigate", {"url": a["url"]})
+        if isinstance(data, ToolResult):
+            return data
+        return ToolResult(_pb_headline(data, f"Phone browser opened {a['url']}."), url=(data or {}).get("url", "") if isinstance(data, dict) else "")
+
+    add("phone_navigate", "Open a URL in the browser inside the user's ZerotheBot phone app (real phone Chrome: phone IP, phone-sized rendering). Use when the phone browser is connected and the task fits the user's own phone sessions; otherwise use browser_goto (VM browser). Returns the new URL/title; follow with phone_snapshot to perceive the page.",
+        {"url": s("URL")}, ["url"], pb_navigate, read_only=True, label=lambda a: f"Phone open {short(a.get('url', ''), 60)}")
+
+    def pb_snapshot(ctx: ToolContext, a: dict) -> ToolResult:
+        data = _pb_run(ctx, "get_text", {})
+        if isinstance(data, ToolResult):
+            return data
+        lines = [_pb_headline(data, "Phone browser page:"), "Interactive elements in view (click by their visible text with phone_click):"]
+        for el in (data.get("elements") or [])[:60] if isinstance(data, dict) else []:
+            lines.append(f"- {el.get('tag', '?')} \"{short(str(el.get('text', '')), 60)}\"" + (f" [{el['type']}]" if el.get("type") else ""))
+        lines.append("---\nPage text:\n" + (str(data.get("text", ""))[:6000] if isinstance(data, dict) else ""))
+        return ToolResult("\n".join(lines), data="\n".join(lines), url=(data or {}).get("url", "") if isinstance(data, dict) else "", untrusted="web page (phone browser)")
+
+    add("phone_snapshot", "Perceive the page currently open in the phone-app browser: URL, title, labelled interactive elements (links/buttons/fields by visible text) and page text. Always snapshot before clicking or typing on the phone surface; re-snapshot after every action.",
+        {}, [], pb_snapshot, read_only=True, label=lambda a: "Read phone page")
+
+    def pb_click(ctx: ToolContext, a: dict) -> ToolResult:
+        data = _pb_run(ctx, "click_text", {"text": a["text"]})
+        if isinstance(data, ToolResult):
+            return data
+        return ToolResult(_pb_headline(data, f"Phone browser clicked \"{a['text']}\"."), url=(data or {}).get("url", "") if isinstance(data, dict) else "")
+
+    add("phone_click", "Click the element currently visible in the phone-app browser whose visible text matches (scrolls it into view first). Identify the target from the latest phone_snapshot by its label — never guess. Re-snapshot after clicking.",
+        {"text": s("Visible element text")}, ["text"], pb_click,
+        risk=lambda a: Risk("write", f"Click \"{short(a.get('text', ''), 60)}\" in the phone browser"), label=lambda a: f"Phone click {short(a.get('text', ''), 40)}")
+
+    def pb_tap(ctx: ToolContext, a: dict) -> ToolResult:
+        data = _pb_run(ctx, "tap_xy", {"fx": a["fx"], "fy": a["fy"]})
+        if isinstance(data, ToolResult):
+            return data
+        return ToolResult(_pb_headline(data, "Phone browser tapped."), url=(data or {}).get("url", "") if isinstance(data, dict) else "")
+
+    add("phone_tap", "Tap a point in the phone-app browser given as fractions of the viewport (fx, fy in 0..1: 0,0 top-left, 0.5,0.5 centre). Prefer phone_click by text; use coordinates only for controls with no text.",
+        {"fx": i("X fraction 0..1"), "fy": i("Y fraction 0..1")}, ["fx", "fy"], pb_tap,
+        risk=lambda a: Risk("write", "Tap a point in the phone browser"), label=lambda a: "Phone tap")
+
+    def pb_type(ctx: ToolContext, a: dict) -> ToolResult:
+        data = _pb_run(ctx, "type", {"text": a["text"], "submit": bool(a.get("submit")), "by_text": a.get("by_text", "")})
+        if isinstance(data, ToolResult):
+            return data
+        extra = ""
+        if isinstance(data, dict) and data.get("value") is not None:
+            extra = f" Field now shows: {short(str(data['value']), 120)}"
+        return ToolResult(_pb_headline(data, "Typed into the phone browser field.") + extra, url=(data or {}).get("url", "") if isinstance(data, dict) else "")
+
+    add("phone_type", "Type text into the focused field (or the field labelled by_text) in the phone-app browser, human-paced. Never type passwords here — sign-in credentials go through secure cards/login flows only. Returns the field readback; verify it before submitting. Set submit=true to press Enter after typing.",
+        {"text": s("Text to type"), "submit": b("Press Enter after typing"), "by_text": s("Visible label of the field to focus first (optional)")}, ["text"], pb_type,
+        risk=lambda a: Risk("write", f"Type into a phone browser field: \"{short(a.get('text', ''), 40)}\""), label=lambda a: f"Phone type {short(a.get('text', ''), 30)}")
+
+    def pb_scroll(ctx: ToolContext, a: dict) -> ToolResult:
+        data = _pb_run(ctx, "scroll", {"dy": int(a.get("dy") or 600)})
+        if isinstance(data, ToolResult):
+            return data
+        return ToolResult(_pb_headline(data, "Phone browser scrolled."), url=(data or {}).get("url", "") if isinstance(data, dict) else "")
+
+    add("phone_scroll", "Scroll the page open in the phone-app browser (dy positive = down, negative = up). Re-snapshot after scrolling to perceive new content.",
+        {"dy": i("Pixels to scroll, default 600")}, [], pb_scroll, read_only=True, label=lambda a: "Phone scroll")
+
     def observe(ctx: ToolContext, scr: Screen, state: dict, headline: str) -> ToolResult:
         host = host_of(state.get("url", ""))
         blocks = br.call(scr.detect_block, timeout=20)

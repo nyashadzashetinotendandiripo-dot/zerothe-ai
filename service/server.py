@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from core import APP_NAME, VERSION, attachments as attachments_mod, backup as backup_mod, commands, packages, paths, push, secrets, skills as skills_mod
 from core import auth as auth_mod
 from core import egress_gateway as egress_mod
+from core import phonebrowser as phonebrowser_mod
 from core import connectors as connectors_mod
 from core import skillpacks as skillpacks_mod
 from core import email_connector as email_mod
@@ -2416,6 +2417,34 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             "</script></body></html>"
         )
         return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+    # --- Phone browser control channel (in-app WebView browser, primary surface)
+    # The app polls for Bot-issued commands and posts results back; Bot tools
+    # route here when the owner's app is connected (core/phonebrowser.py),
+    # otherwise they use the VM browser above. Plain HTTPS request/response —
+    # the publisher blocks WebSocket upgrades on every port.
+    @app.post("/api/phonebrowser/register", dependencies=[api])
+    def phonebrowser_register(request: Request, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
+        phonebrowser_mod.register(user, str(body.get("session") or ""),
+                                  bool(body.get("has_webview")), bool(body.get("user_driving")))
+        return {"ok": True, "status": phonebrowser_mod.status_for(user)}
+
+    @app.get("/api/phonebrowser/commands", dependencies=[api])
+    def phonebrowser_commands(request: Request, session: str = "", after: int = 0) -> dict:
+        user = current_user(request)
+        return {"commands": phonebrowser_mod.poll(user, session, after)}
+
+    @app.post("/api/phonebrowser/result", dependencies=[api])
+    def phonebrowser_result(request: Request, body: dict = Body(default={})) -> dict:
+        user = current_user(request)
+        ok = phonebrowser_mod.submit_result(user, str(body.get("session") or ""),
+                                            int(body.get("id") or 0), bool(body.get("ok")), body.get("data"))
+        return {"ok": ok}
+
+    @app.get("/api/phonebrowser/status", dependencies=[api])
+    def phonebrowser_status(request: Request) -> dict:
+        return phonebrowser_mod.status_for(current_user(request))
 
     @app.post("/api/bots/{bot_id}/screen/input", dependencies=[api])
     def screen_input(request: Request, bot_id: str, body: dict = Body(...)) -> dict:

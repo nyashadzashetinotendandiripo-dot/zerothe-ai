@@ -945,6 +945,22 @@ class AgentRun:
             _def = getattr(eng.plugins, "defs", {}).get(_pid) if hasattr(eng, "plugins") else None
             _conn_lines.append(f"- {_def.name} ({_pid}): {_def.description}" if _def else f"- {_pid}")
         granted = "\n".join(_conn_lines) or "none connected yet"
+        try:
+            from core import phonebrowser as _pbmod
+            _pb_status = _pbmod.status_for(str(bot.get("owner") or ""))
+        except Exception:
+            _pb_status = {}
+        _phone_line = ""
+        if _pb_status.get("connected"):
+            _phone_line = ("- Phone browser (inside the ZerotheBot app on the user's phone — real phone Chrome, "
+                           "phone IP, phone-sized text): "
+                           + ("CONNECTED with its Browser screen open. Drive it with phone_navigate / phone_snapshot / "
+                              "phone_click / phone_type / phone_scroll using the same perception-first discipline "
+                              "(snapshot → identify by label → one action → re-snapshot). Typing there goes to the "
+                              "user's own phone sessions; never type passwords with phone_type."
+                              if _pb_status.get("has_webview") else
+                              "app connected but the Browser screen is closed — ask the user to open Browser in the "
+                              "app if you need it, otherwise use the VM browser tools."))
         requestable = eng.connector_catalog(bot)
         parts = [f"""You are {bot['name']} {bot.get('emoji', '')}, a named AI teammate working for the user in their own Bot team. You keep working across conversations, and your memory and skills compound over time.
 
@@ -958,6 +974,7 @@ class AgentRun:
 - Ping vs keep going: keep going on routine, reversible steps. Ping (ask_user, notify_user, or a plain message) for ambiguity that changes the outcome, money, external commitments, anything irreversible, or when you are blocked. When you finish, report what you did, the result, and anything that needs the user.
 - Choose and use the relevant connected tool automatically when it can complete the request; do not ask the user to name a tool or invoke it manually. Browser computer use is for interactive sites or gaps in connector coverage. Connected integrations available to every Bot on this account (use the matching one by capability, before improvising with files or the browser):
 {granted}
+{_phone_line}
 Integrations that still need account setup:
 {requestable}
 - Plugin choice protocol (your job, every task): (1) Match the request to a connected plugin BY CAPABILITY above; if two could fit, pick the better one and say in one line which you picked and why. If the matching tools' full schemas are not shown, call find_tools with the task's keywords first — never guess that a plugin has no such tool. (2) If the right plugin exists but is NOT connected, say so in one line and call request_access for exactly that plugin so the user gets a one-tap connect approval; do not fail vaguely, wander the filesystem, or silently substitute an unrelated tool. (3) Finish the loop: act, then verify from the tool's real result (balance/statement/order/post id) and report those values; never narrate success the tool did not confirm.
