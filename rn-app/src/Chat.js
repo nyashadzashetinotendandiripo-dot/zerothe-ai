@@ -648,6 +648,8 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   const busyRef = useRef(null);
   busyRef.current = busy;
   const atBottom = useRef(true);        // only auto-scroll when the user is already at the bottom
+  const [showJump, setShowJump] = useState(false);
+  const prevMsgCountRef = useRef(0);
   // ---- new frontend feature state ----
   const [theme, setTheme] = useState('light');   // 'light' | 'dark'
   const pickTheme = (next) => { applyTheme(next); setTheme(next); };
@@ -706,20 +708,42 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
   }, []);
   // scrollToEnd can throw when the list has no rows yet (or is mid-measure), and
   // that throw happens in a native callback where React cannot catch it.
-  const scrollEnd = useCallback(() => {
-    if (atBottom.current) {
-      try { if (listRef.current) listRef.current.scrollToEnd({ animated: false }); } catch (e) { /* not laid out yet */ }
-    }
+  const scrollEnd = useCallback((force) => {
+    const forced = force === true;
+    if (!forced && !atBottom.current) return;
+    const doScroll = () => {
+      try { if (listRef.current) listRef.current.scrollToEnd({ animated: forced }); } catch (e) { /* not laid out yet */ }
+    };
+    doScroll();
+    // Retry once after layout settles (Android FlatList often ignores first call).
+    requestAnimationFrame(() => { doScroll(); });
   }, []);
+  const forceScrollToBottom = useCallback(() => {
+    atBottom.current = true;
+    setShowJump(false);
+    scrollEnd(true);
+    setTimeout(() => { try { if (listRef.current) listRef.current.scrollToEnd({ animated: true }); } catch (e) {} }, 120);
+  }, [scrollEnd]);
   const onScroll = useCallback((e) => {
     // Decide whether the user is still at the bottom: if the visible window
-    // reaches within 40 px of the content end, new messages can autoscroll.
+    // reaches within 120 px of the content end, new messages can autoscroll.
     const layout = e.nativeEvent.layoutMeasurement;
     const content = e.nativeEvent.contentSize;
     const offset = e.nativeEvent.contentOffset.y;
     const bottom = content.height - layout.height - offset;
-    atBottom.current = bottom <= 40;
+    const near = bottom <= 120;
+    atBottom.current = near;
+    setShowJump((prev) => (prev === !near ? prev : !near));
   }, []);
+  useEffect(() => {
+    const grew = items.length > prevMsgCountRef.current;
+    prevMsgCountRef.current = items.length;
+    if (grew && atBottom.current) {
+      // New message/output arrived while user is at/near bottom -> follow.
+      requestAnimationFrame(() => scrollEnd(false));
+      setTimeout(() => { if (atBottom.current) scrollEnd(false); }, 120);
+    }
+  }, [items.length, scrollEnd]);
 
   const applySigRef = useRef('');
   const apply = useCallback((d, quiet) => {
@@ -793,6 +817,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     setBusy(null);
     setExecOpen(false);
     setErr('');
+    atBottom.current = true;
+    setShowJump(false);
+    prevMsgCountRef.current = 0;
     (async () => {
       // First, try a fast load with a short timeout so the screen isn't blank.
       try {
@@ -1083,7 +1110,9 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
       const nextQueue = [...pending, queued];
       failedRequestRef.current = nextQueue;
       setText(''); setAttachments([]); setReplyTo(null); setErr(nextQueue.length + ' messages are saved on this device and waiting to retry.');
+      atBottom.current = true; setShowJump(false);
       setItems((prev) => [...prev, { id: 'pending-' + requestId, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }]);
+      setTimeout(() => { try { if (listRef.current) listRef.current.scrollToEnd({ animated: true }); } catch (e) {} }, 60);
       try {
         if (FileSystem.documentDirectory) await FileSystem.writeAsStringAsync(pendingMessageFile(thread.id), JSON.stringify(nextQueue), { encoding: FileSystem.EncodingType.UTF8 });
         else Alert.alert('Message is not saved offline', 'Keep ZerotheBot open until the saved message queue can be sent.');
@@ -1102,7 +1131,11 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
     // Show the message immediately (WhatsApp does), then replace it with the
     // server's row as soon as the POST returns or a poll sees it.
     const tmp = 'tmp' + Date.now() + Math.random().toString(36).slice(2, 6);
-    if (!retryPayload) setItems((prev) => [...prev, { id: tmp, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }]);
+    if (!retryPayload) {
+      atBottom.current = true; setShowJump(false);
+      setItems((prev) => [...prev, { id: tmp, type: 'user', text: snapshot, requestId, ts: Date.now() / 1000, pending: true }]);
+      setTimeout(() => { try { if (listRef.current) listRef.current.scrollToEnd({ animated: true }); } catch (e) {} }, 60);
+    }
     try {
       // The POST is the one call that must not hang: a stuck request used to
       // leave the bubble saying "sending" with no way out.
@@ -1859,11 +1892,17 @@ function ChatScreen({ thread, threads, botId, approvalMode = 'ask', botName: pro
             updateCellsBatchingPeriod={50}
             removeClippedSubviews={Platform.OS === 'android'}
             onContentSizeChange={scrollEnd}
+            onLayout={() => { if (atBottom.current) scrollEnd(false); }}
             onScroll={onScroll}
             ListEmptyComponent={!busy ? <Text style={st.empty}>Ask {botName} anything.</Text> : null}
           />
         )}
         {!loading && turnFailed && !busy ? <View style={{marginHorizontal:14,marginBottom:8,padding:12,borderRadius:14,backgroundColor:'#FDECEC',flexDirection:'row',alignItems:'center',gap:10}}><Text style={{color:'#9F252A',fontSize:12,flex:1}}>The last execution did not complete. Review its messages and retry the latest text request.</Text><Pressable onPress={retryLastTurn} style={{paddingHorizontal:12,paddingVertical:8,borderRadius:18,backgroundColor:'#2563EB'}}><Text style={{color:'#fff',fontWeight:'800',fontSize:12}}>Retry</Text></Pressable></View> : null}
+        {showJump && !loading && items.length > 0 ? (
+          <Pressable onPress={forceScrollToBottom} style={{ position: 'absolute', right: 16, bottom: 12, backgroundColor: CARD, borderWidth: 1, borderColor: LINE, borderRadius: 18, paddingHorizontal: 12, paddingVertical: 8, shadowColor: '#000', shadowOpacity: 0.12, shadowRadius: 6, elevation: 3 }} accessibilityLabel="Jump to latest message">
+            <Text style={{ color: ACCENT, fontWeight: '800', fontSize: 12 }}>? Latest</Text>
+          </Pressable>
+        ) : null}
       </View>
 
       {!!busy && (() => {
