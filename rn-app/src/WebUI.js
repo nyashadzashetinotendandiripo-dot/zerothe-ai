@@ -180,10 +180,10 @@ const W = StyleSheet.create({
   tileVal: { color: C.text, fontSize: 28, fontWeight: '800', letterSpacing: -0.8 },
   tileSub: { color: C.faint, fontSize: 11.5, marginTop: 4, fontWeight: '600' },
   teamCard: { flexGrow: 1, width: '47.6%', backgroundColor: C.card, borderColor: C.line, borderWidth: 1, borderRadius: C.radiusL, padding: 12, flexDirection: 'row', gap: 10, alignItems: 'center' },
-  teamEmoji: { width: 38, height: 38, borderRadius: 13, backgroundColor: C.panel, alignItems: 'center', justifyContent: 'center', fontSize: 20 },
+  teamEmoji: { width: 38, height: 38, borderRadius: 10, backgroundColor: C.panel, alignItems: 'center', justifyContent: 'center', fontSize: 20 },
   teamName: { color: C.text, fontWeight: '700', fontSize: 13.5, flexShrink: 1 },
   teamJob: { color: C.muted, fontSize: 11.5, flexShrink: 1 },
-  appCard: { backgroundColor: '#F2F6FF', borderColor: C.primaryBorder, borderWidth: 1, borderRadius: C.radius, padding: 12, marginHorizontal: 14, marginBottom: 8 },
+  appCard: { backgroundColor: C.card, borderColor: C.line, borderWidth: 1, borderRadius: C.radius, padding: 12, marginHorizontal: 14, marginBottom: 8 },
   appSummary: { color: C.text, fontSize: 13.5, fontWeight: '700' },
   appMeta: { color: C.muted, fontSize: 12, marginTop: 2 },
   feedRow: { flexDirection: 'row', gap: 9, paddingHorizontal: 18, paddingVertical: 9, borderBottomWidth: 0 },
@@ -1464,7 +1464,7 @@ export function WorkflowView({ bots, conn, account, onAvatar }) {
                   </View>
                 </View>
               </View>
-              <Text style={W.mutedC}>Create your first workflow above to get started.</Text>
+              <Text style={W.mutedC}>No workflows yet. Create one above.</Text>
             </>
           )}
           </>

@@ -1086,9 +1086,9 @@ function Login({ onDone }) {
 function NewBotModal({ onDone, onHire, templates }) {
   const [name, setName] = useState('');
   const [job, setJob] = useState('');
-  const [em, setEm] = useState('🤖');
+    const [em, setEm] = useState('??');
   const [tpl, setTpl] = useState(null);
-  const EMOJIS = ['🤖', '🧠', '📬', '🛍', '📊', '🧾', '🔍', '✍️', '📅', '🌐', '💼', '🧹'];
+  const EMOJIS = ['??', '??', '??', '??', '??', '??', '???', '?', '??', '??', '??', '??'];
   const picked = (templates || []).find((t) => t.id === tpl) || null;
   const ready = picked ? true : !!name.trim();
   return (
@@ -1098,12 +1098,12 @@ function NewBotModal({ onDone, onHire, templates }) {
         <Text style={l.lbl}>Start from</Text>
         <ScrollView keyboardShouldPersistTaps="handled" horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 2, paddingRight: 8 }}>
           <Pressable onPress={() => setTpl(null)} style={[m.chip, !tpl && m.chipOn]}>
-            <Text style={{ fontSize: 15 }}>✏️</Text>
+            <Text style={{ fontSize: 15 }}>?</Text>
             <Text style={[m.chipT, !tpl && m.chipTOn]}>Blank</Text>
           </Pressable>
           {(templates || []).map((t) => (
             <Pressable key={t.id} onPress={() => { setTpl(t.id); if (!name.trim()) setName(''); }} style={[m.chip, tpl === t.id && m.chipOn]}>
-              <Text style={{ fontSize: 15 }}>{t.emoji || '🤖'}</Text>
+              <Text style={{ fontSize: 15 }}>{t.emoji || '??'}</Text>
               <Text style={[m.chipT, tpl === t.id && m.chipTOn]} numberOfLines={1}>{t.name}</Text>
             </Pressable>
           ))}
