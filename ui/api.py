@@ -76,7 +76,7 @@ class Api(QObject):
         self._pool.setMaxThreadCount(8)
         self._next = 0
         self._cbs: dict[int, tuple[Callable | None, Callable | None]] = {}
-        self._client = httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0))
+        self._client = httpx.Client(timeout=httpx.Timeout(30.0, connect=8.0))
 
     # -- plumbing -----------------------------------------------------------------
     @property
@@ -90,7 +90,7 @@ class Api(QObject):
             files: Any = None, raw: bool = False, timeout: float | None = None) -> Any:
         try:
             r = self._client.request(method, self.conn.base + path, headers=self.headers, json=json_body if content is None and files is None else None,
-                                     params=params, content=content, files=files, timeout=timeout or 120.0)
+                                     params=params, content=content, files=files, timeout=timeout or 30.0)
         except httpx.ConnectError as e:
             raise ApiError("Cannot reach the Bot service. Is it running?") from e
         except httpx.HTTPError as e:

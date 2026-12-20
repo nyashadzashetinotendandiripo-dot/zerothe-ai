@@ -112,16 +112,46 @@ class Controller(QObject):
         self.events.received.connect(self.store.on_event)
         self.events.connection.connect(self.store.set_connected)
         self.events.start()
-        try:
-            d = self.api.call("GET", "/api/bootstrap")
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(None, APP_NAME, f"Could not reach the service at {conn.url}:\n\n{e}")
+        # Fetch bootstrap off the UI thread so the window/splash stays responsive.
+        if self.splash is None:
+            self.splash = Splash("Connecting to ZerotheBot...")
+            self.splash.show()
+        else:
+            self.splash.l.setText("Connecting to ZerotheBot...")
+            self.splash.show()
+
+        class _Boot(QThread):
+            ok = Signal(object)
+            err = Signal(str)
+            def __init__(self, api):
+                super().__init__()
+                self.api = api
+            def run(self):
+                try:
+                    self.ok.emit(self.api.call("GET", "/api/bootstrap", timeout=20))
+                except Exception as e:  # noqa: BLE001
+                    self.err.emit(str(e) or type(e).__name__)
+        self._boot = _Boot(self.api)
+        def _ok(d):
+            if self.splash:
+                self.splash.close()
+                self.splash = None
+            self._finish_connect(conn, d)
+        def _err(msg):
+            if self.splash:
+                self.splash.close()
+                self.splash = None
+            QMessageBox.critical(None, APP_NAME, f"Could not reach the service at {conn.url}:\n\n{msg}")
             if conn.mode == "remote":
                 save_ui_config({**load_ui_config(), "mode": "local"})
                 self.start_local()
             else:
                 self.app.quit()
-            return
+        self._boot.ok.connect(_ok)
+        self._boot.err.connect(_err)
+        self._boot.start()
+
+    def _finish_connect(self, conn: Connection, d: dict) -> None:
         self.store.apply_bootstrap(d)
         self.store.connected = True
         theme_name = d["settings"].get("theme", "dark")
