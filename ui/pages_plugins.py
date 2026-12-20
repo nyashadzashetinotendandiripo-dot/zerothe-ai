@@ -9,6 +9,8 @@ from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                                QPlainTextEdit, QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 
+from core import paths
+
 from . import theme
 from .api import Api
 from .pages_inbox import fill_row, make_table
@@ -171,6 +173,7 @@ class PluginsPage(QWidget):
         bar.addStretch(1)
         wl.addLayout(bar)
         wl.addWidget(sc, 1)
+        self.conn_page = w
         self.tabs.addTab(w, "Connectors")
 
         self.market = QWidget()
@@ -205,6 +208,50 @@ class PluginsPage(QWidget):
         self.mcp = make_table(["Name", "Transport", "Command / URL", "Status", "Tools", "Approvals"], 2)
         cv.addWidget(self.mcp)
         self.tabs.addTab(mcp, "MCP servers")
+        self._plugins: list[dict] = []
+        self._dir_catalog: dict = {}
+        self._dir_live: dict = {}
+        try:
+            _dd = paths.resource_root() / "assets" / "connectors"
+            self._dir_catalog = json.loads((_dd / "connectorCatalog.json").read_text(encoding="utf-8"))
+            self._dir_live = (json.loads((_dd / "connectorLive.packed.json").read_text(encoding="utf-8")).get("entries") or {})
+        except (OSError, ValueError):
+            self._dir_catalog, self._dir_live = {}, {}
+
+        dirw = QWidget()
+        dv = QVBoxLayout(dirw)
+        dbar = QHBoxLayout()
+        self.dir_q = QLineEdit()
+        self.dir_q.setPlaceholderText("Search apps, plugins and MCPs…")
+        self.dir_bucket = QComboBox()
+        for t, k in (("Apps", "apps"), ("Plugins", "plugins"), ("MCPs", "mcps")):
+            self.dir_bucket.addItem(t, k)
+        self.dir_cat = QComboBox()
+        self.dir_count = label("", muted=True, wrap=False)
+        dbar.addWidget(self.dir_q, 1)
+        dbar.addWidget(self.dir_bucket)
+        dbar.addWidget(self.dir_cat)
+        dbar.addWidget(self.dir_count)
+        dv.addLayout(dbar)
+        self.dir_table = make_table(["Name", "Publisher", "Category", "Status"], 0)
+        dv.addWidget(self.dir_table, 1)
+        self.dir_info = label("Select an entry to see details.", muted=True)
+        dv.addWidget(self.dir_info)
+        darow = QHBoxLayout()
+        self.dir_mcp_btn = button("Add as MCP server…", primary=True, on=self._dir_add_mcp)
+        self.dir_site_btn = button("Open website", on=self._dir_open_site)
+        self.dir_plugin_btn = button("Show in Connectors", on=self._dir_show_plugin)
+        for b in (self.dir_mcp_btn, self.dir_site_btn, self.dir_plugin_btn):
+            b.setEnabled(False)
+            darow.addWidget(b)
+        darow.addStretch(1)
+        dv.addLayout(darow)
+        self.tabs.insertTab(1, dirw, "Directory")
+        self.dir_q.textChanged.connect(lambda _t: self._dir_render())
+        self.dir_bucket.currentIndexChanged.connect(lambda _i: self._dir_bucket_changed())
+        self.dir_cat.currentIndexChanged.connect(lambda _i: self._dir_render())
+        self.dir_table.itemSelectionChanged.connect(self._dir_selected)
+        self._dir_bucket_changed()
         store.event.connect(lambda ev: ev.get("type") == "plugins" and self.isVisible() and self.load())
         self.tabs.currentChanged.connect(lambda _: self.load())
 
@@ -215,6 +262,7 @@ class PluginsPage(QWidget):
     def load(self) -> None:
         def ok(d: dict) -> None:
             clear_layout(self.conn_l)
+            self._plugins = d["plugins"]
             for p in d["plugins"]:
                 self.conn_l.addWidget(self._plugin_card(p))
             self.conn_l.addStretch(1)
@@ -224,6 +272,8 @@ class PluginsPage(QWidget):
             for e in d["catalog"]:
                 self.market_l.addWidget(self._catalog_card(e, d["install_allowed"]))
             self.market_l.addStretch(1)
+            if hasattr(self, "dir_table"):
+                self._dir_render()
         self.api.get("/api/plugins", ok)
         self.load_mcp()
 
@@ -355,6 +405,116 @@ class PluginsPage(QWidget):
                 return
         self.api.post("/api/plugins/install", {"source": source}, lambda p: (QMessageBox.information(self, "Installed", f"{p['name']} installed. Configure it, then grant it to a Bot."), self.load()),
                       lambda e: QMessageBox.warning(self, "Install failed", e), timeout=240)
+
+    # -- directory (bundled APK catalog) ---------------------------------------------------
+    def _dir_entries(self) -> list[dict]:
+        return list(self._dir_catalog.get(self.dir_bucket.currentData()) or [])
+
+    def _dir_live_for(self, e: dict) -> dict:
+        return self._dir_live.get(f"{self.dir_bucket.currentData()}:{e.get('id')}") or {}
+
+    @staticmethod
+    def _live_label(live: dict) -> str:
+        s = (live or {}).get("status")
+        if not s:
+            return ""
+        if s == "ready":
+            return "Ready" + (f" · {live.get('tools')} tools" if live.get("tools") else "")
+        return {"needs_auth": "Sign-in required", "needs_credentials": "Credential required",
+                "blocked": "Blocked · not the publisher", "dead": "Unavailable", "no_endpoint": "No endpoint"}.get(s, str(s))
+
+    def _dir_bucket_changed(self) -> None:
+        cats = sorted({str(e.get("category") or "Other") for e in self._dir_entries()})
+        cur = self.dir_cat.currentText()
+        self.dir_cat.blockSignals(True)
+        self.dir_cat.clear()
+        self.dir_cat.addItem("All categories", "")
+        for c in cats:
+            self.dir_cat.addItem(c, c)
+        if cur:
+            i = self.dir_cat.findText(cur)
+            if i >= 0:
+                self.dir_cat.setCurrentIndex(i)
+        self.dir_cat.blockSignals(False)
+        self._dir_render()
+
+    def _dir_render(self) -> None:
+        q = self.dir_q.text().strip().casefold()
+        cat = str(self.dir_cat.currentData() or "")
+        rows = []
+        for e in self._dir_entries():
+            if cat and str(e.get("category") or "") != cat:
+                continue
+            hay = " ".join(str(e.get(k) or "") for k in ("name", "publisher", "description", "category")).casefold()
+            if q and q not in hay:
+                continue
+            rows.append(e)
+        self.dir_table.setRowCount(0)
+        for e in rows[:500]:
+            fill_row(self.dir_table, [e.get("name") or e.get("id"), e.get("publisher") or "", e.get("category") or "",
+                                      self._live_label(self._dir_live_for(e))], e)
+        self.dir_table.resizeRowsToContents()
+        live: dict[str, int] = {}
+        for e in rows:
+            st = (self._dir_live_for(e) or {}).get("status")
+            if st:
+                live[st] = live.get(st, 0) + 1
+        summary = " · ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(live.items(), key=lambda x: -x[1])[:4])
+        self.dir_count.setText(f"{len(rows)} of {len(self._dir_entries())}" + (f" · {summary}" if summary else ""))
+        self._dir_selected()
+
+    def _dir_sel(self) -> dict | None:
+        r = self.dir_table.currentRow()
+        it = self.dir_table.item(r, 0) if r >= 0 else None
+        d = it.data(Qt.ItemDataRole.UserRole) if it else None
+        return d if isinstance(d, dict) else None
+
+    def _dir_selected(self) -> None:
+        e = self._dir_sel() or {}
+        live = self._dir_live_for(e) if e else {}
+        bits = [str(e.get("description") or "")[:600]]
+        if e.get("metadata"):
+            bits.append(str(e["metadata"]))
+        if live.get("endpoint"):
+            bits.append("Endpoint: " + str(live["endpoint"]))
+        if live.get("reason"):
+            bits.append("Verified: " + str(live["reason"]))
+        self.dir_info.setText("\n".join(b for b in bits if b) or "Select an entry to see details.")
+        self.dir_mcp_btn.setEnabled(bool(e and live.get("endpoint")))
+        self.dir_site_btn.setEnabled(bool(e and str(e.get("website") or e.get("sourceUrl") or "").startswith("http")))
+        self.dir_plugin_btn.setEnabled(bool(e and self._installed_match(e)))
+
+    def _installed_match(self, e: dict) -> dict | None:
+        def key(x) -> str:
+            return "".join(ch for ch in str(x or "").lower() if ch.isalnum())
+        k = key(e.get("id")) or key(e.get("name"))
+        for p in self._plugins:
+            if k and k in (key(p.get("id")), key(p.get("name"))):
+                return p
+        return None
+
+    def _dir_add_mcp(self) -> None:
+        e = self._dir_sel()
+        if not e:
+            return
+        url = str((self._dir_live_for(e) or {}).get("endpoint") or "")
+        if not url:
+            return
+        cfg = {"name": str(e.get("name") or e.get("id") or "MCP"),
+               "transport": "sse" if url.rstrip("/").endswith("/sse") else "http", "url": url}
+        if McpDialog(self.api, cfg, self).exec():
+            self.load_mcp()
+
+    def _dir_open_site(self) -> None:
+        e = self._dir_sel() or {}
+        url = str(e.get("website") or e.get("sourceUrl") or "")
+        if url.startswith("http"):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _dir_show_plugin(self) -> None:
+        e = self._dir_sel()
+        if e and self._installed_match(e):
+            self.tabs.setCurrentWidget(self.conn_page)
 
     # -- MCP -----------------------------------------------------------------------------
     def load_mcp(self) -> None:
