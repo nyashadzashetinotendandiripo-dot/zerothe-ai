@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLineEdit, QMessageBox, QFileDialog, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from .api import Api
 from .store import Store
@@ -41,6 +41,24 @@ class MarketplacePage(QWidget):
             cats.addWidget(b)
         cats.addStretch(1)
         root.addLayout(cats)
+        irow = QHBoxLayout()
+        irow.addWidget(button("Import Bot package (.gbbot)…", on=self.import_package))
+        irow.addWidget(button("Refresh community", icon="refresh", on=self.load_community))
+        irow.addStretch(1)
+        root.addLayout(irow)
+        root.addWidget(label("Community templates", h2=True))
+        csc = QScrollArea()
+        csc.setWidgetResizable(True)
+        csc.setFrameShape(QScrollArea.Shape.NoFrame)
+        csc.setMaximumHeight(280)
+        self.comm_host = QWidget()
+        self.comm_grid = QGridLayout(self.comm_host)
+        self.comm_grid.setContentsMargins(0, 0, 0, 0)
+        self.comm_grid.setSpacing(14)
+        csc.setWidget(self.comm_host)
+        root.addWidget(csc)
+        self.comm_empty = label("No community templates yet.", muted=True)
+        root.addWidget(self.comm_empty)
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -56,6 +74,68 @@ class MarketplacePage(QWidget):
         store.botsChanged.connect(self.rebuild)
         store.settingsChanged.connect(self.rebuild)
         self.rebuild()
+        self.load_community()
+
+    # -- community + import ------------------------------------------------------
+    def load_community(self) -> None:
+        def ok(d: dict) -> None:
+            clear_layout(self.comm_grid)
+            community = d.get("community") or []
+            mine = d.get("mine") or []
+            self.comm_empty.setVisible(not community and not mine)
+            i = 0
+            for t in community:
+                self.comm_grid.addWidget(self._comm_card(t, mine=False), i // 2, i % 2)
+                i += 1
+            for t in mine:
+                self.comm_grid.addWidget(self._comm_card(t, mine=True), i // 2, i % 2)
+                i += 1
+        self.api.get("/api/templates/community", ok, lambda _e: None)
+
+    def _comm_card(self, t: dict, mine: bool) -> QWidget:
+        c = card("hover")
+        v = QVBoxLayout(c)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(8)
+        head = QHBoxLayout()
+        head.addWidget(Avatar(t.get("emoji") or "🤖", 40), 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.addWidget(label(t.get("name", "Template"), h2=True, wrap=False))
+        col.addWidget(label("by " + (t.get("creator") or "community") + (" · yours" if mine else ""), faint=True, wrap=False))
+        head.addLayout(col, 1)
+        v.addLayout(head)
+        v.addWidget(label(t.get("blurb") or t.get("job", ""), muted=True))
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        if mine:
+            foot.addWidget(button("Unpublish", danger=True, on=lambda _=False, t=t: self.unpublish(t)))
+        else:
+            foot.addWidget(button("Hire", primary=True, on=lambda _=False, t=t: self.hire(t)))
+        v.addLayout(foot)
+        return c
+
+    def hire(self, t: dict) -> None:
+        def ok(bot: dict) -> None:
+            self.toast.emit(f"{bot.get('name')} hired.", "ok")
+            self.store.refresh_all(lambda: self.openBot.emit(bot["id"]))
+        self.api.post(f"/api/templates/community/{t['id']}/hire", {}, ok, lambda e: self.toast.emit(e, "error"))
+
+    def unpublish(self, t: dict) -> None:
+        if QMessageBox.question(self, "Unpublish", "Remove your published template? Bots already hired from it are unaffected.") == QMessageBox.StandardButton.Yes:
+            self.api.delete(f"/api/templates/community/{t['id']}", lambda _d: self.load_community(), lambda e: self.toast.emit(e, "error"))
+
+    def import_package(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Import Bot package", "", "Bot packages (*.gbbot *.zip)")
+        if not path:
+            return
+        with open(path, "rb") as f:
+            data = f.read()
+        def ok(d: dict) -> None:
+            bot = d.get("bot") or {}
+            need = ", ".join(d.get("connectors_needed") or []) or "none"
+            self.toast.emit(f"Imported {bot.get('name', 'Bot')}. Connectors needed: {need}. Routines skipped: {d.get('routines_skipped', 0)}.", "ok")
+            self.store.refresh_all(lambda: self.openBot.emit(bot.get("id", "")))
+        self.api.request("POST", "/api/bots/import", ok, lambda e: self.toast.emit(e, "error"), content=data)
 
     # -- filtering ---------------------------------------------------------------
     def _on_search(self, text: str) -> None:

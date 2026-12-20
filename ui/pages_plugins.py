@@ -254,6 +254,7 @@ class PluginsPage(QWidget):
             if p.get("setup_url"):
                 row.addWidget(button(p.get("setup_label") or "Open setup…", on=lambda p=p: QDesktopServices.openUrl(QUrl(p["setup_url"]))))
             row.addWidget(button("Test", on=lambda p=p: self.test(p)))
+            row.addWidget(button("Items…", on=lambda p=p: self.items(p)))
         if p["removable"]:
             row.addWidget(button("Remove", danger=True, on=lambda p=p: self.remove(p)))
         row.addStretch(1)
@@ -291,6 +292,44 @@ class PluginsPage(QWidget):
             QDesktopServices.openUrl(QUrl(d["url"]))
             QMessageBox.information(self, "Sign in", "Finish signing in in your browser. This window updates when it is done.")
         self.api.post(f"/api/plugins/{p['id']}/connect", {}, ok, lambda e: QMessageBox.warning(self, "Cannot connect", e))
+
+    def items(self, p: dict) -> None:
+        """Plugin items (e.g. Gmail inbox): list with optional query, delete at provider."""
+        from .pages_inbox import fill_row as _fr, make_table as _mt
+        d = QDialog(self)
+        d.setWindowTitle(f"{p['name']} items")
+        d.resize(760, 480)
+        v = QVBoxLayout(d)
+        bar = QHBoxLayout()
+        q = QLineEdit()
+        q.setPlaceholderText("Query (e.g. Gmail search)…")
+        bar.addWidget(q, 1)
+        table = _mt(["Subject / title", "From", "Date", "Snippet"], -1)
+        v.addLayout(bar)
+        v.addWidget(table, 1)
+        brow = QHBoxLayout()
+        def load_items():
+            params = {"query": q.text().strip()} if q.text().strip() else {}
+            def ok(x):
+                rows = x if isinstance(x, list) else (x.get("items") or [])
+                table.setRowCount(0)
+                for r in rows:
+                    if isinstance(r, dict):
+                        _fr(table, [r.get("subject") or r.get("title") or r.get("name", ""), r.get("from") or r.get("sender", ""), r.get("date") or "", (r.get("snippet") or r.get("body") or "")[:160]], r)
+                table.resizeRowsToContents()
+            self.api.get(f"/api/plugins/{p['id']}/items", ok, lambda e: QMessageBox.warning(d, p["name"], e), params=params)
+        def delete_item():
+            r0 = table.currentRow()
+            if r0 >= 0 and table.item(r0, 0) is not None:
+                it = table.item(r0, 0).data(Qt.ItemDataRole.UserRole)
+                if isinstance(it, dict) and QMessageBox.question(d, "Delete item", "Delete this item at the provider? This cannot be undone.") == QMessageBox.StandardButton.Yes:
+                    self.api.delete(f"/api/plugins/{p['id']}/items/{it.get('id')}", lambda _x: load_items(), lambda e: QMessageBox.warning(d, "Delete", e))
+        bar.addWidget(button("Search", primary=True, on=load_items))
+        brow.addWidget(button("Delete selected item", danger=True, on=delete_item))
+        brow.addStretch(1)
+        v.addLayout(brow)
+        load_items()
+        d.exec()
 
     def test(self, p: dict) -> None:
         self.api.post(f"/api/plugins/{p['id']}/test", {}, lambda d: QMessageBox.information(self, p["name"], d["message"]), lambda e: QMessageBox.warning(self, p["name"], e))

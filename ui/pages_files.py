@@ -31,8 +31,9 @@ class FilesPage(QWidget):
     def __init__(self, api: Api, store: Store):
         super().__init__()
         self.api, self.store = api, store
-        self.mode = "recent"          # recent | browse | search
+        self.mode = "recent"          # recent | browse | search | server
         self.cwd = ""
+        self.host_cwd = "/data/home"
         self.current: dict | None = None
         self.entries: list[dict] = []
         self.stats: dict = {}
@@ -43,6 +44,7 @@ class FilesPage(QWidget):
         bar = QHBoxLayout()
         self.b_recent = button("Recent", on=lambda: self.set_mode("recent"))
         self.b_browse = button("Folders", on=lambda: self.set_mode("browse"))
+        self.b_server = button("Server", on=lambda: self.set_mode("server"))
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search file names…")
         self.search.setProperty("search", True)
@@ -52,6 +54,7 @@ class FilesPage(QWidget):
         self._timer.timeout.connect(self._run_search)
         bar.addWidget(self.b_recent)
         bar.addWidget(self.b_browse)
+        bar.addWidget(self.b_server)
         bar.addWidget(self.search, 1)
         v.addLayout(bar)
 
@@ -119,7 +122,7 @@ class FilesPage(QWidget):
         self.reload()
 
     def _style_modes(self) -> None:
-        for b, on in ((self.b_recent, self.mode == "recent"), (self.b_browse, self.mode == "browse")):
+        for b, on in ((self.b_recent, self.mode == "recent"), (self.b_browse, self.mode == "browse"), (self.b_server, self.mode == "server")):
             b.setProperty("primary", on)
             b.style().unpolish(b)
             b.style().polish(b)
@@ -134,7 +137,9 @@ class FilesPage(QWidget):
         self.reload()
 
     def reload(self) -> None:
-        if self.mode == "browse":
+        if self.mode == "server":
+            self.api.get("/api/host/files", self._got_host, self._error, params={"path": self.host_cwd})
+        elif self.mode == "browse":
             self.api.get("/api/ws/list", self._got_list, self._error, params={"path": self.cwd})
         elif self.mode == "search":
             self.api.get("/api/ws/search", lambda d: self._show(d["entries"], f"{len(d['entries'])} match{'es' if len(d['entries']) != 1 else ''}"), self._error,
@@ -153,6 +158,23 @@ class FilesPage(QWidget):
         self.cwd = d["path"]
         self._show(d["entries"], f"{len(d['entries'])} item{'s' if len(d['entries']) != 1 else ''}")
 
+    def _got_host(self, d: dict) -> None:
+        self.host_cwd = d.get("path") or self.host_cwd
+        entries = []
+        for e in d.get("entries", []):
+            is_dir = e.get("type") == "dir" or e.get("dir")
+            name = e.get("name", "")
+            mt = e.get("modTime") or e.get("mtime") or e.get("ts") or 0
+            try:
+                mt = float(mt)
+            except (TypeError, ValueError):
+                mt = 0
+            ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+            entries.append({"name": name, "path": (self.host_cwd.rstrip("/") + "/" + name) if self.host_cwd != "/" else "/" + name,
+                            "dir": bool(is_dir), "size": e.get("size") or 0, "mtime": mt,
+                            "kind": "dir" if is_dir else ("image" if ext in ("png", "jpg", "jpeg", "webp", "gif") else "text")})
+        self._show(entries, f"{len(entries)} item{'s' if len(entries) != 1 else ''} on the server")
+
     def _show(self, entries: list[dict], summary: str) -> None:
         keep = self.current["path"] if self.current else ""
         self.entries = entries
@@ -166,8 +188,9 @@ class FilesPage(QWidget):
             it.setData(Qt.ItemDataRole.UserRole, e)
             self.list.addItem(it)
         self.list.blockSignals(False)
-        self.crumb.setText(("workspace / " + self.cwd.replace("/", " / ")).strip(" /") if self.mode == "browse" else {"recent": "Recently changed", "search": "Search results"}[self.mode])
-        self.up_btn.setVisible(self.mode == "browse" and bool(self.cwd))
+        self.crumb.setText(("workspace / " + self.cwd.replace("/", " / ")).strip(" /") if self.mode == "browse" else ("server / " + self.host_cwd.strip(" /").replace("/", " / ") if self.mode == "server" else {"recent": "Recently changed", "search": "Search results"}.get(self.mode, "")))
+        self.up_btn.setVisible((self.mode == "browse" and bool(self.cwd)) or (self.mode == "server" and self.host_cwd not in ("/", "/data/home", "")))
+        self.folder_btn.setVisible(self.api.conn.mode == "local" and self.mode != "server")
         self.summary.setText(summary)
         if not entries:
             self.list.addItem(QListWidgetItem("Nothing here yet. Files your Bots save show up here."))
@@ -179,7 +202,13 @@ class FilesPage(QWidget):
         self._clear_preview()
 
     def go_up(self) -> None:
-        self.cwd = self.cwd.rsplit("/", 1)[0] if "/" in self.cwd else ""
+        if self.mode == "server":
+            p = self.host_cwd.rstrip("/")
+            self.host_cwd = p.rsplit("/", 1)[0] or "/"
+            if self.host_cwd == "/data":
+                self.host_cwd = "/data/home"
+        else:
+            self.cwd = self.cwd.rsplit("/", 1)[0] if "/" in self.cwd else ""
         self.reload()
 
     def _search_changed(self, _t: str) -> None:
@@ -198,6 +227,10 @@ class FilesPage(QWidget):
 
     def _activated(self, it: QListWidgetItem) -> None:
         e = it.data(Qt.ItemDataRole.UserRole)
+        if e and e["dir"] and self.mode == "server":
+            self.host_cwd = e["path"]
+            self.reload()
+            return
         if e and e["dir"]:
             self.mode = "browse"
             self.cwd = e["path"]
@@ -219,7 +252,24 @@ class FilesPage(QWidget):
         self.p_title.setText(e["name"])
         self.p_meta.setText(f"{e['path']}  ·  {human_size(e['size'])}  ·  {ago(e['mtime'])}")
         self._set_preview_enabled(True)
+        if self.mode == "server":
+            if e["kind"] == "image":
+                self.api.request("GET", "/api/host/file", lambda data, p=e["path"]: self._got_image(p, data), lambda m: self._msg(m), params={"path": e["path"], "download": 1}, raw=True)
+                self._msg("Loading…")
+            else:
+                self.api.get("/api/host/file", lambda d, p=e["path"]: self._got_host_preview(p, d), lambda m: self._msg(m), params={"path": e["path"], "download": 0})
+            return
         self.api.get("/api/ws/preview", lambda d, p=e["path"]: self._got_preview(p, d), lambda m: self._msg(m), params={"path": e["path"]})
+
+    def _got_host_preview(self, path: str, d: dict) -> None:
+        if not self.current or self.current["path"] != path:
+            return
+        content = d.get("content")
+        if isinstance(content, str):
+            self.p_text.setPlainText(content + ("\n\n… (truncated)" if d.get("truncated") else ""))
+            self.stack.setCurrentWidget(self.p_text)
+        else:
+            self._msg("No text preview for this file. Use “Save a copy…” to open it elsewhere.")
 
     def _got_preview(self, path: str, d: dict) -> None:
         if not self.current or self.current["path"] != path:
@@ -257,7 +307,7 @@ class FilesPage(QWidget):
 
     def _set_preview_enabled(self, on: bool) -> None:
         self.save_btn.setEnabled(on)
-        self.del_btn.setEnabled(on)
+        self.del_btn.setEnabled(on and self.mode != "server")
 
     # ------------------------------------------------------------------ actions
     def save_copy(self) -> None:
@@ -272,7 +322,10 @@ class FilesPage(QWidget):
             with open(path, "wb") as f:
                 f.write(data)
             self.summary.setText(f"Saved a copy to {path}")
-        self.api.request("GET", "/api/ws/raw", ok, self._error, params={"path": self.current["path"]}, raw=True)
+        if self.mode == "server":
+            self.api.request("GET", "/api/host/file", ok, self._error, params={"path": self.current["path"], "download": 1}, raw=True)
+        else:
+            self.api.request("GET", "/api/ws/raw", ok, self._error, params={"path": self.current["path"]}, raw=True)
 
     def delete_current(self) -> None:
         if not self.current:

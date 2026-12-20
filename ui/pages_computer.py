@@ -246,6 +246,11 @@ class ComputerPage(QWidget):
         self.err.setStyleSheet(f"color: {theme.palette()['warn']};")
         self.err.hide()
         v.addWidget(self.err)
+        brow = QHBoxLayout()
+        brow.addWidget(button("Restart browser", on=self.restart_browser))
+        brow.addWidget(button("Reset computer", danger=True, on=self.reset_computer))
+        brow.addStretch(1)
+        v.addLayout(brow)
         self.tabs = QTabWidget()
         v.addWidget(self.tabs, 1)
 
@@ -267,6 +272,13 @@ class ComputerPage(QWidget):
         self.timer.timeout.connect(self.poll)
         store.botsChanged.connect(self.build)
         self.tabs.currentChanged.connect(self._tab)
+
+    def restart_browser(self) -> None:
+        self.api.post("/api/computer/restart", {}, lambda _d: self.poll(), lambda e: QMessageBox.warning(self, "Restart browser", e))
+
+    def reset_computer(self) -> None:
+        if QMessageBox.question(self, "Reset computer", "Close every browser screen, restart the browser and clear terminal history/takeovers? Logins in the browser profile are kept.") == QMessageBox.StandardButton.Yes:
+            self.api.post("/api/computer/reset", {}, lambda _d: self.poll(), lambda e: QMessageBox.warning(self, "Reset computer", e))
 
     def _tab(self, i: int) -> None:
         if i == 1:

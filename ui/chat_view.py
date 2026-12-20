@@ -72,11 +72,15 @@ class MessageRow(QFrame):
     row is hovered or a button has keyboard focus."""
 
     def __init__(self, content: QWidget, kind: str, get_text: Callable[[], str], ts=0,
-                 on_edit: Callable[[], None] | None = None, on_retry: Callable[[], None] | None = None):
+                 on_edit: Callable[[], None] | None = None, on_retry: Callable[[], None] | None = None,
+                 msg_id=None, on_react: Callable[[int, str], None] | None = None):
         super().__init__()
         self.setProperty("msgrow", True)
         self.kind = kind
         self.get_text = get_text
+        self.msg_id = msg_id
+        self._on_react = on_react
+        self._react_label: QLabel | None = None
         self._hovered = False
         self._cite_row: QWidget | None = None
         self._cite_stretch = False
@@ -122,6 +126,23 @@ class MessageRow(QFrame):
 
     def _copy(self) -> None:
         QGuiApplication.clipboard().setText(self.get_text() or "")
+
+    def set_reactions(self, reactions: list) -> None:
+        text = "  ".join(f"{r.get('emoji', '')}×{r.get('count', 1)}" for r in (reactions or []) if isinstance(r, dict) and r.get("emoji"))
+        if self._react_label is None:
+            self._react_label = QLabel("")
+            self._react_label.setProperty("faint", True)
+            self.layout().addWidget(self._react_label)
+        self._react_label.setText(text)
+        self._react_label.setVisible(bool(text))
+
+    def contextMenuEvent(self, e) -> None:  # noqa: N802
+        if self._on_react is None or not self.msg_id:
+            return super().contextMenuEvent(e)
+        m = QMenu(self)
+        for emoji in ("👍", "❤️", "😂", "🎉", "👎"):
+            m.addAction(emoji, lambda _=False, em=emoji: self._on_react(self.msg_id, em))
+        m.exec(e.globalPos())
 
     def _sync_icons(self) -> None:
         on = self._hovered or any(b.hasFocus() for b, _ in self.btns)
@@ -966,7 +987,8 @@ class ChatPage(QWidget):
             rl.addWidget(f)
             self.last_user_text = text
             row = MessageRow(wrap, "user", lambda: text, ts=it.get("ts"),
-                             on_edit=lambda text=text: self._edit_message(text))
+                             on_edit=lambda text=text: self._edit_message(text), msg_id=it.get("id"), on_react=self._react)
+            row.set_reactions(it.get("reactions") or [])
             self._plain(row)
             self.list.to_bottom()
         elif t == "assistant":
@@ -978,6 +1000,9 @@ class ChatPage(QWidget):
                 w.setProperty("msg_id", it["id"])
                 row = self.stream_rows.pop(sid, None)
                 if row is not None:
+                    row.msg_id = it.get("id")
+                    row._on_react = self._react
+                    row.set_reactions(it.get("reactions") or [])
                     row.set_ts(it.get("ts"))
                     row.set_citations(_extract_citations(text))
                     if any(k == "ui" for k, _ in split_message(text)):
@@ -992,7 +1017,8 @@ class ChatPage(QWidget):
                 return
             bubble = self._assistant_bubble(text, it.get("name", ""), it.get("emoji", ""), it["id"])
             plain = self._bubble_plain
-            row = MessageRow(bubble, "assistant", lambda p=plain: p, ts=it.get("ts"), on_retry=self._retry_last)
+            row = MessageRow(bubble, "assistant", lambda p=plain: p, ts=it.get("ts"), on_retry=self._retry_last, msg_id=it.get("id"), on_react=self._react)
+            row.set_reactions(it.get("reactions") or [])
             row.set_citations(_extract_citations(text))
             self._plain(row)
             if not initial:
@@ -1133,6 +1159,12 @@ class ChatPage(QWidget):
             self.list.tail_l.addWidget(c)
             self.stackl.setCurrentWidget(self.list)
             self.list.to_bottom()
+
+    def _react(self, mid: int, emoji: str) -> None:
+        def ok(_d) -> None:
+            self._pending_scroll = self.list.verticalScrollBar().value()
+            self.open_thread(self.thread_id)
+        self.api.post(f"/api/messages/{mid}/reactions", {"emoji": emoji, "author": "user"}, ok, lambda e: self.toast.emit(e, "error"))
 
     def _decide(self, aid: str, body: dict) -> None:
         self.api.post(f"/api/approvals/{aid}/decide", body,

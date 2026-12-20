@@ -26,6 +26,10 @@ from .pages_plugins import PluginsPage
 from .pages_routines import RoutinesPage
 from .pages_settings import SettingsPage
 from .pages_skills import SkillsPage
+from .pages_parity import GoalsPage, SpacesPage, SwarmPage, TimelinePage, WebhooksPage, WorkHubPage, WorkflowPage
+from .pages_parity2 import AnalyticsPage, ApprovalCenterPage, AuditPage, FinancePage, HomeConnectionPage, IdeasPage, LibraryPage, MemoryPage, NotificationsPage, SearchPage
+from .pages_parity3 import AndroidBoxPage, ConnectorsPage, ControlCentrePage, DevicePage, EmailPage, ToolsPage
+from .pages_parity4 import AccountPage, AdminPage, ServerPage
 from .pages_usage_log import LogPage, UsagePage
 from .quick_ask import QuickAsk
 from .store import Store
@@ -33,8 +37,11 @@ from .takeover import TakeoverView
 from .widgets import Avatar, ImageCache, Toasts, button, card, chip, fade_in, icon_button, label, repolish
 from .screen_share import capture_window, pixmap_to_png_bytes
 
-NAV = [("home", "Home", "home"), ("marketplace", "Marketplace", "sparkle"), ("inbox", "Inbox", "inbox"), ("computer", "Computer", "computer"), ("files", "Files", "folder"), ("skills", "Skills", "skills"), ("routines", "Routines", "routines"),
-       ("plugins", "Plugins", "plugins"), ("usage", "Usage", "usage"), ("log", "Action log", "log")]
+NAV = [("home", "Home", "home"), ("work", "Work", "target"), ("timeline", "Timeline", "log"), ("goals", "Goals", "target"), ("spaces", "Spaces", "panel-right"), ("swarm", "Agent teams", "users"), ("workflow", "Workflows", "workflow"),
+       ("marketplace", "Marketplace", "sparkle"), ("inbox", "Inbox", "inbox"), ("approvalcenter", "Approval centre", "check"), ("computer", "Computer", "computer"), ("files", "Files", "folder"), ("library", "Library", "book"), ("skills", "Skills", "skills"), ("routines", "Routines", "routines"),
+       ("plugins", "Plugins", "plugins"), ("connectors", "Connectors live", "globe"), ("webhooks", "Webhooks & triggers", "globe"), ("email", "Email", "mail"), ("memory", "Memory", "skills"), ("homeconnection", "Home connection", "home"),
+       ("usage", "Usage", "usage"), ("finance", "Finance", "wallet"), ("analytics", "Analytics", "usage"), ("log", "Action log", "log"), ("audit", "Audit log", "shield"), ("notifications", "Notifications", "bell"), ("search", "Search everything", "search"), ("ideas", "Ideas", "sparkle"),
+       ("tools", "Tools", "terminal"), ("androidbox", "Android Box", "bot"), ("device", "Phone control", "phone"), ("controlcentre", "Control Centre", "settings"), ("server", "Server", "server"), ("account", "Account", "key"), ("admin", "Admin centre", "shield")]
 
 
 def playwright_browser_installed() -> bool:
@@ -513,6 +520,11 @@ class MainWindow(QMainWindow):
         self.pages: dict[str, QWidget] = {
             "home": HomePage(api, store), "marketplace": MarketplacePage(api, store), "inbox": InboxPage(api, store), "computer": ComputerPage(api, store), "files": FilesPage(api, store), "skills": SkillsPage(api, store), "routines": RoutinesPage(api, store),
             "plugins": PluginsPage(api, store), "usage": UsagePage(api, store), "log": LogPage(api, store), "settings": SettingsPage(api, store),
+            "work": WorkHubPage(api, store), "timeline": TimelinePage(api, store), "goals": GoalsPage(api, store), "spaces": SpacesPage(api, store), "swarm": SwarmPage(api, store), "workflow": WorkflowPage(api, store),
+            "analytics": AnalyticsPage(api, store), "webhooks": WebhooksPage(api, store), "memory": MemoryPage(api, store), "library": LibraryPage(api, store), "homeconnection": HomeConnectionPage(api, store),
+            "notifications": NotificationsPage(api, store), "audit": AuditPage(api, store), "approvalcenter": ApprovalCenterPage(api, store), "connectors": ConnectorsPage(api, store),
+            "ideas": IdeasPage(api, store), "finance": FinancePage(api, store), "email": EmailPage(api, store), "tools": ToolsPage(api, store), "androidbox": AndroidBoxPage(api, store),
+            "device": DevicePage(api, store), "controlcentre": ControlCentrePage(api, store), "server": ServerPage(api, store), "account": AccountPage(api, store), "admin": AdminPage(api, store), "search": SearchPage(api, store),
         }
         for w in (self.welcome, self.chat, *self.pages.values()):
             self.stack.addWidget(w)
@@ -537,6 +549,20 @@ class MainWindow(QMainWindow):
         self.pages["skills"].openThread.connect(self.open_thread)  # type: ignore[attr-defined]
         self.pages["skills"].followAlong.connect(lambda bid, f: self.open_takeover(bid, True))  # type: ignore[attr-defined]
         self.pages["routines"].openThread.connect(self.open_thread)  # type: ignore[attr-defined]
+        for _k in ("goals", "spaces", "library", "notifications", "search", "approvalcenter", "tools", "admin"):
+            _pg = self.pages.get(_k)
+            if _pg is not None and hasattr(_pg, "openThread"):
+                _pg.openThread.connect(self.open_thread)  # type: ignore[attr-defined]
+        for _k in ("work", "ideas", "library"):
+            _pg = self.pages.get(_k)
+            if _pg is not None and hasattr(_pg, "openPage"):
+                _pg.openPage.connect(self.show_page)  # type: ignore[attr-defined]
+        _ideas = self.pages.get("ideas")
+        if _ideas is not None and hasattr(_ideas, "newBot"):
+            _ideas.newBot.connect(self.new_bot)  # type: ignore[attr-defined]
+        _admin = self.pages.get("admin")
+        if _admin is not None and hasattr(_admin, "openBot"):
+            _admin.openBot.connect(self.show_bot)  # type: ignore[attr-defined]
         st: SettingsPage = self.pages["settings"]  # type: ignore[assignment]
         st.themeChanged.connect(self.themeRequested.emit)
         st.appPrefsChanged.connect(self.appPrefsChanged.emit)
@@ -555,6 +581,7 @@ class MainWindow(QMainWindow):
         store.approvalsChanged.connect(self.refresh_lists)
         store.connectionChanged.connect(self.set_connected)
         store.notification.connect(self.on_notification)
+        store.event.connect(self.on_turn_event)
         store.settingsChanged.connect(lambda: self.set_connected(self.store.connected))
         self._quiet_timer = QTimer(self)
         self._quiet_timer.timeout.connect(lambda: self.set_connected(self.store.connected))
@@ -643,23 +670,22 @@ class MainWindow(QMainWindow):
         self.groups_box = QVBoxLayout()
         self.groups_box.setSpacing(2)
         self.lists.addLayout(self.groups_box)
-        self.lists.addStretch(1)
-        sc.setWidget(inner)
-        v.addWidget(sc, 1)
-        self.side_sc = sc
-
         sep = QFrame()
         sep.setProperty("sep", True)
-        v.addWidget(sep)
+        self.lists.addWidget(sep)
         for key, text, ic in NAV:
             r = NavRow(text, ic)
             r.clicked.connect(lambda k=key: self.select(f"page:{k}"))
             self.rows[f"page:{key}"] = r
-            v.addWidget(r)
+            self.lists.addWidget(r)
         r = NavRow("Settings", "settings")
         r.clicked.connect(lambda: self.select("page:settings"))
         self.rows["page:settings"] = r
-        v.addWidget(r)
+        self.lists.addWidget(r)
+        self.lists.addStretch(1)
+        sc.setWidget(inner)
+        v.addWidget(sc, 1)
+        self.side_sc = sc
         self.foot = label("", faint=True, wrap=False)
         self.foot.setStyleSheet("padding: 2px 0 0 8px;")
         v.addWidget(self.foot)
@@ -1083,6 +1109,18 @@ class MainWindow(QMainWindow):
             self.tray.showMessage(n["title"], n.get("body", ""), QSystemTrayIcon.MessageIcon.Information, 9000)
         if cfg.get("sound", True) and n.get("urgent"):
             QApplication.beep()
+
+    def on_turn_event(self, ev: dict) -> None:
+        """A failed turn must never look like silence: if the user is not
+        watching that thread, say so in a toast (the red notice in the
+        thread itself stays the record)."""
+        if ev.get("type") != "turn" or ev.get("status") not in ("error", "limit"):
+            return
+        here = self.chat.thread_id == ev.get("thread_id") and self.stack.currentWidget() is self.chat
+        if here:
+            return
+        name = self.store.bot_name(ev.get("bot_id", ""))
+        self.toast(f"{name} couldn't respond ({ev.get('status')}). Open its chat for the error, or check Settings → Providers.", "error")
 
     def open_last_notification(self) -> None:
         n = self.last_notification

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLineEdit, QMessageBox, QPlainTextEdit, QSpinBox, QSplitter,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QSpinBox, QSplitter,
                                QTableWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 from .api import Api
@@ -71,6 +71,26 @@ class RoutineDialog(QDialog):
         self.anom.setValue(int((routine or {}).get("anomaly_pct") or 0))
         self.kill = QLineEdit((routine or {}).get("kill_condition") or "")
         self.kill.setPlaceholderText("e.g. more than 3 outputs I disagree with in one week - pause and notify me")
+        self.tz = QLineEdit((routine or {}).get("timezone") or "UTC")
+        self.tz.setPlaceholderText("e.g. Africa/Harare")
+        self.boundary = QComboBox()
+        for t, k in (("Ask me before writes", "ask_for_writes"), ("Ask me before every action", "ask_every_action"), ("Reads only, no actions", "allow_reads_only")):
+            self.boundary.addItem(t, k)
+        if routine:
+            self.boundary.setCurrentIndex(max(0, self.boundary.findData(routine.get("approval_boundary") or "ask_for_writes")))
+        self.no_data = QComboBox()
+        for t, k in (("Report that there's nothing new", "report"), ("Pause until data appears", "pause"), ("Skip silently", "skip")):
+            self.no_data.addItem(t, k)
+        if routine:
+            self.no_data.setCurrentIndex(max(0, self.no_data.findData(routine.get("no_data_policy") or "report")))
+        self.stale = QSpinBox()
+        self.stale.setRange(0, 10080)
+        self.stale.setSuffix(" min")
+        self.stale.setSpecialValueText("Off")
+        self.stale.setValue(int((routine or {}).get("stale_after_minutes") or 0))
+        self.sources = QListWidget()
+        self.sources.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        self.sources.setMaximumHeight(92)
         f.addRow("Name", self.name)
         f.addRow("Bot", self.bot)
         f.addRow("Skill", self.skill)
@@ -80,6 +100,11 @@ class RoutineDialog(QDialog):
         f.addRow("Ceiling per run", self.ceiling)
         f.addRow("Tripwire: stop if unusual", self.anom)
         f.addRow("Kill condition", self.kill)
+        f.addRow("Timezone", self.tz)
+        f.addRow("Approval boundary", self.boundary)
+        f.addRow("If no new data", self.no_data)
+        f.addRow("Stale after", self.stale)
+        f.addRow("Source connectors", self.sources)
         f.addRow("", self.notify)
         f.addRow("", self.dry)
         f.addRow("", self.catch)
@@ -99,10 +124,39 @@ class RoutineDialog(QDialog):
                 self.skill.setCurrentIndex(max(0, self.skill.findData(routine["skill"])))
         api.get("/api/skills", skills)
 
+        def fill_sources(plugins: list, mcps: list) -> None:
+            want = set((routine or {}).get("source_connectors") or [])
+            for p in plugins:
+                if p.get("configured") and p.get("allowed") is not False:
+                    key = f"plugin:{p['id']}"
+                    from PySide6.QtWidgets import QListWidgetItem
+                    it = QListWidgetItem(p.get("name") or p["id"])
+                    it.setData(Qt.ItemDataRole.UserRole, key)
+                    self.sources.addItem(it)
+                    if key in want:
+                        it.setSelected(True)
+            for m in mcps:
+                if m.get("status") == "connected":
+                    key = f"mcp:{m.get('name')}"
+                    from PySide6.QtWidgets import QListWidgetItem
+                    it = QListWidgetItem(f"{m.get('name')} · MCP")
+                    it.setData(Qt.ItemDataRole.UserRole, key)
+                    self.sources.addItem(it)
+                    if key in want:
+                        it.setSelected(True)
+
+        def got_plugins(d) -> None:
+            pls = d if isinstance(d, list) else (d.get("plugins") or [])
+            api.get("/api/mcp", lambda m: fill_sources(pls, m if isinstance(m, list) else (m.get("servers") or m.get("items") or [])), lambda _e: fill_sources(pls, []))
+        api.get("/api/plugins", got_plugins, lambda _e: fill_sources([], []))
+
     def save(self) -> None:
         body = {"bot_id": self.bot.currentData(), "name": self.name.text().strip() or "Routine", "cron": self.cron.text().strip(), "skill": self.skill.currentData() or "",
                 "prompt": self.prompt.toPlainText().strip(), "dry_run": self.dry.isChecked(), "notify": self.notify.currentData(), "catch_up": self.catch.isChecked(),
-                "ceiling_items": self.ceiling.value(), "anomaly_pct": self.anom.value(), "kill_condition": self.kill.text().strip()}
+                "ceiling_items": self.ceiling.value(), "anomaly_pct": self.anom.value(), "kill_condition": self.kill.text().strip(),
+                "timezone": self.tz.text().strip() or "UTC", "approval_boundary": self.boundary.currentData(), "no_data_policy": self.no_data.currentData(),
+                "stale_after_minutes": self.stale.value(),
+                "source_connectors": [it.data(Qt.ItemDataRole.UserRole) for it in self.sources.selectedItems()]}
         fail = lambda e: self.err.setText(e)
         if self.routine:
             self.api.put(f"/api/routines/{self.routine['id']}", body, lambda _: self.accept(), fail)
@@ -122,6 +176,9 @@ class RoutinesPage(QWidget):
         bar.addWidget(button("New routine…", primary=True, on=self.new))
         bar.addWidget(button("Edit…", on=self.edit))
         bar.addWidget(button("Run now", on=self.run_now))
+        bar.addWidget(button("Test routine", on=self.test_now))
+        bar.addWidget(button("Preflight check", on=self.preflight))
+        bar.addWidget(button("Pause / resume", on=self.pause_resume))
         bar.addWidget(button("Enable / disable", on=self.toggle))
         bar.addWidget(button("Delete", danger=True, on=self.delete))
         bar.addStretch(1)
@@ -215,6 +272,29 @@ class RoutinesPage(QWidget):
         s = self.selected()
         if s:
             self.api.post(f"/api/routines/{s['id']}/run", {}, lambda _: self.load())
+
+    def test_now(self) -> None:
+        s = self.selected()
+        if s:
+            self.api.post(f"/api/routines/{s['id']}/test", {}, lambda _: self.load(), lambda e: QMessageBox.warning(self, "Routine test", e))
+
+    def preflight(self) -> None:
+        s = self.selected()
+        if not s:
+            return
+        def ok(d):
+            missing = d.get("missing") or []
+            QMessageBox.information(self, "Preflight check", "Ready to run." if d.get("ok") and not missing else "Missing:\n" + "\n".join(str(m) for m in missing))
+        self.api.get(f"/api/routines/{s['id']}/preflight", ok, lambda e: QMessageBox.warning(self, "Preflight check", e))
+
+    def pause_resume(self) -> None:
+        s = self.selected()
+        if not s:
+            return
+        if s.get("paused_reason"):
+            self.api.post(f"/api/routines/{s['id']}/resume", {}, lambda _: self.load(), lambda e: QMessageBox.warning(self, "Routines", e))
+        else:
+            self.api.post(f"/api/routines/{s['id']}/pause", {"reason": "Paused from the desktop app"}, lambda _: self.load(), lambda e: QMessageBox.warning(self, "Routines", e))
 
     def toggle(self) -> None:
         s = self.selected()

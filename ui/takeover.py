@@ -1,9 +1,12 @@
 """Take over a Bot's browser like a remote desktop, record a demonstration (Follow along), then hand it back."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+import threading
+import time
+
+from PySide6.QtCore import QPoint, QRect, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPixmap
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox, QVBoxLayout, QWidget)
 
 from . import theme
 from .api import Api
@@ -29,10 +32,35 @@ class ScreenWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(640, 400)
         self._rect = QRect()
+        self._zoom = 1.0
+        self._pan = QPoint(0, 0)
+        self._press: QPoint | None = None
+        self._pan_start = QPoint(0, 0)
 
     def set_pixmap(self, pm: QPixmap) -> None:
         self.pm = pm
         self.update()
+
+    def set_zoom(self, z: float) -> None:
+        self._zoom = max(1.0, min(float(z), 4.0))
+        if self._zoom == 1.0:
+            self._pan = QPoint(0, 0)
+        self.update()
+
+    def reset_view(self) -> None:
+        self._zoom = 1.0
+        self._pan = QPoint(0, 0)
+        self.update()
+
+    def _geom(self) -> QRect:
+        if self.pm.isNull() or self.width() <= 0 or self.height() <= 0:
+            return QRect()
+        fit = min(self.width() / max(1, self.pm.width()), self.height() / max(1, self.pm.height()))
+        s = fit * self._zoom
+        sw, sh = max(1, int(self.pm.width() * s)), max(1, int(self.pm.height() * s))
+        x = (self.width() - sw) // 2 + self._pan.x()
+        y = (self.height() - sh) // 2 + self._pan.y()
+        return QRect(x, y, sw, sh)
 
     def paintEvent(self, e) -> None:
         p = QPainter(self)
@@ -41,25 +69,39 @@ class ScreenWidget(QWidget):
             p.setPen(QColor("#8b93a7"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Loading the Bot's screen…")
             return
-        scaled = self.pm.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        x, y = (self.width() - scaled.width()) // 2, (self.height() - scaled.height()) // 2
-        self._rect = QRect(x, y, scaled.width(), scaled.height())
-        p.drawPixmap(x, y, scaled)
+        self._rect = self._geom()
+        scaled = self.pm.scaled(self._rect.width(), self._rect.height(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        p.drawPixmap(self._rect.x(), self._rect.y(), scaled)
         if self.hasFocus():
             p.setPen(QColor(theme.palette()["accent"]))
             p.drawRect(self._rect.adjusted(0, 0, -1, -1))
 
     def _map(self, pos: QPoint) -> tuple[int, int] | None:
-        if self.pm.isNull() or not self._rect.contains(pos):
+        if self.pm.isNull():
             return None
-        sx = self.pm.width() / self._rect.width()
-        return int((pos.x() - self._rect.x()) * sx), int((pos.y() - self._rect.y()) * sx)
+        rect = self._geom()
+        if rect.isNull() or not rect.contains(pos):
+            return None
+        sx = self.pm.width() / rect.width()
+        return int((pos.x() - rect.x()) * sx), int((pos.y() - rect.y()) * sx)
 
     def mousePressEvent(self, e) -> None:
         self.setFocus()
+        self._press = e.position().toPoint()
+        self._pan_start = QPoint(self._pan)
+        if e.button() == Qt.MouseButton.MiddleButton:
+            return
         pt = self._map(e.position().toPoint())
         if pt:
             self.click.emit(pt[0], pt[1], "right" if e.button() == Qt.MouseButton.RightButton else "left", 1)
+
+    def mouseMoveEvent(self, e) -> None:
+        if self._press is not None and (e.buttons() & Qt.MouseButton.MiddleButton):
+            self._pan = self._pan_start + (e.position().toPoint() - self._press)
+            self.update()
+
+    def mouseReleaseEvent(self, e) -> None:
+        self._press = None
 
     def mouseDoubleClickEvent(self, e) -> None:
         pt = self._map(e.position().toPoint())
@@ -67,8 +109,11 @@ class ScreenWidget(QWidget):
             self.click.emit(pt[0], pt[1], "left", 2)
 
     def wheelEvent(self, e) -> None:
-        pt = self._map(e.position().toPoint()) or (400, 300)
         d = e.angleDelta()
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.set_zoom(self._zoom * (1.1 if d.y() > 0 else 0.9))
+            return
+        pt = self._map(e.position().toPoint()) or (400, 300)
         self.scroll.emit(pt[0], pt[1], int(-d.x()), int(-d.y()))
 
     def keyPressEvent(self, e: QKeyEvent) -> None:
@@ -97,6 +142,68 @@ def describe_step(s: dict) -> str:
     lab = s.get("label") or s.get("name") or s.get("selector") or s.get("tag") or ""
     return {"navigate": f"Open {s.get('url', '')}", "click": f"Click {lab}", "type": f"Type “{s.get('value', '')}” in {lab}", "select": f"Select “{s.get('value', '')}”",
             "toggle": f"Toggle {lab}", "press": f"Press {s.get('key', '')}", "submit": "Submit form", "note": f"Note: {s.get('text', '')}"}.get(a, str(a))
+
+
+class _DesktopStream(QThread):
+    """Live MJPEG (multipart/x-mixed-replace, boundary zbframe) frame pump."""
+
+    frame = Signal(bytes)
+    failed = Signal(str)
+
+    def __init__(self, api: Api, bot_id: str):
+        super().__init__()
+        self._api, self._bot_id = api, bot_id
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        import httpx
+        marker = b"--zbframe\r\n"
+        while not self._stop.is_set():
+            try:
+                url = self._api.url(f"/api/bots/{self._bot_id}/desktop.mjpg")
+                params = {"token": self._api.conn.token, "_token": self._api.conn.token, "q": 6}
+                with httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0)) as c:
+                    with c.stream("GET", url, headers=self._api.headers, params=params) as r:
+                        if r.status_code != 200:
+                            self.failed.emit(f"Desktop stream HTTP {r.status_code}")
+                            time.sleep(1.0)
+                            continue
+                        buf = b""
+                        for chunk in r.iter_bytes(65536):
+                            if self._stop.is_set():
+                                break
+                            buf += chunk
+                            while True:
+                                i = buf.find(marker)
+                                if i < 0:
+                                    buf = buf[-16:]
+                                    break
+                                j = i + len(marker)
+                                he = buf.find(b"\r\n\r\n", j)
+                                if he < 0:
+                                    buf = buf[i:]
+                                    break
+                                head = buf[j:he].decode("iso-8859-1", "replace")
+                                clen = 0
+                                for ln in head.split("\r\n"):
+                                    if ln.lower().startswith("content-length:"):
+                                        try:
+                                            clen = int(ln.split(":", 1)[1].strip())
+                                        except ValueError:
+                                            clen = 0
+                                start = he + 4
+                                if clen <= 0 or len(buf) < start + clen:
+                                    buf = buf[i:]
+                                    break
+                                self.frame.emit(bytes(buf[start:start + clen]))
+                                buf = buf[start + clen:]
+            except Exception as e:  # noqa: BLE001 - reconnect while the dialog stays open
+                if not self._stop.is_set():
+                    self.failed.emit(str(e))
+                    time.sleep(1.0)
 
 
 class TakeoverView(QDialog):
@@ -131,7 +238,26 @@ class TakeoverView(QDialog):
         self.btn_rec = button("● Follow along", on=self.toggle_record)
         self.btn_rec.setToolTip("Record what you do so the Bot can learn it as a skill")
         bar.addWidget(self.btn_rec)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Desktop (live)", "Page"])
+        self.mode_combo.setToolTip("Desktop = the real machine desktop (Chrome tabs and address bar). Page = just the Bot's web page.")
+        self.mode_combo.currentIndexChanged.connect(lambda _i: self.set_mode())
+        bar.addWidget(self.mode_combo)
         v.addLayout(bar)
+
+        trow = QHBoxLayout()
+        self.type_text = QLineEdit()
+        self.type_text.setPlaceholderText("Type into the Bot's browser…  (Enter sends — nothing is echoed to chat)")
+        self.type_text.returnPressed.connect(lambda: self.send_text(True))
+        trow.addWidget(self.type_text, 1)
+        trow.addWidget(button("Type", on=lambda: self.send_text(False)))
+        trow.addWidget(button("Paste clipboard", on=self.paste_text))
+        trow.addWidget(button("Zoom −", on=lambda: self.screen.set_zoom(self.screen._zoom / 1.25)))
+        trow.addWidget(button("Zoom +", on=lambda: self.screen.set_zoom(self.screen._zoom * 1.25)))
+        trow.addWidget(button("Reset view", on=lambda: self.screen.reset_view()))
+        v.addLayout(trow)
+        self.mode = "desktop"
+        self._stream: _DesktopStream | None = None
 
         mid = QHBoxLayout()
         self.screen = ScreenWidget()
@@ -172,10 +298,50 @@ class TakeoverView(QDialog):
         store.event.connect(self.on_event)
 
     # --------------------------------------------------------------- lifecycle
+    def set_mode(self) -> None:
+        self.mode = "desktop" if self.mode_combo.currentIndex() == 0 else "page"
+        self.screen.reset_view()
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.wait(1500)
+            self._stream = None
+        if self.mode == "desktop":
+            self._stream = _DesktopStream(self.api, self.bot_id)
+            self._stream.frame.connect(self._on_frame)
+            self._stream.failed.connect(lambda e: self.info.setText(f"Live desktop reconnecting… ({e})"))
+            self._stream.start()
+            self.info.setText(f"You are controlling {self.bot['name']}'s desktop. Click/type anywhere — including the Chrome address bar and tabs. Ctrl+wheel zooms, middle-drag pans.")
+        else:
+            self.info.setText(f"You are controlling {self.bot['name']}'s browser page. Click the page, then type.")
+            self.refresh()
+
+    def _on_frame(self, data: bytes) -> None:
+        pm = QPixmap()
+        if pm.loadFromData(data):
+            self.screen.set_pixmap(pm)
+
+    def send_text(self, submit: bool) -> None:
+        t = self.type_text.text()
+        if not t and not submit:
+            return
+        self._send({"type": "text", "text": t, "submit": bool(submit)})
+        self.type_text.clear()
+        self.screen.setFocus()
+
+    def paste_text(self) -> None:
+        clip = QApplication.clipboard().text() if QApplication.clipboard() else ""
+        if not str(clip or "").strip():
+            self.info.setText("Clipboard is empty — copy text first, then Paste.")
+            return
+        self._send({"type": "text", "text": str(clip)[:4000]})
+        self.screen.setFocus()
+
     def begin(self) -> None:
         self.finished_handback = False
         self.api.post(f"/api/bots/{self.bot_id}/takeover", {"action": "start"}, lambda _: None, lambda e: QMessageBox.warning(self, "Browser", e))
-        self.refresh()
+        self.api.post(f"/api/bots/{self.bot_id}/computer", {"action": "open", "takeover": True, "viewOnly": False, "ttl": 3600},
+                      lambda _: None, lambda e: self.info.setText(str(e)))
+        self.set_mode()
         self.refresh_url()
         self.timer.start(300)
         self.url_timer.start(2000)
@@ -183,7 +349,7 @@ class TakeoverView(QDialog):
         self.raise_()
 
     def refresh(self) -> None:
-        if self.fetching or not self.isVisible():
+        if self.mode == "desktop" or self.fetching or not self.isVisible():
             return
         self.fetching = True
 
@@ -226,7 +392,10 @@ class TakeoverView(QDialog):
             self.sending = False
             QTimer.singleShot(60, self.refresh)
             self._pump()
-        self.api.post(f"/api/bots/{self.bot_id}/screen/input", ev, done, done)
+        if self.mode == "desktop":
+            self.api.post(f"/api/bots/{self.bot_id}/desktop/input", ev, done, done)
+        else:
+            self.api.post(f"/api/bots/{self.bot_id}/screen/input", ev, done, done)
 
     def _go(self) -> None:
         u = self.url.text().strip()
@@ -302,6 +471,10 @@ class TakeoverView(QDialog):
 
     def _do_handback(self) -> None:
         self.finished_handback = True
+        if self._stream is not None:
+            self._stream.stop()
+            self._stream.wait(1500)
+            self._stream = None
         self.timer.stop()
         self.url_timer.stop()
         self.api.post(f"/api/bots/{self.bot_id}/takeover", {"action": "handback"}, lambda _: self.store.refresh_approvals())
