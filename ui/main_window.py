@@ -37,11 +37,11 @@ from .takeover import TakeoverView
 from .widgets import Avatar, ImageCache, Toasts, button, card, chip, fade_in, icon_button, label, repolish
 from .screen_share import capture_window, pixmap_to_png_bytes
 
-NAV = [("home", "Home", "home"), ("work", "Work", "target"), ("timeline", "Timeline", "log"), ("goals", "Goals", "target"), ("spaces", "Spaces", "panel-right"), ("swarm", "Agent teams", "users"), ("workflow", "Workflows", "workflow"),
-       ("marketplace", "Marketplace", "sparkle"), ("inbox", "Inbox", "inbox"), ("approvalcenter", "Approval centre", "check"), ("computer", "Computer", "computer"), ("files", "Files", "folder"), ("library", "Library", "book"), ("skills", "Skills", "skills"), ("routines", "Routines", "routines"),
-       ("plugins", "Plugins", "plugins"), ("connectors", "Connectors live", "globe"), ("webhooks", "Webhooks & triggers", "globe"), ("email", "Email", "mail"), ("memory", "Memory", "skills"), ("homeconnection", "Connection", "home"),
-       ("usage", "Usage", "usage"), ("finance", "Finance", "wallet"), ("analytics", "Analytics", "usage"), ("log", "Action log", "log"), ("audit", "Audit log", "shield"), ("notifications", "Notifications", "bell"), ("search", "Search everything", "search"), ("ideas", "Ideas", "sparkle"),
-       ("tools", "Tools", "terminal"), ("account", "Account", "key")]
+NAV = [("home", "Home", "home"), ("work", "Work", "target"), ("goals", "Goals", "target"), ("swarm", "Agent teams", "users"), ("workflow", "Workflows", "workflow"),
+       ("marketplace", "Marketplace", "sparkle"), ("inbox", "Inbox", "inbox"), ("computer", "Computer", "computer"), ("files", "Files", "folder"), ("library", "Library", "book"), ("skills", "Skills", "skills"), ("routines", "Routines", "routines"),
+       ("plugins", "Plugins", "plugins"), ("email", "Email", "mail"), ("memory", "Memory", "skills"), ("homeconnection", "Connection", "home"),
+       ("usage", "Usage", "usage"), ("finance", "Finance", "wallet"), ("analytics", "Analytics", "usage"), ("log", "Action log", "log"), ("audit", "Audit log", "shield"), ("notifications", "Notifications", "bell"), ("search", "Search everything", "search"),
+       ("account", "Account", "key")]
 
 
 def playwright_browser_installed() -> bool:

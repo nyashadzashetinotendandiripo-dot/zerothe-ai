@@ -1052,7 +1052,7 @@ class ChatPage(QWidget):
         return {w.property("msg_id") for w in self.list.box.findChildren(AutoMarkdown) if w.property("msg_id")}
 
     def _block_ctx(self) -> BlockCtx:
-        return BlockCtx(reply=lambda t: self._post_message(t, []), open_url=self._open_block_url)
+        return BlockCtx(reply=lambda t: self._post_message(t, []), open_url=self._open_block_url, api_get=self.api.get)
 
     @staticmethod
     def _open_block_url(url: str) -> None:

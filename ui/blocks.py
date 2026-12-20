@@ -11,7 +11,7 @@ import operator
 from dataclasses import dataclass
 from typing import Callable
 
-from PySide6.QtCore import QDate, QRectF, Qt
+from PySide6.QtCore import QDate, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QSlider, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
@@ -24,6 +24,7 @@ from .widgets import button, card, label
 class BlockCtx:
     reply: Callable[[str], None]
     open_url: Callable[[str], None]
+    api_get: Callable | None = None      # (path, ok, err) for live blocks
 
 
 def _wrap(children: list[QWidget], spacing: int = 8) -> QWidget:
@@ -361,8 +362,238 @@ def _calc_block(d: dict, ctx: BlockCtx) -> QWidget:
     return box
 
 
+_PURCHASE_STATUS = {"awaiting_approval": ("Needs approval", "warn"), "placed": ("Placed", "ok"),
+                    "cancelled": ("Cancelled", "muted"), "failed": ("Failed", "bad"),
+                    "expired": ("Expired", "bad"), "unknown": ("Status unconfirmed", "muted")}
+_TRAVEL_STATUS = {"research": ("Options to review", "accent"), "awaiting_approval": ("Needs approval", "warn"),
+                  "booked": ("Provider confirmed", "ok"), "cancelled": ("Cancelled", "muted"),
+                  "failed": ("Booking failed", "bad"), "expired": ("Expired", "bad")}
+
+
+def _kv_row(cap: str, val: object) -> QWidget:
+    row = QWidget()
+    h = QHBoxLayout(row)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.addWidget(label(str(cap), muted=True, wrap=False), 1)
+    h.addWidget(label(str(val), muted=True, wrap=False))
+    return row
+
+
+def _status_label(text: str, tone: str) -> QLabel:
+    p = theme.palette()
+    w = QLabel(text)
+    w.setStyleSheet(f"color: {p.get(tone, p['muted'])}; font-weight: 700;")
+    return w
+
+
+def _actions(out: list, actions: object, ctx: BlockCtx, limit: int = 4) -> None:
+    for i, a in enumerate([x for x in (actions or [])[:limit] if isinstance(x, dict) and x.get("label")]):
+        url = str(a.get("open") or "")
+        text = str(a.get("reply") or a["label"])
+        if url.startswith("http"):
+            out.append(button(str(a["label"]), primary=(i == 0), on=lambda u=url: ctx.open_url(u)))
+        else:
+            out.append(button(str(a["label"]), primary=(i == 0), on=lambda t=text: ctx.reply(t)))
+
+
+def _cards_block(d: dict, ctx: BlockCtx) -> QWidget:
+    out: list[QWidget] = []
+    if d.get("title"):
+        out.append(label(str(d["title"]), h2=True))
+    cards = [c for c in (d.get("cards") or [])[:5] if isinstance(c, dict) and c.get("title")]
+    for c in cards:
+        box = card()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(14, 10, 14, 10)
+        v.setSpacing(3)
+        v.addWidget(label(str(c["title"]), h2=True))
+        if c.get("price"):
+            v.addWidget(label(str(c["price"])))
+        if c.get("why"):
+            v.addWidget(label(str(c["why"]), muted=True))
+        if c.get("specs"):
+            v.addWidget(label(str(c["specs"]), muted=True))
+        url = str(c.get("url") or "")
+        if url.startswith("https://"):
+            v.addWidget(button("Open product page", on=lambda u=url: ctx.open_url(u)))
+        out.append(box)
+    if not cards:
+        out.append(label("No cards.", muted=True))
+    _actions(out, d.get("actions"), ctx)
+    return _wrap(out)
+
+
+def _purchase_block(d: dict, ctx: BlockCtx) -> QWidget:
+    box = card()
+    v = QVBoxLayout(box)
+    v.setContentsMargins(14, 10, 14, 10)
+    v.setSpacing(4)
+    head = QWidget()
+    h = QHBoxLayout(head)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.addWidget(label(str(d.get("title") or "Purchase status"), h2=True), 1)
+    text, tone = _PURCHASE_STATUS.get(str(d.get("status")), _PURCHASE_STATUS["unknown"])
+    h.addWidget(_status_label(text, tone))
+    v.addWidget(head)
+    if d.get("seller"):
+        v.addWidget(label(str(d["seller"]) + (f" · Order {d['order_id']}" if d.get("order_id") else ""), muted=True))
+    for item in (d.get("items") or [])[:8]:
+        if isinstance(item, dict):
+            nm = ((str(item.get("quantity")) + " × ") if item.get("quantity") else "") + str(item.get("name") or "")
+            v.addWidget(_kv_row(nm, item.get("price") or ""))
+    for cap, val in (("Subtotal", d.get("subtotal")), ("Tax", d.get("tax")), ("Shipping", d.get("shipping"))):
+        if val:
+            v.addWidget(_kv_row(cap, val))
+    if d.get("total"):
+        v.addWidget(label(f"Total {d.get('currency') or ''}: {d['total']}", h2=True))
+    if d.get("payment_method"):
+        v.addWidget(label("Payment method: " + str(d["payment_method"]), muted=True))
+    if d.get("delivery"):
+        v.addWidget(label("Delivery: " + str(d["delivery"]), muted=True))
+    url = str(d.get("url") or "")
+    if url.startswith("http"):
+        v.addWidget(button("Open seller or order details", on=lambda: ctx.open_url(url)))
+    if d.get("status") == "unknown":
+        v.addWidget(label("The provider has not confirmed the final order state.", muted=True))
+    acts: list[QWidget] = []
+    _actions(acts, d.get("actions"), ctx, limit=3)
+    for a in acts:
+        v.addWidget(a)
+    return box
+
+
+def _shipment_block(d: dict, ctx: BlockCtx) -> QWidget:
+    box = card()
+    v = QVBoxLayout(box)
+    v.setContentsMargins(14, 10, 14, 10)
+    v.setSpacing(4)
+    v.addWidget(label(str(d.get("title") or "Shipment"), h2=True))
+    v.addWidget(label(f"{d.get('carrier') or 'Carrier'} · {d.get('status') or 'Status unconfirmed'}", muted=True))
+    if d.get("tracking_number"):
+        v.addWidget(label("Tracking: " + str(d["tracking_number"])))
+    if d.get("eta"):
+        v.addWidget(label("Estimated delivery: " + str(d["eta"]), muted=True))
+    if d.get("last_update"):
+        v.addWidget(label("Last update: " + str(d["last_update"]), muted=True))
+    items = [str(x) for x in (d.get("items") or [])[:8]]
+    if items:
+        v.addWidget(label("Items: " + ", ".join(items), muted=True))
+    url = str(d.get("url") or "")
+    if url.startswith("http"):
+        v.addWidget(button("Track shipment", on=lambda: ctx.open_url(url)))
+    return box
+
+
+def _travel_block(d: dict, ctx: BlockCtx) -> QWidget:
+    box = card()
+    v = QVBoxLayout(box)
+    v.setContentsMargins(14, 10, 14, 10)
+    v.setSpacing(5)
+    opts = [o for o in (d.get("options") or [])[:5] if isinstance(o, dict)]
+    head = QWidget()
+    h = QHBoxLayout(head)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.addWidget(label(str(d.get("title") or "Travel options"), h2=True), 1)
+    text, tone = _TRAVEL_STATUS.get(str(d.get("status")), _TRAVEL_STATUS["research"])
+    h.addWidget(_status_label(text, tone))
+    v.addWidget(head)
+    v.addWidget(label(f"{str(d.get('kind') or 'trip').capitalize()} · {len(opts)} sourced option{'s' if len(opts) != 1 else ''}", muted=True))
+    for i, o in enumerate(opts):
+        v.addWidget(label(str(o.get("title") or f"Option {i + 1}")))
+        if o.get("provider"):
+            v.addWidget(label(str(o["provider"]), muted=True))
+        if o.get("price"):
+            v.addWidget(label(str(o["price"])))
+        if o.get("dates"):
+            v.addWidget(label(str(o["dates"]), muted=True))
+        if o.get("details"):
+            v.addWidget(label(str(o["details"]), muted=True))
+        url = str(o.get("url") or "")
+        if url.startswith("http"):
+            v.addWidget(button("Open provider details", on=lambda u=url: ctx.open_url(u)))
+    if not opts:
+        v.addWidget(label("No sourced options were included.", muted=True))
+    if d.get("confirmation"):
+        v.addWidget(label("Provider confirmation: " + str(d["confirmation"])))
+    if d.get("status") != "booked":
+        v.addWidget(label("Options are research only until the provider confirms a reservation.", muted=True))
+    acts: list[QWidget] = []
+    _actions(acts, d.get("actions"), ctx, limit=3)
+    for a in acts:
+        v.addWidget(a)
+    return box
+
+
+def _live_block(d: dict, ctx: BlockCtx) -> QWidget:  # noqa: C901
+    source = str(d.get("source") or "meetings")
+    try:
+        refresh = max(15, min(600, int(d.get("refresh_seconds") or 60)))
+    except (TypeError, ValueError):
+        refresh = 60
+    box = QWidget()
+    v = QVBoxLayout(box)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.setSpacing(6)
+    if d.get("title"):
+        v.addWidget(label(str(d["title"]), h2=True))
+    holder = QWidget()
+    hv = QVBoxLayout(holder)
+    hv.setContentsMargins(0, 0, 0, 0)
+    v.addWidget(holder)
+    status = label("Loading…", muted=True)
+    v.addWidget(status)
+
+    def load() -> None:
+        if ctx.api_get is None:
+            status.setText("Live data needs a server connection.")
+            return
+
+        def ok(data: dict) -> None:
+            status.setText("")
+            while hv.count():
+                it = hv.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.deleteLater()
+            hv.addWidget(_table_block({"caption": str(d.get("title") or "Live") + f" · refreshes {refresh}s",
+                                       "columns": data.get("columns") or [], "rows": data.get("rows") or []}, ctx))
+
+        def err(e: str) -> None:
+            status.setText("Live data unavailable: " + e)
+
+        ctx.api_get("/api/live-data?kind=" + source, ok, err)
+
+    timer = QTimer(box)
+    timer.timeout.connect(load)
+    timer.start(refresh * 1000)
+    load()
+    return box
+
+
+def _map_block(d: dict, ctx: BlockCtx) -> QWidget:
+    try:
+        lat, lng = float(d.get("lat")), float(d.get("lng"))
+    except (TypeError, ValueError):
+        return label("Map needs a latitude and longitude.", muted=True)
+    if abs(lat) > 90 or abs(lng) > 180:
+        return label("Map coordinates are out of range.", muted=True)
+    box = card()
+    v = QVBoxLayout(box)
+    v.setContentsMargins(14, 10, 14, 10)
+    v.setSpacing(4)
+    if d.get("title"):
+        v.addWidget(label(str(d["title"]), h2=True))
+    v.addWidget(label(f"{lat:.4f}, {lng:.4f}" + (f" · {d['label']}" if d.get("label") else "")))
+    v.addWidget(button("Open in OpenStreetMap", primary=True,
+                       on=lambda: ctx.open_url(f"https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=15/{lat}/{lng}")))
+    v.addWidget(label("© OpenStreetMap", muted=True, wrap=False))
+    return box
+
+
 _RENDER = {"buttons": _buttons_block, "form": _form_block, "table": _table_block, "chart": _chart_block,
-           "steps": _steps_block, "stats": _stats_block, "calculator": _calc_block, "app": _app_block}
+           "steps": _steps_block, "stats": _stats_block, "calculator": _calc_block, "app": _app_block,
+           "cards": _cards_block, "purchase": _purchase_block, "shipment": _shipment_block,
+           "travel": _travel_block, "live": _live_block, "map": _map_block}
 
 
 def render_block(data: object, ctx: BlockCtx) -> QWidget:
