@@ -1399,10 +1399,12 @@ class BrowserHost:
                 headless=False if visible else bool(comp.get("headless", True)),
                 viewport={"width": int(comp.get("viewport_w", 1280)), "height": int(comp.get("viewport_h", 800))},
                 accept_downloads=True, locale="en-US", channel="chrome" if which == "chrome" else "chromium",
+                extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
                 args=[
                     "--disable-dev-shm-usage",
                     "--no-first-run",
                     "--no-default-browser-check",
+                    "--lang=en-US",
                     # Keep hosted Android/Linux sandboxes responsive when a
                     # provider page creates many renderer processes. These are
                     # conservative stability flags; website behavior remains
