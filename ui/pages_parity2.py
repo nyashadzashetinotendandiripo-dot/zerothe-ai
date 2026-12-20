@@ -16,7 +16,7 @@ from .api import Api
 from .pages_inbox import fill_row, fmt_time, make_table
 from .pages_parity import DataPage, FormDialog, bot_combo, cell_text, rows_of, show_json
 from .store import Store
-from .widgets import button, card, label, PageHeader, page_layout
+from .widgets import button, card, chip, label, PageHeader, page_layout, set_chip
 
 
 # --------------------------------------------------------------------- Library + Pages
@@ -120,14 +120,28 @@ class HomeConnectionPage(QWidget):
         self.status_card = card()
         sv = QVBoxLayout(self.status_card)
         sv.setContentsMargins(20, 18, 20, 18)
-        sv.addWidget(label("Your Bots currently exit via", h2=True))
-        self.exit_label = label("Checking…", h2=True)
+        top = QHBoxLayout()
+        top.addWidget(label("Your Bots currently exit via", h2=True))
+        top.addStretch(1)
+        self.live_chip = chip("Checking...", "warn")
+        top.addWidget(self.live_chip)
+        sv.addLayout(top)
+        self.exit_label = label("Checking...", h2=True)
         sv.addWidget(self.exit_label)
         self.exit_detail = label("", muted=True)
         sv.addWidget(self.exit_detail)
-        sv.addWidget(label("Signed-in sites (LinkedIn, WhatsApp…) are only attempted from a residential/mobile exit. Everything else keeps running on the cloud. If the line drops, re-open the phone app's Home Connection toggle (and allow ZerotheBot unrestricted battery).", muted=True))
+        self.last_checked = label("", muted=True)
+        sv.addWidget(self.last_checked)
+        how = card()
+        hv = QVBoxLayout(how)
+        hv.setContentsMargins(14, 12, 14, 12)
+        hv.addWidget(label("How to turn it on (desktop can't turn this on)", h2=True))
+        hv.addWidget(label("1. Open the ZerotheBot app on your phone.\n2. Turn Home Connection ON and keep the phone online (allow unrestricted battery).\n3. Wait until the phone shows connected/live.\n4. Come back here and press Refresh status.\n\nDesktop shows the real VM status. If the phone is connected but this stays offline, the tunnel didn?t reach the VM.", muted=True))
+        sv.addWidget(how)
         row = QHBoxLayout()
-        row.addWidget(button("Refresh status", icon="refresh", on=self.refresh))
+        self.refresh_btn = button("Refresh status", icon="refresh", primary=True, on=self.refresh)
+        row.addWidget(self.refresh_btn)
+        row.addWidget(button("Test current exit", icon="play", on=self.test_current_exit))
         row.addStretch(1)
         sv.addLayout(row)
         v.addWidget(self.status_card)
@@ -164,13 +178,42 @@ class HomeConnectionPage(QWidget):
     def refresh(self) -> None:
         if not self.isVisible():
             return
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.setText("Checking...")
+        def done() -> None:
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("Refresh status")
         def ok(d: dict) -> None:
+            done()
             live = bool(d.get("live"))
             klass = str(d.get("classification") or "")
             self.exit_label.setText(d.get("label") or ("Connected" if live else "Cloud server (home line offline)"))
             parts = [x for x in [d.get("ip"), (d.get("city") or "") + (", " + d["country"] if d.get("country") else ""), d.get("isp")] if x]
-            self.exit_detail.setText(" · ".join(str(x) for x in parts) + (f"  ·  {klass}" if klass else ""))
-        self.api.get("/api/egress/status", ok, lambda e: self.exit_label.setText(f"Status unavailable: {e}"))
+            detail = " ? ".join(str(x) for x in parts)
+            if klass:
+                detail = (detail + ("  ?  " if detail else "") + klass)
+            self.exit_detail.setText(detail)
+            set_chip(self.live_chip, "Live" if live else "Offline", "ok" if live else "bad")
+            import datetime as _dt
+            self.last_checked.setText("Last checked: " + _dt.datetime.now().strftime("%H:%M:%S"))
+        def err(e: str) -> None:
+            done()
+            self.exit_label.setText(f"Status unavailable: {e}")
+            set_chip(self.live_chip, "Unavailable", "warn")
+            import datetime as _dt
+            self.last_checked.setText("Last checked: " + _dt.datetime.now().strftime("%H:%M:%S"))
+        self.api.get("/api/egress/status", ok, err)
+
+    def test_current_exit(self) -> None:
+        bid = self.bot_picker.currentData()
+        if not bid:
+            self.toast.emit("Pick a Bot to test the current exit.", "warn")
+            return
+        self.proxy_result.setText("Testing current exit?")
+        def ok(r: dict) -> None:
+            parts = [r.get("ip"), r.get("city"), r.get("country"), r.get("isp"), r.get("classification")]
+            self.proxy_result.setText(" ? ".join(str(x) for x in parts if x) or str(r))
+        self.api.post(f"/api/bots/{bid}/network/test-proxy", {}, ok, lambda e: self.proxy_result.setText("Test failed: " + e))
 
     def _load_proxy(self) -> None:
         bid = self.bot_picker.currentData()
