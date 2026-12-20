@@ -109,14 +109,20 @@ class LibraryPage(DataPage):
         self.api.get(f"/api/pages/{pid}", ok, lambda e: self.toast.emit(e, "error"))
 
 
-# --------------------------------------------------------------------- Home connection
+# --------------------------------------------------------------------- Connection
 class HomeConnectionPage(QWidget):
     toast = Signal(str, str)
 
     def __init__(self, api: Api, store: Store):
         super().__init__()
         self.api, self.store = api, store
-        v = page_layout(self, PageHeader("Home connection", "Whether your Bots' browsers exit via the phone's home internet or the cloud server. The tunnel itself runs on the phone; this page shows its live status and per-Bot proxy overrides."))
+        self.local = str(getattr(getattr(api, "conn", None), "mode", "local")) == "local"
+        self._busy = False
+        title = "Connection" if self.local else "Home connection"
+        desc = ("This desktop runs on this PC and uses this PC's internet directly. No phone app or tunnel is needed."
+                if self.local else
+                "Whether your Bots' browsers exit via the phone's home internet or the cloud server. The tunnel runs on the phone; this page shows its live status and per-Bot proxy overrides.")
+        v = page_layout(self, PageHeader(title, desc))
         self.status_card = card()
         sv = QVBoxLayout(self.status_card)
         sv.setContentsMargins(20, 18, 20, 18)
@@ -132,12 +138,13 @@ class HomeConnectionPage(QWidget):
         sv.addWidget(self.exit_detail)
         self.last_checked = label("", muted=True)
         sv.addWidget(self.last_checked)
-        how = card()
-        hv = QVBoxLayout(how)
-        hv.setContentsMargins(14, 12, 14, 12)
-        hv.addWidget(label("How to turn it on (desktop can't turn this on)", h2=True))
-        hv.addWidget(label("1. Open the ZerotheBot app on your phone.\n2. Turn Home Connection ON and keep the phone online (allow unrestricted battery).\n3. Wait until the phone shows connected/live.\n4. Come back here and press Refresh status.\n\nDesktop shows the real VM status. If the phone is connected but this stays offline, the tunnel didn?t reach the VM.", muted=True))
-        sv.addWidget(how)
+        if not self.local:
+            how = card()
+            hv = QVBoxLayout(how)
+            hv.setContentsMargins(14, 12, 14, 12)
+            hv.addWidget(label("How to turn it on (desktop can't turn this on)", h2=True))
+            hv.addWidget(label("1. Open the ZerotheBot app on your phone.\n2. Turn Home Connection ON and keep the phone online (allow unrestricted battery).\n3. Wait until the phone shows connected/live.\n4. Come back here and press Refresh status.\n\nIf the phone is connected but this stays offline, the tunnel did not reach the VM.", muted=True))
+            sv.addWidget(how)
         row = QHBoxLayout()
         self.refresh_btn = button("Refresh status", icon="refresh", primary=True, on=self.refresh)
         row.addWidget(self.refresh_btn)
@@ -149,8 +156,8 @@ class HomeConnectionPage(QWidget):
         adv = card()
         av = QVBoxLayout(adv)
         av.setContentsMargins(20, 18, 20, 18)
-        av.addWidget(label("Advanced: this Bot's own proxy (overrides the phone tunnel)", h2=True))
-        av.addWidget(label("Only needed with your own SOCKS5 proxy (e.g. an always-on home device). Templates {session}, {country} and {owner} are expanded by the server.", muted=True))
+        av.addWidget(label("Advanced: this Bot's own proxy", h2=True))
+        av.addWidget(label("Optional. Use your own SOCKS5/HTTP proxy (e.g. an always-on home device or VPN). Templates {session}, {country} and {owner} are expanded by the server.", muted=True))
         self.bot_picker = bot_combo(store)
         self.bot_picker.currentIndexChanged.connect(lambda _i: self._load_proxy())
         av.addWidget(self.bot_picker)
@@ -168,52 +175,73 @@ class HomeConnectionPage(QWidget):
         v.addStretch(1)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
-        self._timer.start(6000)
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
+        self._timer.start(8000)
         self.refresh()
         self._load_proxy()
 
+    def hideEvent(self, e) -> None:
+        self._timer.stop()
+        super().hideEvent(e)
+
+    def _stamp(self) -> None:
+        import datetime as _dt
+        self.last_checked.setText("Last checked: " + _dt.datetime.now().strftime("%H:%M:%S"))
+
     def refresh(self) -> None:
-        if not self.isVisible():
+        if not self.isVisible() or self._busy:
             return
+        self._busy = True
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("Checking...")
         def done() -> None:
+            self._busy = False
             self.refresh_btn.setEnabled(True)
             self.refresh_btn.setText("Refresh status")
         def ok(d: dict) -> None:
             done()
-            live = bool(d.get("live"))
             klass = str(d.get("classification") or "")
-            self.exit_label.setText(d.get("label") or ("Connected" if live else "Cloud server (home line offline)"))
             parts = [x for x in [d.get("ip"), (d.get("city") or "") + (", " + d["country"] if d.get("country") else ""), d.get("isp")] if x]
-            detail = " ? ".join(str(x) for x in parts)
+            detail = " | ".join(str(x) for x in parts)
             if klass:
-                detail = (detail + ("  ?  " if detail else "") + klass)
+                detail = detail + ("  |  " if detail else "") + klass
             self.exit_detail.setText(detail)
-            set_chip(self.live_chip, "Live" if live else "Offline", "ok" if live else "bad")
-            import datetime as _dt
-            self.last_checked.setText("Last checked: " + _dt.datetime.now().strftime("%H:%M:%S"))
+            self._stamp()
+            if self.local:
+                good = klass in ("residential", "mobile")
+                self.exit_label.setText("This PC's internet" if good else (d.get("label") or ("Direct connection" if d.get("ip") else "Exit check unavailable")))
+                set_chip(self.live_chip, "Direct" if good else "Check exit", "ok" if good else "warn")
+            else:
+                live = bool(d.get("live"))
+                self.exit_label.setText(d.get("label") or ("Connected" if live else "Cloud server (home line offline)"))
+                set_chip(self.live_chip, "Live" if live else "Offline", "ok" if live else "bad")
         def err(e: str) -> None:
             done()
-            self.exit_label.setText(f"Status unavailable: {e}")
+            self.exit_label.setText("Status unavailable: " + e)
             set_chip(self.live_chip, "Unavailable", "warn")
-            import datetime as _dt
-            self.last_checked.setText("Last checked: " + _dt.datetime.now().strftime("%H:%M:%S"))
-        self.api.get("/api/egress/status", ok, err)
+            self._stamp()
+        self.api.get("/api/network/exit" if self.local else "/api/egress/status", ok, err)
 
     def test_current_exit(self) -> None:
-        bid = self.bot_picker.currentData()
-        if not bid:
-            self.toast.emit("Pick a Bot to test the current exit.", "warn")
-            return
-        self.proxy_result.setText("Testing current exit?")
+        self.proxy_result.setText("Testing current exit...")
         def ok(r: dict) -> None:
             parts = [r.get("ip"), r.get("city"), r.get("country"), r.get("isp"), r.get("classification")]
-            self.proxy_result.setText(" ? ".join(str(x) for x in parts if x) or str(r))
-        self.api.post(f"/api/bots/{bid}/network/test-proxy", {}, ok, lambda e: self.proxy_result.setText("Test failed: " + e))
+            self.proxy_result.setText(" | ".join(str(x) for x in parts if x) or str(r))
+        def err(e: str) -> None:
+            self.proxy_result.setText("Test failed: " + e)
+        if self.local:
+            self.api.get("/api/network/exit", ok, err)
+            return
+        bid = self.bot_picker.currentData()
+        if not bid:
+            self.toast.emit("Pick a Bot to test.", "warn")
+            return
+        if not self.proxy_text.text().strip():
+            self.proxy_result.setText("No proxy typed. This Bot exits via the server; use Refresh status above.")
+            return
+        self.api.post(f"/api/bots/{bid}/network/test-proxy", {"proxy": self.proxy_text.text().strip()}, ok, err)
 
     def _load_proxy(self) -> None:
         bid = self.bot_picker.currentData()
@@ -233,10 +261,11 @@ class HomeConnectionPage(QWidget):
             return
         body = {"proxy": self.proxy_text.text().strip()} if self.proxy_text.text().strip() else {}
         def ok(r: dict) -> None:
-            if r.get("classification") == "error" or r.get("detail") and not r.get("ip"):
+            if r.get("classification") == "error" or (r.get("detail") and not r.get("ip")):
                 self.proxy_result.setText("Test failed: " + str(r.get("detail") or r.get("classification") or ""))
             else:
-                self.proxy_result.setText(" · ".join(str(x) for x in [r.get("ip"), r.get("city"), r.get("country"), r.get("isp"), r.get("classification")] if x))
+                parts = [r.get("ip"), r.get("city"), r.get("country"), r.get("isp"), r.get("classification")]
+                self.proxy_result.setText(" | ".join(str(x) for x in parts if x))
         self.api.post(f"/api/bots/{bid}/network/test-proxy", body, ok, lambda e: self.proxy_result.setText("Test failed: " + e))
 
 

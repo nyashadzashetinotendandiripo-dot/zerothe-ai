@@ -2116,6 +2116,32 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     # -------------------------------------------------------- phone egress tunnel
     _egress_probe_cache: dict = {}
 
+    @app.get("/api/network/exit", dependencies=[api])
+    def network_exit(request: Request) -> dict:
+        """Direct egress of this server (no tunnel or proxy): exit IP, city,
+        ISP and residential/datacenter classification. Desktop local mode
+        uses this so it never depends on the phone tunnel."""
+        user = current_user(request)
+        now_t = time.time()
+        ck = "direct:" + str(user)
+        hit = _egress_probe_cache.get(ck)
+        if hit and now_t - float(hit.get("ts") or 0) < 30:
+            return hit
+        try:
+            with httpx.Client(timeout=15) as client:
+                r = client.get("http://ip-api.com/json?fields=status,country,regionName,city,isp,org,mobile,proxy,hosting,query")
+                r.raise_for_status()
+                info = r.json()
+        except Exception as exc:  # noqa: BLE001
+            return {"ip": "", "classification": "unknown", "label": f"Exit check failed: {exc}"[:200]}
+        hosting, proxied, mobile = bool(info.get("hosting")), bool(info.get("proxy")), bool(info.get("mobile"))
+        klass = "hosting" if hosting else "proxy" if proxied else "mobile" if mobile else "residential" if info.get("query") else "unknown"
+        out = {"ip": info.get("query") or "", "city": info.get("city") or "", "region": info.get("regionName") or "",
+               "country": info.get("country") or "", "isp": info.get("isp") or info.get("org") or "",
+               "mobile": mobile, "hosting": hosting, "proxy_flag": proxied, "classification": klass, "ts": now_t}
+        _egress_probe_cache[ck] = out
+        return out
+
     @app.websocket("/api/egress/tunnel")
     async def egress_tunnel(ws: WebSocket) -> None:
         """One-tap phone tunnel: the app's built-in native service connects
@@ -4264,7 +4290,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
     def email_configure(request: Request, body: dict = Body(...)) -> dict:
         """Configure IMAP credentials for the current user."""
         user = current_user(request)
-        email_mod.set_imap_config(
+        email_mod.EmailConnector(eng.db, eng.settings, eng.admin, eng.events).set_imap_config(
             user,
             str(body.get("host", "")),
             int(body.get("port", 993)),
@@ -4601,7 +4627,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
         if not prompt:
             raise HTTPException(400, "Prompt required.")
         # Try OpenAI DALL-E if API key is configured
-        api_key = eng.settings.get("providers.openai.api_key") or eng.secrets.get_secret("openai.api_key")
+        api_key = eng.settings.get("providers.openai.api_key") or secrets.get_secret("openai.api_key")
         if not api_key:
             raise HTTPException(400, "OpenAI API key not configured. Add it in Admin → Settings.")
         try:
@@ -4678,7 +4704,7 @@ google.accounts.id.renderButton(document.getElementById('gbtn'),
             thread = eng.threads.create(bot_id=bot["id"], title=f"Collab: {task[:40]}", kind="dm", owner=user)
             eng.threads.add(thread["id"], "agent", "text",
                             [{"type": "text", "text": f"Role: {role}. Task: {task}\nYour part: {brief}"}],
-                            publish=True, bot_id=bot["id"])
+                            publish=True)
             eng.turns.start(bot["id"], thread["id"], trigger="user")
             results.append({"bot": bot["name"], "bot_id": bot["id"], "role": role, "thread_id": thread["id"],
                             "status": "running"})
