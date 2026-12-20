@@ -791,7 +791,10 @@ class ChatPage(QWidget):
     # ---------------------------------------------------------------- composer
     def _focus_ring(self, on: bool) -> None:
         p = theme.palette()
-        self.comp_frame.setStyleSheet(f"QFrame#composer {{ background: {p['panel']}; border: 1px solid {p['accent'] if on else p['line2']}; border-radius: 18px; }}")
+        border = p['accent'] if on else p['line2']
+        bg = p['panel']
+        self.comp_frame.setStyleSheet(
+            f"QFrame#composer {{ background: {bg}; border: 1px solid {border}; border-radius: 24px; }}")
 
     def _set_commands(self, rows: list) -> None:
         self.commands = rows
@@ -971,7 +974,7 @@ class ChatPage(QWidget):
         if t == "user":
             text = it.get("text") or ""
             f = QFrame()
-            f.setStyleSheet(f"background: {p['user']}; border-radius: 16px;")
+            f.setStyleSheet(f"background: {p['user']}; border: 1px solid {p['line']}; border-radius: 18px; border-bottom-right-radius: 6px;")
             f.setMaximumWidth(620)
             f.setMinimumWidth(max(110, min(620, 44 + len(text) * 7)))
             l = QVBoxLayout(f)

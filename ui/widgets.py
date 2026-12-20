@@ -113,15 +113,23 @@ def clear_layout(layout) -> None:
 
 
 class Avatar(QLabel):
-    def __init__(self, emoji: str = "🤖", size: int = 36):
-        super().__init__(emoji or "🤖")
+    def __init__(self, emoji: str = "??", size: int = 36):
+        super().__init__(emoji or "??")
+        self._size = size
         self.setFixedSize(size, size)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._apply()
+
+    def _apply(self) -> None:
         p = theme.palette()
-        self.setStyleSheet(f"background: {p['panel2']}; border-radius: {size // 3 + 2}px; font-size: {int(size * 0.5)}px;")
+        s = self._size
+        radius = max(10, s // 3 + 4)
+        self.setStyleSheet(
+            f"background: {p['accent_soft']}; border: 1px solid {p['line']}; "
+            f"border-radius: {radius}px; font-size: {int(s * 0.48)}px;")
 
     def set_emoji(self, e: str) -> None:
-        self.setText(e or "🤖")
+        self.setText(e or "??")
 
 
 class PageHeader(QWidget):
@@ -295,7 +303,9 @@ class Toasts(QObject):
         lb = QLabel(text, self.host)
         lb.setWordWrap(True)
         lb.setMaximumWidth(460)
-        lb.setStyleSheet(f"background: {p['raised']}; color: {p['text']}; border: 1px solid {p['line2']}; border-left: 3px solid {col}; border-radius: 10px; padding: 10px 16px;")
+        lb.setStyleSheet(
+            f"background: {p['panel']}; color: {p['text']}; border: 1px solid {p['line2']}; "
+            f"border-left: 4px solid {col}; border-radius: 14px; padding: 12px 16px;")
         lb.adjustSize()
         fade_in(lb)
         lb.show()
