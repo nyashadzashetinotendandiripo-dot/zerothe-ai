@@ -24,11 +24,44 @@ def _fail(text: str) -> int:
     return 0
 
 
+def _host_of(url: str) -> str:
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(url if "://" in url else "http://" + url)
+        return (u.hostname or "").lower().strip(".")
+    except ValueError:
+        return ""
+
+
+def _match(host: str, pattern: str) -> bool:
+    p = pattern.lower().strip().strip(".")
+    if not p:
+        return False
+    if p.startswith("*."):
+        base = p[2:]
+        return host == base or host.endswith("." + base)
+    return host == p or host.endswith("." + p)
+
+
+def _is_private(host: str) -> bool:
+    import ipaddress
+    if host in ("localhost",) or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+
+
 def _check_layers(layers: list, url: str) -> tuple[bool, str]:
     """Same rules as NetworkPolicy.check, over serialised layer dicts."""
     from urllib.parse import urlparse
 
-    from core.netpolicy import _is_private, _match, host_of
+    try:  # in a source checkout use the real policy helpers
+        from core.netpolicy import _is_private, _match, host_of
+    except Exception:  # noqa: BLE001 - frozen bundle: standalone copies above
+        host_of = _host_of
 
     host = host_of(url)
     if not host:

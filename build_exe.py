@@ -60,6 +60,12 @@ def main() -> int:
     for folder in ("web", "skills", "plugins", "assets"):
         if (ROOT / folder).is_dir():
             cmd += ["--add-data", f"{ROOT / folder}{SEP}{folder}"]
+    # Plugin sandbox: the worker runs in a separate Python, which cannot read
+    # PyInstaller's archive - ship its sources as plain files.
+    sandbox_src = ROOT / "sandbox_src"
+    if (sandbox_src / "core" / "__init__.py").is_file():
+        cmd += ["--add-data", f"{sandbox_src}{SEP}sandbox_src"]
+    cmd += ["--add-data", f"{ROOT / 'core' / 'sandbox_worker.py'}{SEP}sandbox_src/core"]
     # (mcp is NOT collected wholesale: mcp.cli needs typer. Its client modules are found by import analysis + the hints below.)
     for mod in ("mcp", "mcp.client.stdio", "mcp.client.sse", "mcp.client.streamable_http", "mcp.client.session"):
         cmd += ["--hidden-import", mod]

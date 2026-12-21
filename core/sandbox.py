@@ -36,6 +36,10 @@ SCRUB = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.I)
 KEEP_ENV = frozenset({
     "SystemRoot", "windir", "ComSpec", "PATHEXT", "TMP", "TEMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
     "PATH", "LANG", "LC_ALL", "PYTHONUTF8", "PYTHONIOENCODING", "NUMBER_OF_PROCESSORS", "OS", "COMPUTERNAME",
+    # Needed by local-data plugins (chrome-local finds the Chrome profile under
+    # LOCALAPPDATA). These are locations, not secrets; SCRUB still drops any
+    # credential-looking name.
+    "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PUBLIC",
 })
 
 # Plugin ids that need live engine objects (browser pairing etc.) and therefore
@@ -95,8 +99,17 @@ def run_tool(*, plugin_dir: str, tool: str, args: dict, bot: dict, thread_id: st
     payload = {"dir": plugin_dir, "tool": tool, "args": args,
                "ctx": {"bot": bot, "thread_id": thread_id, "turn_id": turn_id},
                "config": config, "net_layers": net_layers}
+    # A frozen install cannot import `core` from PyInstaller's archive in a
+    # separate interpreter, so the worker sources are shipped as data
+    # (build_exe.py --add-data) under sandbox_src/ and that tree is the
+    # worker's PYTHONPATH. A source checkout keeps using the repo.
     repo_root = Path(__file__).resolve().parent.parent
-    env = scrub_env({"PYTHONPATH": str(repo_root)})
+    worker_root = repo_root
+    if getattr(sys, "frozen", False):
+        shipped = repo_root / "sandbox_src"
+        if (shipped / "core" / "sandbox_worker.py").is_file():
+            worker_root = shipped
+    env = scrub_env({"PYTHONPATH": str(worker_root)})
     try:
         proc = subprocess.Popen([interp, "-m", "core.sandbox_worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=workspace, env=env, text=True, encoding="utf-8",
@@ -113,7 +126,9 @@ def run_tool(*, plugin_dir: str, tool: str, args: dict, bot: dict, thread_id: st
         return {"text": f"Plugin sandbox failed: {e}", "is_error": True}
     out = (out or "").strip()
     if not out:
-        return {"text": f"Plugin tool '{tool}' produced no result (exit {proc.returncode}).", "is_error": True}
+        err_tail = " ".join((_err or "").strip().splitlines()[-3:])[:400]
+        return {"text": f"Plugin tool '{tool}' produced no result (exit {proc.returncode})."
+                       + (f" Worker error: {err_tail}" if err_tail else ""), "is_error": True}
     try:
         data = json.loads(out)
     except ValueError:
