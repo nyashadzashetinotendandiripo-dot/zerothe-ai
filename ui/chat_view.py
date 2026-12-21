@@ -366,9 +366,40 @@ class MessageList(QScrollArea):
         self.v.addStretch(1)
         self.setWidget(self.box)
         self._stick = True
+        self._auto = False
         bar = self.verticalScrollBar()
-        bar.rangeChanged.connect(lambda lo, hi: self._stick and bar.setValue(hi))
-        bar.valueChanged.connect(lambda val: setattr(self, "_stick", val >= bar.maximum() - 50))
+        bar.rangeChanged.connect(self._on_range)
+        bar.valueChanged.connect(self._on_value)
+        # Only real user scrolling releases the bottom lock; layout growth
+        # (streaming replies, new messages) must keep following the end.
+        bar.sliderPressed.connect(self._release)
+        bar.actionTriggered.connect(lambda *_a: self._release())
+
+    def _release(self) -> None:
+        if not self._auto:
+            self._stick = False
+
+    def _on_range(self, _lo: int, hi: int) -> None:
+        if not self._stick:
+            return
+        self._auto = True
+        self.verticalScrollBar().setValue(hi)
+        self._auto = False
+        QTimer.singleShot(0, self._scroll_end)
+        QTimer.singleShot(60, self._scroll_end)
+
+    def _on_value(self, val: int) -> None:
+        if self._auto:
+            return
+        self._stick = val >= self.verticalScrollBar().maximum() - 50
+
+    def _scroll_end(self) -> None:
+        if not self._stick:
+            return
+        bar = self.verticalScrollBar()
+        self._auto = True
+        bar.setValue(bar.maximum())
+        self._auto = False
 
     def add(self, w: QWidget) -> None:
         self.v.insertWidget(self.v.count() - 2, w)
@@ -386,7 +417,9 @@ class MessageList(QScrollArea):
 
     def to_bottom(self) -> None:
         self._stick = True
-        QTimer.singleShot(30, lambda: self.verticalScrollBar().setValue(self.verticalScrollBar().maximum()))
+        self._scroll_end()
+        QTimer.singleShot(30, self._scroll_end)
+        QTimer.singleShot(150, self._scroll_end)
 
 
 class CommandPopup(QListWidget):
