@@ -2120,13 +2120,29 @@ def create_app(engine: Engine, token: str) -> FastAPI:
     def network_exit(request: Request) -> dict:
         """Direct egress of this server (no tunnel or proxy): exit IP, city,
         ISP and residential/datacenter classification. Desktop local mode
-        uses this so it never depends on the phone tunnel."""
+        uses this so it never depends on the phone tunnel.
+        Stale-while-revalidate: a cached probe under 10 min old returns
+        instantly; an expired (>30s) cache spawns one background re-probe
+        instead of making the desktop wait ~2s on ip-api every 30s."""
         user = current_user(request)
-        now_t = time.time()
         ck = "direct:" + str(user)
         hit = _egress_probe_cache.get(ck)
-        if hit and now_t - float(hit.get("ts") or 0) < 30:
+        now_t = time.time()
+        age = now_t - float(hit.get("ts") or 0) if hit else None
+        if hit and age is not None and age < 600:
+            if age >= 30 and not _egress_probe_cache.get(ck + ":refreshing"):
+                _egress_probe_cache[ck + ":refreshing"] = {"ts": now_t}
+                def _refresh() -> None:
+                    try:
+                        _probe_direct(ck)
+                    finally:
+                        _egress_probe_cache.pop(ck + ":refreshing", None)
+                threading.Thread(target=_refresh, daemon=True, name="exit-probe").start()
             return hit
+        return _probe_direct(ck)
+
+    def _probe_direct(ck: str) -> dict:
+        now_t = time.time()
         try:
             with httpx.Client(timeout=15) as client:
                 r = client.get("http://ip-api.com/json?fields=status,country,regionName,city,isp,org,mobile,proxy,hosting,query")

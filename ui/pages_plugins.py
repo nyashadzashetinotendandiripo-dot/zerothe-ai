@@ -252,8 +252,19 @@ class PluginsPage(QWidget):
         self.dir_cat.currentIndexChanged.connect(lambda _i: self._dir_render())
         self.dir_table.itemSelectionChanged.connect(self._dir_selected)
         self._dir_bucket_changed()
-        store.event.connect(lambda ev: ev.get("type") == "plugins" and self.isVisible() and self.load())
-        self.tabs.currentChanged.connect(lambda _: self.load())
+        self._loaded = False
+        self._dirty = True
+
+        def _on_plugins_event(ev: dict) -> None:
+            if ev.get("type") == "plugins":
+                self._dirty = True
+                if self.isVisible():
+                    self.load()
+        store.event.connect(_on_plugins_event)
+        # /api/plugins takes ~2s server-side; don't refetch it on every tab
+        # click. Load once, then only when a plugins event dirtied the data
+        # (explicit actions below call load() themselves).
+        self.tabs.currentChanged.connect(lambda _: (self.load() if self._dirty else self.load_mcp()))
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
@@ -261,6 +272,7 @@ class PluginsPage(QWidget):
 
     def load(self) -> None:
         def ok(d: dict) -> None:
+            self._loaded, self._dirty = True, False
             clear_layout(self.conn_l)
             self._plugins = d["plugins"]
             for p in d["plugins"]:

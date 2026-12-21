@@ -73,16 +73,38 @@ class Controller(QObject):
         self._theme_timer.timeout.connect(self._follow_system_theme)
         self._theme_timer.start(30_000)
 
+    def _ensure_window(self, conn: Connection) -> None:
+        """Create and show the main window immediately, before the service is
+        reachable. Pages tolerate an empty store and a dead connection
+        (errors become labels); bootstrap fills everything in when it lands.
+        This kills the long frozen-splash wait on cold starts."""
+        if self.api is None:
+            self.api = Api(conn)
+            self.store = Store(self.api)
+        else:
+            self.api.set_connection(conn)
+        if self.window is None:
+            self.window = self._make_window()
+            self.window.start_page()
+            self.apply_prefs()
+        if not self.start_hidden:
+            self.window.show_window()
+
     def start(self) -> None:
         cfg = load_ui_config()
         if cfg.get("mode") == "remote" and cfg.get("url") and remote_token():
-            self.connect(Connection("remote", cfg["url"], remote_token()))
+            conn = Connection("remote", cfg["url"], remote_token())
+            self._ensure_window(conn)
+            self.connect(conn)
         else:
+            from service.runner import configured_endpoint, local_url, service_token
+            host, port = configured_endpoint()
+            self._ensure_window(Connection("local", local_url(host, port), service_token()))
             self.start_local()
 
     def start_local(self, restart: bool = False) -> None:
-        self.splash = Splash("Restarting the background service…" if restart else "Starting the background service…")
-        self.splash.show()
+        # No splash: the main window is already up and its footer says
+        # "Reconnecting..." until the service answers.
         self.starter = ServiceStarter(restart)
         self.starter.ready.connect(self._local_ready)
         self.starter.failed.connect(self._failed)
@@ -112,14 +134,9 @@ class Controller(QObject):
         self.events.received.connect(self.store.on_event)
         self.events.connection.connect(self.store.set_connected)
         self.events.start()
-        # Fetch bootstrap off the UI thread so the window/splash stays responsive.
-        if self.splash is None:
-            self.splash = Splash("Connecting to ZerotheBot...")
-            self.splash.show()
-        else:
-            self.splash.l.setText("Connecting to ZerotheBot...")
-            self.splash.show()
-
+        # Fetch bootstrap off the UI thread so the window stays responsive.
+        # Retry while the service boots (cold start can take tens of seconds
+        # on a slow/AV-scanned disk) instead of failing on the first probe.
         class _Boot(QThread):
             ok = Signal(object)
             err = Signal(str)
@@ -127,10 +144,17 @@ class Controller(QObject):
                 super().__init__()
                 self.api = api
             def run(self):
-                try:
-                    self.ok.emit(self.api.call("GET", "/api/bootstrap", timeout=20))
-                except Exception as e:  # noqa: BLE001
-                    self.err.emit(str(e) or type(e).__name__)
+                import time as _t
+                end = _t.time() + 45
+                last = ""
+                while _t.time() < end:
+                    try:
+                        self.ok.emit(self.api.call("GET", "/api/bootstrap", timeout=15))
+                        return
+                    except Exception as e:  # noqa: BLE001
+                        last = str(e) or type(e).__name__
+                        _t.sleep(0.5)
+                self.err.emit(last or "timed out")
         self._boot = _Boot(self.api)
         def _ok(d):
             if self.splash:

@@ -217,7 +217,7 @@ class HomePage(QWidget):
     def showEvent(self, e) -> None:
         super().showEvent(e)
         self.load()
-        self.timer.start(10000)
+        self.timer.start(20000)
 
     def hideEvent(self, e) -> None:
         super().hideEvent(e)

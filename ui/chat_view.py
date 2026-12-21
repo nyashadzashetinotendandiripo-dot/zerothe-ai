@@ -592,7 +592,7 @@ class ActivityPanel(QFrame):
             self._fetching = False
             pm = QPixmap()
             if pm.loadFromData(data):
-                self.shot.setPixmap(pm.scaledToWidth(self.shot.width() - 4, Qt.TransformationMode.SmoothTransformation))
+                self.shot.setPixmap(pm.scaledToWidth(self.shot.width() - 4, Qt.TransformationMode.FastTransformation))
 
         self.api.request("GET", f"/api/bots/{self.bot_id}/screen.jpg", ok, lambda e: setattr(self, "_fetching", False), params={"q": 35}, raw=True)
 
@@ -867,7 +867,14 @@ class ChatPage(QWidget):
     def _new_thread(self) -> None:
         self.api.post(f"/api/bots/{self.bot_id}/threads", {"title": "New thread"}, lambda t: self._load_threads(t["id"]))
 
-    def open_thread(self, thread_id: str) -> None:
+    def open_thread(self, thread_id: str, force: bool = False) -> None:
+        if not force and thread_id == self.thread_id and self.item_count > 0:
+            # Already viewing this thread (e.g. clicking its Bot again):
+            # rebuilding up to 400 rows just to show the same chat freezes
+            # the UI for seconds. Refresh the cheap bits only.
+            self.render_approvals()
+            self.update_status()
+            return
         self.thread_id = thread_id
         self.list.clear()
         self.tools.clear()
@@ -1166,7 +1173,7 @@ class ChatPage(QWidget):
     def _react(self, mid: int, emoji: str) -> None:
         def ok(_d) -> None:
             self._pending_scroll = self.list.verticalScrollBar().value()
-            self.open_thread(self.thread_id)
+            self.open_thread(self.thread_id, force=True)
         self.api.post(f"/api/messages/{mid}/reactions", {"emoji": emoji, "author": "user"}, ok, lambda e: self.toast.emit(e, "error"))
 
     def _decide(self, aid: str, body: dict) -> None:
