@@ -68,8 +68,8 @@ class DefTests(unittest.TestCase):
         self.assertIn("gmail_get_attachment", gtools)
         self.assertTrue(gtools["gmail_send"].input_schema["properties"].get("attachments"))
         dtools = {t.name: t for t in build_gdocs(None)}
-        self.assertEqual(len(dtools), 8)
-        for n in ("gdocs_create", "gdocs_append", "gsheets_create", "gsheets_append", "gslides_create"):
+        self.assertEqual(len(dtools), 9)
+        for n in ("gdocs_create", "gdocs_append", "gdocs_replace", "gsheets_create", "gsheets_append", "gslides_create"):
             self.assertIsNotNone(dtools[n].risk, n)
         for n in ("gdocs_read", "gsheets_read", "gdocs_search"):
             self.assertTrue(dtools[n].read_only, n)

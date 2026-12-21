@@ -37,6 +37,14 @@ from .takeover import TakeoverView
 from .widgets import Avatar, ImageCache, Toasts, button, card, chip, fade_in, icon_button, label, repolish
 from .screen_share import capture_window, pixmap_to_png_bytes
 
+# Pages the user had removed from the desktop app. Their classes stay
+# registered (other pages link to them), but navigation redirects to the
+# closest surviving page so they can no longer be opened from anywhere.
+PAGE_REDIRECTS = {"timeline": "work", "spaces": "library", "connectors": "plugins",
+                  "approvalcenter": "inbox", "ideas": "home", "tools": "computer",
+                  "webhooks": "routines", "server": "account", "androidbox": "computer",
+                  "device": "inbox", "controlcentre": "account", "admin": "account"}
+
 NAV = [("home", "Home", "home"), ("work", "Work", "target"), ("goals", "Goals", "target"), ("swarm", "Agent teams", "users"), ("workflow", "Workflows", "workflow"),
        ("marketplace", "Marketplace", "sparkle"), ("inbox", "Inbox", "inbox"), ("computer", "Computer", "computer"), ("files", "Files", "folder"), ("library", "Library", "book"), ("skills", "Skills", "skills"), ("routines", "Routines", "routines"),
        ("plugins", "Plugins", "plugins"), ("email", "Email", "mail"), ("memory", "Memory", "skills"), ("homeconnection", "Connection", "home"),
@@ -790,6 +798,9 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.chat)
             self.chat.show_group(ident)
         else:
+            if ident in PAGE_REDIRECTS:
+                ident = PAGE_REDIRECTS[ident]
+                self.current_key = f"page:{ident}"
             self.stack.setCurrentWidget(self.pages[ident])
         if self.stack.currentWidget() is not prev:
             fade_in(self.stack.currentWidget())

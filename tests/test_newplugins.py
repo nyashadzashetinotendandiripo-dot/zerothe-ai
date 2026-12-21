@@ -20,7 +20,7 @@ os.environ.setdefault("ZEROTHEBOT_HOME", tempfile.mkdtemp(prefix="zttest-newplug
 from core.plugins import build_declarative, build_python  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-IDS = ["asana", "hubspot", "x", "chrome-local", "zoom", "salesforce",
+IDS = ["asana", "hubspot", "facebook", "chrome-local", "zoom", "salesforce",
        "quickbooks", "xero", "sage", "teams", "onshape", "fusion"]
 
 
@@ -76,8 +76,8 @@ class ManifestTests(unittest.TestCase):
             m = load_manifest(pid)
             specs = build_declarative({**m, "id": pid})(None)
             self.assertTrue(want <= {s.name for s in specs}, pid)
-        xspecs = build_python(ROOT / "plugins" / "x", {"id": "x", "name": "X"})(None)
-        self.assertTrue({"x_me", "x_search", "x_post"} <= {s.name for s in xspecs})
+        fbspecs = build_python(ROOT / "plugins" / "facebook", {"id": "facebook", "name": "Facebook"})(None)
+        self.assertTrue({"facebook_page_posts", "facebook_post_create"} <= {s.name for s in fbspecs})
 
 
 class DeclarativeWireTests(unittest.TestCase):
@@ -105,11 +105,11 @@ class DeclarativeWireTests(unittest.TestCase):
         self.assertEqual(body["filterGroups"][0]["filters"][0]["value"], "a@b.co")
         self.assertEqual(out.text[:1], "[")  # response_path results -> list passthrough
 
-    def test_x_post_is_gated(self):
-        xspecs = build_python(ROOT / "plugins" / "x", {"id": "x", "name": "X"})(None)
-        by = {s.name: s for s in xspecs}
-        self.assertIsNotNone(by["x_post"].risk)
-        self.assertTrue(by["x_me"].read_only)
+    def test_facebook_post_is_gated(self):
+        fbspecs = build_python(ROOT / "plugins" / "facebook", {"id": "facebook", "name": "Facebook"})(None)
+        by = {s.name: s for s in fbspecs}
+        self.assertIsNotNone(by["facebook_post_create"].risk)
+        self.assertTrue(by["facebook_page_posts"].read_only)
 
 
 class ChromeTests(unittest.TestCase):
@@ -280,22 +280,27 @@ class ZoomSalesforceTests(unittest.TestCase):
         self.assertEqual(captured["payload"].get("redirect_uri"), "http://127.0.0.1:8765/oauth/callback")
         self.assertIn("login.salesforce.com", captured["url"])
 
-    def test_x_public_client_refresh_includes_client_id(self):
-        x = load_py("x")
+    def test_zoom_refresh_uses_basic_auth(self):
+        # The X plugin (public-client, no secret) was removed in 6d51343; Zoom
+        # exercises the same oauth2_token refresh path with Basic auth instead.
+        z = load_py("zoom")
         captured = {}
 
         def fake_token(c, pid, url, payload, headers=None, rotate_field="refresh_token"):
             captured.update(payload=dict(payload), headers=headers)
             return {"access_token": "t"}
 
-        x.oauth2_token = fake_token
+        z.oauth2_token = fake_token
+        import base64 as _b64
         import core.plugins as plugmod
         import unittest.mock as mock
-        api = FakeApi({"client_id": "cid-public"})
-        with mock.patch.object(plugmod.secrets, "get_secret", lambda n: {"plugin:x:refresh_token": "rt"}.get(n)):
-            self.assertEqual(x._auth(api), {"Authorization": "Bearer t"})
-        self.assertEqual(captured["payload"].get("client_id"), "cid-public")
-        self.assertIsNone(captured["headers"])
+        api = FakeApi({"client_id": "cid", "client_secret": "sec", "account_id": "acct"})
+        with mock.patch.object(plugmod.secrets, "get_secret", lambda n: {"plugin:zoom:refresh_token": "rt"}.get(n)):
+            self.assertEqual(z._auth(api), {"Authorization": "Bearer t"})
+        self.assertEqual(captured["payload"].get("grant_type"), "refresh_token")
+        self.assertEqual(captured["payload"].get("refresh_token"), "rt")
+        expect = "Basic " + _b64.b64encode(b"cid:sec").decode()
+        self.assertEqual(captured["headers"], {"Authorization": expect})
 
     def test_build_python_specs(self):
         specs = build_python(ROOT / "plugins" / "zoom", {"id": "zoom", "name": "Zoom"})(None)

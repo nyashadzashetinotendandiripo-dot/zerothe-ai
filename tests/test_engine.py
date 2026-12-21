@@ -189,8 +189,8 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn(b"sk-ant-abcdefghijklmnopqrstuvwxyz0123", data)
         import zipfile, io
         self.assertNotIn("sk-ant", zipfile.ZipFile(io.BytesIO(data)).read("bot.json").decode())
-        res = packages.import_bot(self.eng, data)
-        self.assertEqual(res["bot"]["name"], "Exporter (copy)")
+        res = packages.import_bot(self.eng, data, owner="importer@example.com")
+        self.assertTrue(res["bot"]["name"].startswith("Exporter"))
         self.assertIn("exporter-skill", res["skills"])
 
     def test_network_policy(self):

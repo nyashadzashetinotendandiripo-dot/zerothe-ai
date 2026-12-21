@@ -17,11 +17,16 @@ class FakeEngine:
     def __init__(self, db):
         self.db = db
         self.settings = FakeSettings()
+        # create_task gates on the admin cloud-agent policy (default on).
+        self.admin = type("FakeAdmin", (), {"cloud_agent_enabled": staticmethod(lambda: True)})()
 
 
 class FakeSettings:
     def get(self, key, default=None):
         return ""
+
+    def set(self, key, value):
+        return None
 
 
 class EngineeringTests(unittest.TestCase):

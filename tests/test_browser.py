@@ -290,7 +290,10 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("navigate", actions)
         self.assertIn("note", actions)
         self.assertIn("click", actions)
-        self.assertTrue(any(s["action"] == "type" and s.get("value") == "ann@example.com" for s in done["steps"]), done["steps"])
+        # Typed emails are redacted in recordings (playbooks must not embed
+        # the user's address); the type action itself is still recorded.
+        self.assertTrue(any(s["action"] == "type" and str(s.get("value") or "").startswith("<private:") for s in done["steps"]), done["steps"])
+        self.assertNotIn("ann@example.com", repr(done["steps"]))
         from core import skills as skills_mod
         fake = self.use([LLMResult(text="# Contact form\n## When to use\nWhen asked to submit a contact request.\n## Steps\n1. Open the form\n")])
         import core.skills as sk
@@ -298,7 +301,7 @@ class BrowserTests(unittest.TestCase):
         skill = skills_mod.draft_from_recording(self.eng, bot, done)
         self.assertEqual(skill["status"], "draft")
         self.assertIn("learned from demonstration", skill["description"])
-        self.assertIn("ann@example.com", fake.calls[0]["messages"][0]["content"][0]["text"])
+        self.assertIn("<private: email or username>", fake.calls[0]["messages"][0]["content"][0]["text"])
 
     def test_web_fetch_tool(self):
         r = self.eng.computer.web_fetch(None, self.base + "/other")

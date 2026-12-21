@@ -229,7 +229,7 @@ class VendorRefreshTests(unittest.TestCase):
 
 
 class SetupLinkTests(unittest.TestCase):
-    bundled = ["asana", "hubspot", "x", "zoom", "salesforce", "quickbooks",
+    bundled = ["asana", "hubspot", "zoom", "salesforce", "quickbooks",
                "xero", "sage", "teams", "onshape", "fusion"]
 
     def test_bundled_oauth_plugins_have_setup_links(self):

@@ -975,7 +975,7 @@ def builtin_tools(eng: "Engine") -> list[ToolSpec]:
         src = "the saved credential store"
         creds: dict = {}
         owner = str(ctx.bot.get("owner") or auth_mod.email() or "").strip().lower()
-        credential_key = f"login:{owner}:{domain}"
+        credential_key = f"login:{owner}:{domain}" if owner else f"login:{domain}"
         raw = None if signup else secrets.get_secret(credential_key)
         if not raw and not signup and owner == auth_mod.email().strip().lower():
             raw = secrets.get_secret(f"login:{domain}")

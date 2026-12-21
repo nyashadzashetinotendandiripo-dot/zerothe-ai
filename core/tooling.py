@@ -50,8 +50,9 @@ def structured_table_fence(structured) -> str:
             if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
                 rows_src = v
                 break
-        if rows_src is None and structured and all(not isinstance(v, (dict, list)) for v in structured.values()):
-            rows_src = [structured]
+        # Flat scalar dicts (doc reads, error replies) are NOT tables: fencing
+        # them pollutes the JSON tool result with a redundant 1-row card and
+        # breaks strict JSON consumers. Only real tabular data fences.
     if not rows_src:
         return ""
     dict_rows = [r for r in rows_src if isinstance(r, dict)][:20]

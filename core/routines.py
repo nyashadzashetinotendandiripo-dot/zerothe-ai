@@ -363,7 +363,7 @@ class Routines:
                     except Exception:
                         pass
             else:
-                th = self.engine.threads.create(bot["id"], f"{r['name']} · {datetime.now().strftime('%b %d %H:%M')}", kind="routine")
+                th = self.engine.threads.create(bot["id"], f"{r['name']} · {datetime.now().strftime('%b %d %H:%M')}", kind="routine", owner=str(bot.get("owner") or ""))
                 thread_id = th["id"]
                 skill_text = ""
                 if r["skill"]:

@@ -613,7 +613,7 @@ class Engine:
         sk = self.skills.get(skill_name)
         if not bot or not sk:
             raise ValueError("Unknown Bot or skill.")
-        th = self.threads.create(bot_id, f"Test: {sk['name']}", kind="dm")
+        th = self.threads.create(bot_id, f"Test: {sk['name']}", kind="dm", owner=str(bot.get("owner") or ""))
         task = (f"[Skill test] Run this skill once, as a test.{' This is a DRY RUN: consequential actions will be refused, so describe what you would do there.' if dry_run else ''}\n"
                 f"Report after each step what worked and what was unclear, and suggest edits to the skill.\n\n# Skill: {sk['name']}\n\n{sk['body']}")
         self.turns.start(bot_id, th["id"], trigger="skill_test", task=task, dry_run=dry_run)

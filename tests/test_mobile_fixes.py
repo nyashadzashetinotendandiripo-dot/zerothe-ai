@@ -1,6 +1,10 @@
 """Phone-app fixes: reusable login session + real reply threading."""
 
+import os
+import tempfile
 import unittest
+
+os.environ["ZEROTHEBOT_HOME"] = tempfile.mkdtemp(prefix="zttest-mobile-")
 
 from fastapi.testclient import TestClient
 

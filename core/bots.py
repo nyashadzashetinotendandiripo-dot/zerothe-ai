@@ -176,10 +176,15 @@ class Bots:
     def role_for(self, bot_id: str, user: str) -> str:
         """owner | manager | collaborator, or '' when the user has no access."""
         bot = self.db.one("SELECT owner FROM bots WHERE id=?", (bot_id,)) or {}
-        if not user:
-            return ""
+        # Legacy bots (owner '') belong to the service-token compatibility
+        # identity, whose current_user is '' before first signup. Every
+        # role_for caller is already authenticated (api dependency, bot
+        # turn actor, or internal owner-scoped op), so '' == '' is ownership,
+        # not anonymous access; a real account never matches '' here.
         if (bot.get("owner") or "") == user:
             return "owner"
+        if not user:
+            return ""
         row = self.db.one("SELECT role FROM bot_shares WHERE bot_id=? AND lower(member)=lower(?)",
                           (bot_id, user)) or {}
         role = str(row.get("role") or "")

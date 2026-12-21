@@ -51,6 +51,12 @@ class AskCodeTests(unittest.TestCase):
         self._orig_screen, self._orig_call = self.br.screen, self.br.call
 
         class _Scr:
+            def detect_block(_self):
+                return ["a one-time-code prompt is showing"]
+
+            def otp_prompt_present(_self):
+                return type(self).fill_ok
+
             def otp_fill(_self, code: str, press_enter: bool = True) -> dict:
                 self.captured["code"] = code
                 self.captured["press_enter"] = press_enter
@@ -62,6 +68,10 @@ class AskCodeTests(unittest.TestCase):
             name = getattr(fn, "__name__", "")
             if name == "_current_url":
                 return "https://portal.example.com/login/otp"
+            if name == "detect_block":
+                return ["a one-time-code prompt is showing"]
+            if name == "otp_prompt_present":
+                return type(self).fill_ok
             if name == "otp_fill":
                 self.captured["code"] = a[0]
                 self.captured["press_enter"] = a[1] if len(a) > 1 else True

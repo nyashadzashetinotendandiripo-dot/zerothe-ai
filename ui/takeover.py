@@ -1,6 +1,7 @@
 """Take over a Bot's browser like a remote desktop, record a demonstration (Follow along), then hand it back."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -241,6 +242,8 @@ class TakeoverView(QDialog):
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Desktop (live)", "Page"])
         self.mode_combo.setToolTip("Desktop = the real machine desktop (Chrome tabs and address bar). Page = just the Bot's web page.")
+        if os.name == "nt":
+            self.mode_combo.setCurrentIndex(1)  # no X desktop on Windows: Page mode
         self.mode_combo.currentIndexChanged.connect(lambda _i: self.set_mode())
         bar.addWidget(self.mode_combo)
         v.addLayout(bar)
@@ -308,7 +311,7 @@ class TakeoverView(QDialog):
         if self.mode == "desktop":
             self._stream = _DesktopStream(self.api, self.bot_id)
             self._stream.frame.connect(self._on_frame)
-            self._stream.failed.connect(lambda e: self.info.setText(f"Live desktop reconnecting… ({e})"))
+            self._stream.failed.connect(self._on_stream_failed)
             self._stream.start()
             self.info.setText(f"You are controlling {self.bot['name']}'s desktop. Click/type anywhere — including the Chrome address bar and tabs. Ctrl+wheel zooms, middle-drag pans.")
         else:
@@ -316,9 +319,20 @@ class TakeoverView(QDialog):
             self.refresh()
 
     def _on_frame(self, data: bytes) -> None:
+        self._desktop_failures = 0
         pm = QPixmap()
         if pm.loadFromData(data):
             self.screen.set_pixmap(pm)
+
+    def _on_stream_failed(self, e: str) -> None:
+        self._desktop_failures = getattr(self, "_desktop_failures", 0) + 1
+        if self._desktop_failures >= 3 and self.mode == "desktop":
+            # No live desktop on this host (e.g. Windows local): fall back to
+            # the page stream instead of reconnecting forever.
+            self.info.setText("Live desktop isn't available on this computer — switched to Page view.")
+            self.mode_combo.setCurrentIndex(1)
+            return
+        self.info.setText(f"Live desktop reconnecting… ({e})")
 
     def send_text(self, submit: bool) -> None:
         t = self.type_text.text()

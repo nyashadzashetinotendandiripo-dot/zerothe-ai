@@ -48,14 +48,31 @@ class LoginFillTests(unittest.TestCase):
         secret_store.set_secret = lambda k, v: self._saved.__setitem__(k, v)
 
         class _Scr:
+            pending_login_domain = ""
+            pending_auth_credentials = None
+            pending_auth_credentials_at = 0.0
+
             def fill_credentials(self, *a, **k):
                 return {"filled": True}
 
-        # fake browser: no real page; call returns a successful fill regardless of the coroutine
+            def detect_block(self):
+                return []
+
+        # Fake browser with the portal sign-in page open: login_fill's
+        # exact-domain guard reads _current_url, and the fill confirm step
+        # stages credentials on the (persistent) screen object.
         self.br = self.eng.computer.browser
         self._orig_screen, self._orig_call = self.br.screen, self.br.call
-        self.br.screen = lambda bid: _Scr()
-        self.br.call = lambda fn, *a, **k: {"filled": True, "username_filled": True}
+        self._scr = _Scr()
+        self.br.screen = lambda bid: self._scr
+
+        def _call(fn, *a, **k):
+            if getattr(fn, "__name__", "") == "_current_url":
+                return "https://portal.example.com/login"
+            if getattr(fn, "__name__", "") == "detect_block":
+                return []
+            return {"filled": True, "username_filled": True}
+        self.br.call = _call
 
     def tearDown(self):
         secret_store.get_secret, secret_store.set_secret = self._orig_get, self._orig_set
@@ -97,11 +114,18 @@ class LoginFillTests(unittest.TestCase):
                                   answer=json.dumps({"username": "nyasha@example.com", "password": PW, "remember": True}))
         self.wait_turn_done()
         blob = "\n".join(self.tool_results())
-        self.assertIn("Filled the login form for portal.example.com", blob)
+        self.assertIn("Filled the sign-in form for portal.example.com", blob)
+        self.assertIn("secure approval card", blob)
         self.assertNotIn(PW, blob)
         for row in self.eng.actions.list(self.bot["id"]):
             self.assertNotIn(PW, json.dumps(row))
-        self.assertIn("login:portal.example.com", self._saved)
+        # Credentials are staged on the screen at fill time and persisted by
+        # confirm_auth_if_ready once a later snapshot shows the login worked
+        # (tools_builtin.py pending_auth_credentials -> secrets.set_secret).
+        pending = self._scr.pending_auth_credentials
+        self.assertIsNotNone(pending, "remembered credentials should be staged after a successful fill")
+        self.assertEqual(pending["key"], "login:portal.example.com")
+        secret_store.set_secret(pending["key"], pending["value"])
         self.assertEqual(json.loads(self._saved["login:portal.example.com"])["password"], PW)
 
     def test_denied_fill_stops(self):

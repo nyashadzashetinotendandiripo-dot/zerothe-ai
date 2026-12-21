@@ -267,7 +267,15 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if d.get("exp", 0) < time.time():
             return None
         email = str(d.get("email") or "").strip().lower()
-        return email if email and auth_mod.has_account(email) else None
+        if not email:
+            return None
+        # A validly signed session is trustworthy; the account check exists so
+        # sessions die with their account. Legacy service-token sessions were
+        # issued for the token owner before any account existed, so accept
+        # them while the system has no accounts (or for the legacy owner).
+        if auth_mod.has_account(email) or not auth_mod.list_accounts():
+            return email
+        return email if email == auth_mod.email() else None
 
     def read_session(cookies) -> str | None:
         """Email from a valid signed session cookie, else None."""
@@ -298,6 +306,12 @@ def create_app(engine: Engine, token: str) -> FastAPI:
 
     def require_admin(request: Request) -> str:
         """Return the current user's email if they are an admin, else raise 403."""
+        # The service token is the full-trust local/desktop credential (the
+        # desktop's Computer restart/reset and admin screens call with it);
+        # requiring a flagged admin account 403s the operator's own desktop.
+        tok = presented(request)
+        if tok and hmac.compare_digest(tok.encode(), token.encode()):
+            return current_user(request) or "local"
         user = current_user(request)
         if not user or not auth_mod.is_admin(user):
             raise HTTPException(403, "Admin access required.")
@@ -349,6 +363,10 @@ def create_app(engine: Engine, token: str) -> FastAPI:
             if not check_token(cred, ip):   # service token still works for the desktop/API
                 login_fails[ip].append(now)
                 raise HTTPException(401, "That email or password is not right.")
+            # Token login binds to the actual legacy owner, not whatever
+            # address was typed: sessions for non-accounts were issued but
+            # then rejected on reuse, breaking phone token sign-in.
+            addr = auth_mod.email() or addr
         login_fails.pop(ip, None)
         issue_session(response, addr, request.url.scheme == "https")
         return {"ok": True, "email": addr, "session": session_string(addr)}
@@ -411,11 +429,22 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if len(recent) >= 10:
             raise HTTPException(429, "Too many signup attempts. Wait a few minutes.")
         addr = str(body.get("email", "")).strip().lower()
+        first_account = not auth_mod.has_account()
         try:
             auth_mod.create_account(addr, str(body.get("password", "")))
         except ValueError as e:
             login_fails.setdefault(ip, []).append(now)
             raise HTTPException(400, str(e))
+        if first_account:
+            # Bots/groups created before any account existed (desktop
+            # service-token use) have owner ''. The first account claims
+            # that legacy workspace; otherwise its Bots vanish from every
+            # account-scoped list (web/phone show an empty crew).
+            for tbl in ("bots", "groups", "threads", "spaces"):
+                try:
+                    eng.db.execute(f"UPDATE {tbl} SET owner=? WHERE owner=''", (addr,))
+                except Exception:  # noqa: BLE001 - table shape varies by age
+                    pass
         login_fails.pop(ip, None)
         issue_session(response, addr, request.url.scheme == "https")
         # The mobile app saves this token immediately after creating the
@@ -2737,7 +2766,13 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         except Exception:
             pass
         try:
-            runtime = eng.computer.browser.displays.ensure(eng.computer.browser.display_key_for(bot_id, user), host_mod.public_url())
+            # VM desktops get a real X display; hosts without one (Windows
+            # desktop, plain Linux) fall back to the plain page browser so
+            # takeover still works in Page mode instead of erroring out.
+            try:
+                runtime = eng.computer.browser.displays.ensure(eng.computer.browser.display_key_for(bot_id, user), host_mod.public_url())
+            except Exception:
+                runtime = None
             scr = eng.computer.browser.screen(bot_id, owner=user)
             eng.computer.browser.call(scr.ensure_page, timeout=45)
             if previous_url and previous_url not in ("about:blank", ""):
@@ -2745,6 +2780,8 @@ def create_app(engine: Engine, token: str) -> FastAPI:
                 except Exception: pass
             if body.get("takeover", True) and not eng.computer.takeover_active(bot_id):
                 eng.computer.takeover_begin(bot_id, "You are in control of the Bot's computer")
+            if runtime is None:
+                return {"ok": True, "url": previous_url, "bot_id": bot_id, "visible": False, "mode": "page"}
             return {"ok": True, "url": runtime.viewer_url, "bot_id": bot_id, "visible": True,
                     "display": runtime.display, "cdp_port": runtime.cdp_port}
         except Exception as e:
@@ -3325,7 +3362,10 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         try:
             return eng.triggers.fire(token, payload, raw_body=raw, headers=dict(request.headers))
         except TriggerError as exc:
-            raise HTTPException(401, str(exc)) from exc
+            # Unknown/disabled webhook token is a bad URL (400); a known
+            # trigger with a bad/missing provider signature is 401.
+            code = 400 if str(exc).startswith("Unknown or disabled trigger") else 401
+            raise HTTPException(code, str(exc)) from exc
 
     @app.get("/api/connectors/health", dependencies=[api])
     def connectors_health(request: Request) -> dict:

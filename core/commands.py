@@ -136,7 +136,8 @@ def _stop(c: Ctx):
 
 @command("new", "Start a new thread with this Bot", "/new [title]", bot_only=True)
 def _new(c: Ctx):
-    t = c.eng.threads.create(c.bot["id"], c.args.strip()[:60] or "New thread")
+    t = c.eng.threads.create(c.bot["id"], c.args.strip()[:60] or "New thread",
+                             owner=str(c.thread.get("owner") or c.bot.get("owner") or ""))
     return {"text": f"Started a new thread: “{t['title']}”.", "switch_thread": t["id"]}
 
 
