@@ -65,7 +65,9 @@ def chrome_bookmarks(args, api):
     try:
         raw = json.loads((profile / "Bookmarks").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return "This Chrome profile has no bookmarks file."
+        others = [p for p in _profiles(api) if p != profile.name]
+        return ("This Chrome profile has no bookmarks file." +
+                (f" Profiles with bookmarks: {', '.join(others)} - set one in the plugin's Profile field." if others else ""))
     except ValueError:
         return "The bookmarks file could not be read (is Chrome syncing it right now? try again)."
     found = []
@@ -99,7 +101,11 @@ def chrome_history(args, api):
         return "This Chrome profile has no history file."
     tmp = Path(tempfile.mkdtemp(prefix="zt-chrome-")) / "History"
     try:
-        shutil.copyfile(src, tmp)
+        try:
+            shutil.copyfile(src, tmp)
+        except OSError as e:
+            return (f"Could not read Chrome history ({e}). Chrome locks its History file while running - "
+                    "close Chrome and ask again, or use the bot's own browser instead.")
         con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
         try:
             rows = con.execute("SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT ?", (limit * 4,)).fetchall()

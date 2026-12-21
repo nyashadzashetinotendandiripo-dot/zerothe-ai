@@ -397,40 +397,60 @@ class OpenAICompatProvider(Provider):
     def _convert(self, system: str, messages: list[dict]) -> list[dict]:
         msgs = prepare_messages(messages, self.vision)
         out: list[dict] = [{"role": "system", "content": system}]
+        # Gemini 3 rejects OpenAI-style history that contains functionCall
+        # parts without its proprietary thought_signature (e.g. after a
+        # failover from another provider mid-conversation). Flatten historical
+        # tool calls/results into text for Google endpoints: the model still
+        # has the full context and can call tools fresh, but never sees a
+        # signature-less functionCall in history.
+        google = "generativelanguage.googleapis.com" in str(self.profile.get("base_url") or "")
+        tool_names: dict[str, str] = {}
         for m in msgs:
             if m["role"] == "assistant":
                 text = "".join(b["text"] for b in m["content"] if b["type"] == "text")
                 calls = [{"id": b["id"], "type": "function",
                           "function": {"name": b["name"], "arguments": json.dumps(b["input"])}}
                          for b in m["content"] if b["type"] == "tool_use"]
+                for c in calls:
+                    tool_names[c["id"]] = c["function"]["name"]
+                if calls and google:
+                    notes = "\n".join(f"[Called tool {c['function']['name']}({c['function']['arguments']})]" for c in calls)
+                    merged = (text + "\n" + notes).strip()
+                    if merged:
+                        out.append({"role": "assistant", "content": merged})
+                    continue
                 msg: dict[str, Any] = {"role": "assistant", "content": text or None}
                 if calls:
                     msg["tool_calls"] = calls
                 if text or calls:
                     out.append(msg)
-            else:
-                parts: list[dict] = []
-                image_parts: list[dict] = []
-                for b in m["content"]:
-                    if b["type"] == "text":
-                        parts.append({"type": "text", "text": b["text"]})
-                    elif b["type"] == "image":
-                        parts.append({"type": "image_url", "image_url": {"url": f"data:{b['media_type']};base64,{b['data']}"}})
-                    elif b["type"] == "tool_result":
-                        txt = "\n".join(x["text"] for x in b["content"] if x["type"] == "text") or "(no output)"
-                        if b["is_error"]:
-                            txt = "ERROR: " + txt
-                        out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": txt})
-                        for x in b["content"]:
-                            if x["type"] == "image":
-                                image_parts.append({"type": "image_url", "image_url": {"url": f"data:{x['media_type']};base64,{x['data']}"}})
-                if image_parts:
-                    out.append({"role": "user", "content": [{"type": "text", "text": "(Image output from the previous tool call)"}] + image_parts})
-                if parts:
-                    if all(p["type"] == "text" for p in parts):
-                        out.append({"role": "user", "content": "\n".join(p["text"] for p in parts)})
-                    else:
-                        out.append({"role": "user", "content": parts})
+                continue
+            parts: list[dict] = []
+            image_parts: list[dict] = []
+            for b in m["content"]:
+                if b["type"] == "text":
+                    parts.append({"type": "text", "text": b["text"]})
+                elif b["type"] == "image":
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:{b['media_type']};base64,{b['data']}"}})
+                elif b["type"] == "tool_result":
+                    txt = "\n".join(x["text"] for x in b["content"] if x["type"] == "text") or "(no output)"
+                    if b["is_error"]:
+                        txt = "ERROR: " + txt
+                    if google:
+                        nm = tool_names.get(b["tool_use_id"], "")
+                        parts.append({"type": "text", "text": f"[Tool result{(' from ' + nm) if nm else ''}: {txt}]"})
+                        continue
+                    out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": txt})
+                    for x in b["content"]:
+                        if x["type"] == "image":
+                            image_parts.append({"type": "image_url", "image_url": {"url": f"data:{x['media_type']};base64,{x['data']}"}})
+            if image_parts:
+                out.append({"role": "user", "content": [{"type": "text", "text": "(Image output from the previous tool call)"}] + image_parts})
+            if parts:
+                if all(p["type"] == "text" for p in parts):
+                    out.append({"role": "user", "content": "\n".join(p["text"] for p in parts)})
+                else:
+                    out.append({"role": "user", "content": parts})
         return out
 
     def stream(self, system, messages, tools, on_text, should_stop, max_tokens=8192) -> LLMResult:

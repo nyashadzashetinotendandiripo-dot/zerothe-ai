@@ -77,12 +77,27 @@ def _raw_html(query: str, max_results: int) -> list[dict[str, Any]]:
 
 
 def _raw(query: str, max_results: int) -> list[dict[str, Any]]:
+    """ddgs first, then the dependency-free DuckDuckGo HTML endpoint.
+    The library frequently comes back empty (rate limits/captcha) without
+    raising, which used to surface as "No results" and sent Bots into a
+    retry loop; an empty result now falls back instead."""
+    out: list[dict[str, Any]] = []
     try:
         from ddgs import DDGS
     except ImportError:
-        return _raw_html(query, max_results)
-    with DDGS() as ddgs:
-        return list(ddgs.text(query, max_results=max_results))
+        DDGS = None  # type: ignore[assignment]
+    if DDGS is not None:
+        try:
+            with DDGS() as ddgs:
+                out = list(ddgs.text(query, max_results=max_results))
+        except Exception:  # noqa: BLE001 - many exception types (network, rate limit, captcha)
+            out = []
+    if not out:
+        try:
+            out = _raw_html(query, max_results)
+        except Exception:  # noqa: BLE001
+            out = out or []
+    return out
 
 
 def search_web(query: str, max_results: int = 8) -> list[dict[str, str]]:
