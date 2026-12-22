@@ -468,7 +468,8 @@ class AgentRun:
                 # sometimes replies in that same text form instead of emitting a
                 # real tool call, ending the turn mid-task. Convert it back into a
                 # real call and execute it rather than stopping.
-                _mimic = re.match(r"^\[Called tool\s+([\w.\-]+)\((.*)\)\]\s*$", text, re.S)
+                _mimic = re.match(r"^\[Called tool\s+([\w.\-]+)\((.*)\)\]\s*$", text, re.S) \
+                    or re.match(r"^\(Earlier tool call\s+([\w.\-]+)\s+with arguments\s+(.*?)\s+— already completed", text, re.S)
                 if _mimic and _mimic.group(1) in specs_all:
                     _args = _parse_mimic_args(_mimic.group(2))
                     if _args is not None:

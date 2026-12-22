@@ -416,14 +416,10 @@ class OpenAICompatProvider(Provider):
                 if calls and google:
                     # Keep the exact "[Called tool ...]" text OUT of history: some
                     # models imitate it as their next reply instead of emitting a
-                    # real tool call, which ends the turn mid-task. A completed-call
-                    # record reads clearly without inviting mimicry.
-                    notes = "\n".join(
-                        f"(Earlier tool call {c['function']['name']} with arguments "
-                        f"{c['function']['arguments']} — already completed; its result "
-                        f"follows in the next message. Continuing a task means emitting "
-                        f"a new tool call, never writing out a call like this as text.)"
-                        for c in calls)
+                    # real tool call, which ends the turn mid-task. A minimal
+                    # completed-call marker records what happened without inviting
+                    # mimicry or verbatim echo (its result follows as a tool result).
+                    notes = "\n".join(f"[completed tool call: {c['function']['name']}]" for c in calls)
                     merged = (text + "\n" + notes).strip()
                     if merged:
                         out.append({"role": "assistant", "content": merged})
