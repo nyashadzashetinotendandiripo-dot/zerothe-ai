@@ -2451,6 +2451,9 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         """One JPEG frame of an X11 desktop. Tries ffmpeg, then scrot, then import.
         Runs on the VM (Linux); returns raw JPEG bytes or raises RuntimeError."""
         q = max(2, min(q, 31))  # ffmpeg mjpeg qscale (2=best, 31=worst)
+        # For scrot/import the quality is inverted (0-100; higher = better). Map
+        # so the fallbacks produce a readable frame too.
+        img_q = max(60, 100 - 3 * q)
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg:
             cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
@@ -2466,7 +2469,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if scrot:
             tmp = Path(os.environ.get("TMPDIR") or "/tmp") / f"zbdesk-{os.getpid()}-{threading.get_ident()}.jpg"
             try:
-                r = subprocess.run([scrot, "-o", "-q", str(max(10, min(95, 100 - q * 2))), str(tmp)],
+                r = subprocess.run([scrot, "-o", "-q", str(img_q), str(tmp)],
                                    capture_output=True, timeout=12,
                                    env={**os.environ, "DISPLAY": str(display)})
                 if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:

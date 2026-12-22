@@ -488,7 +488,28 @@ class OpenAICompatProvider(Provider):
                                     res.text += d.content
                                     on_text(d.content)
                                 for tc in (getattr(d, "tool_calls", None) or []):
-                                    slot = acc.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                                    # Some OpenAI-compatible gateways stream parallel
+                                    # calls with a missing/repeated index, so keying
+                                    # only by index merges distinct calls into one
+                                    # (name and args concatenated -> invalid JSON).
+                                    # Key by call id when present; fall back to index,
+                                    # then to the most recent slot for id-less chunks.
+                                    idx = getattr(tc, "index", None)
+                                    slot, skey = None, None
+                                    if tc.id:
+                                        for k, v in acc.items():
+                                            if v["id"] == tc.id:
+                                                skey, slot = k, v
+                                                break
+                                    if slot is None and idx is not None and idx in acc \
+                                            and not (tc.id and acc[idx]["id"] and acc[idx]["id"] != tc.id):
+                                        skey, slot = idx, acc[idx]
+                                    if slot is None and idx is None and not tc.id and acc:
+                                        skey = max(acc)
+                                        slot = acc[skey]
+                                    if slot is None:
+                                        skey = idx if (idx is not None and idx not in acc) else (max(acc) + 1 if acc else 0)
+                                        slot = acc.setdefault(skey, {"id": "", "name": "", "args": ""})
                                     if tc.id:
                                         slot["id"] = tc.id
                                     if tc.function:

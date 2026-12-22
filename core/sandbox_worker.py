@@ -180,6 +180,17 @@ def main() -> int:
         out = dataclasses.asdict(out)
     if isinstance(out, dict):
         out.setdefault("is_error", False)
+        if "text" not in out:
+            # Plugin handlers commonly return a plain data dict (e.g.
+            # {"history": [...]}). Mirror the in-process _res() wrapping so
+            # the service gets text (JSON) plus the raw data instead of a
+            # "malformed result" rejection.
+            payload_out = {k: v for k, v in out.items() if k != "is_error"}
+            text = json.dumps(payload_out, ensure_ascii=False, default=str)
+            if len(text) > 20000:
+                text = text[:20000] + f"\n[... truncated {len(text) - 20000} chars ...]"
+            out = {"text": text, "data": json.dumps(payload_out, ensure_ascii=False, default=str)[:20000],
+                   "is_error": bool(out.get("is_error"))}
         print(json.dumps(out, default=str), flush=True)
         return 0
     print(json.dumps({"text": out if isinstance(out, str) else str(out)}), flush=True)

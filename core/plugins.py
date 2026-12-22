@@ -1477,8 +1477,11 @@ def python_run(ctx, a):
     script_path = full / "_zb_python_run.py"
     script_path.write_text(script, encoding="utf-8")
     try:
+        # Never a bare "python3": on Windows that is the Microsoft Store stub
+        # (exit 9009) in frozen installs. Use the shared stub-proof resolver.
+        cmd_prefix = sandbox.find_python_cmd() or ["python3"]
         proc = subprocess.run(
-            ["python3", "_zb_python_run.py"],
+            [*cmd_prefix, "_zb_python_run.py"],
             cwd=str(full),
             capture_output=True,
             text=True,

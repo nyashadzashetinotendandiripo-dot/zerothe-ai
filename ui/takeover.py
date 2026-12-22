@@ -71,7 +71,13 @@ class ScreenWidget(QWidget):
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Loading the Bot's screen…")
             return
         self._rect = self._geom()
-        scaled = self.pm.scaled(self._rect.width(), self._rect.height(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        if self._zoom > 1.05 or self._rect.width() < self.pm.width():
+            # Up-scaling or fit-to-window: keep text crisp with nearest-neighbour,
+            # otherwise SmoothTransformation blurs small text into an unreadable haze.
+            tm = Qt.TransformationMode.FastTransformation
+        else:
+            tm = Qt.TransformationMode.SmoothTransformation
+        scaled = self.pm.scaled(self._rect.width(), self._rect.height(), Qt.AspectRatioMode.KeepAspectRatio, tm)
         p.drawPixmap(self._rect.x(), self._rect.y(), scaled)
         if self.hasFocus():
             p.setPen(QColor(theme.palette()["accent"]))
@@ -325,10 +331,14 @@ class TakeoverView(QDialog):
             self.screen.set_pixmap(pm)
 
     def _on_stream_failed(self, e: str) -> None:
+        if os.name == "nt":
+            # No X11/ffmpeg desktop on Windows; fall back immediately instead
+            # of wasting time retrying a stream that will never connect.
+            self.info.setText("Live desktop isn't available on this computer — switched to Page view.")
+            self.mode_combo.setCurrentIndex(1)
+            return
         self._desktop_failures = getattr(self, "_desktop_failures", 0) + 1
         if self._desktop_failures >= 3 and self.mode == "desktop":
-            # No live desktop on this host (e.g. Windows local): fall back to
-            # the page stream instead of reconnecting forever.
             self.info.setText("Live desktop isn't available on this computer — switched to Page view.")
             self.mode_combo.setCurrentIndex(1)
             return
@@ -377,7 +387,7 @@ class TakeoverView(QDialog):
             self.fetching = False
             self.info.setText(e)
 
-        self.api.request("GET", f"/api/bots/{self.bot_id}/screen.jpg", ok, err, params={"q": 80}, raw=True, timeout=30)
+        self.api.request("GET", f"/api/bots/{self.bot_id}/screen.jpg", ok, err, params={"q": 90}, raw=True, timeout=30)
 
     def refresh_url(self) -> None:
         def ok(d: dict) -> None:

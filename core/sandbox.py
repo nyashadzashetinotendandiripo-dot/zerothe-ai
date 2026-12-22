@@ -77,24 +77,58 @@ def should_isolate(manifest: dict) -> bool:
     return manifest.get("id") not in ENGINE_PLUGINS
 
 
-def resolve_interpreter() -> str | None:
-    """A real Python interpreter for the worker, or None (frozen build without one)."""
+def _is_stub_python(path: str) -> bool:
+    """Windows App Execution Alias stubs (WindowsApps\\python.exe) exit 9009."""
+    return "windowsapps" in str(path).lower().replace("/", "\\")
+
+
+def find_python_cmd() -> list[str] | None:
+    """Command prefix for a real Python 3 interpreter, or None.
+
+    Order: running interpreter (source runs) -> `py -3` launcher (never a stub)
+    -> `python` on PATH (stub-skipped) -> standard install locations.
+    Builtin-tool subprocesses (python_run) and the plugin sandbox both use
+    this so a stub `python3`/`python` on PATH can never be picked.
+    """
+    import glob as _glob
     import shutil
 
-    if getattr(sys, "frozen", False):
-        for cand in ("python", "python3", "py"):
-            found = shutil.which(cand)
-            if found:
-                return found
-        return None
-    return sys.executable
+    if not getattr(sys, "frozen", False):
+        exe = sys.executable or ""
+        if exe and os.path.basename(exe).lower().startswith("python") and not _is_stub_python(exe):
+            return [exe]
+    if os.name == "nt":
+        py = shutil.which("py")
+        if py and not _is_stub_python(py):
+            return [py, "-3"]
+    cand = shutil.which("python3") or shutil.which("python")
+    if cand and not _is_stub_python(cand):
+        return [cand]
+    if os.name == "nt":
+        roots = [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Python"),
+                 r"C:\\Python312", r"C:\\Python311", r"C:\\Python313"]
+        found = []
+        for root in roots:
+            found += _glob.glob(os.path.join(root, "python.exe"))
+            found += _glob.glob(os.path.join(root, "Python*", "python.exe"))
+        found = [f for f in found if not _is_stub_python(f)]
+        if found:
+            return [sorted(found)[-1]]
+    # Last resort (POSIX mostly): whatever is on PATH, stub check included above.
+    return [cand] if cand else None
+
+
+def resolve_interpreter() -> str | None:
+    """A real Python interpreter for the worker, or None (frozen build without one)."""
+    cmd = find_python_cmd()
+    return cmd[0] if cmd else None
 
 
 def run_tool(*, plugin_dir: str, tool: str, args: dict, bot: dict, thread_id: str, turn_id: str,
              config: dict, net_layers: list, workspace: str, timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Run one plugin tool in a worker process. Returns a ToolResult-shaped dict."""
-    interp = resolve_interpreter()
-    if interp is None:
+    cmd_prefix = find_python_cmd()
+    if not cmd_prefix:
         return {"text": "Plugin sandbox unavailable on this install (no Python runtime found).", "is_error": True}
     payload = {"dir": plugin_dir, "tool": tool, "args": args,
                "ctx": {"bot": bot, "thread_id": thread_id, "turn_id": turn_id},
@@ -111,7 +145,7 @@ def run_tool(*, plugin_dir: str, tool: str, args: dict, bot: dict, thread_id: st
             worker_root = shipped
     env = scrub_env({"PYTHONPATH": str(worker_root)})
     try:
-        proc = subprocess.Popen([interp, "-m", "core.sandbox_worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        proc = subprocess.Popen([*cmd_prefix, "-m", "core.sandbox_worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=workspace, env=env, text=True, encoding="utf-8",
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError as e:
@@ -140,8 +174,15 @@ def run_tool(*, plugin_dir: str, tool: str, args: dict, bot: dict, thread_id: st
                 continue
         else:
             return {"text": f"Plugin tool '{tool}' returned unreadable output.", "is_error": True}
-    if not isinstance(data, dict) or "text" not in data:
+    if not isinstance(data, dict):
         return {"text": f"Plugin tool '{tool}' returned a malformed result.", "is_error": True}
+    if "text" not in data:
+        # A worker that passes a raw data dict through ({'history': [...]}):
+        # surface it as text instead of discarding a successful result.
+        body = {k: v for k, v in data.items() if k != "is_error"}
+        data = {"text": json.dumps(body, ensure_ascii=False, default=str)[:20000],
+                "data": json.dumps(body, ensure_ascii=False, default=str)[:20000],
+                "is_error": bool(data.get("is_error"))}
     data.setdefault("is_error", False)
     return data
 

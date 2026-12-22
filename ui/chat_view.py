@@ -383,10 +383,14 @@ class MessageList(QScrollArea):
         if not self._stick:
             return
         self._auto = True
-        self.verticalScrollBar().setValue(hi)
+        bar = self.verticalScrollBar()
+        bar.setValue(hi)
         self._auto = False
+        # Deferred passes catch the final layout recalculation so the
+        # view settles at the actual bottom rather than jumping.
         QTimer.singleShot(0, self._scroll_end)
-        QTimer.singleShot(60, self._scroll_end)
+        QTimer.singleShot(30, self._scroll_end)
+        QTimer.singleShot(120, self._scroll_end)
 
     def _on_value(self, val: int) -> None:
         if self._auto:
@@ -419,7 +423,8 @@ class MessageList(QScrollArea):
         self._stick = True
         self._scroll_end()
         QTimer.singleShot(30, self._scroll_end)
-        QTimer.singleShot(150, self._scroll_end)
+        QTimer.singleShot(80, self._scroll_end)
+        QTimer.singleShot(200, self._scroll_end)
 
 
 class CommandPopup(QListWidget):
