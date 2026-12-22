@@ -414,7 +414,16 @@ class OpenAICompatProvider(Provider):
                 for c in calls:
                     tool_names[c["id"]] = c["function"]["name"]
                 if calls and google:
-                    notes = "\n".join(f"[Called tool {c['function']['name']}({c['function']['arguments']})]" for c in calls)
+                    # Keep the exact "[Called tool ...]" text OUT of history: some
+                    # models imitate it as their next reply instead of emitting a
+                    # real tool call, which ends the turn mid-task. A completed-call
+                    # record reads clearly without inviting mimicry.
+                    notes = "\n".join(
+                        f"(Earlier tool call {c['function']['name']} with arguments "
+                        f"{c['function']['arguments']} — already completed; its result "
+                        f"follows in the next message. Continuing a task means emitting "
+                        f"a new tool call, never writing out a call like this as text.)"
+                        for c in calls)
                     merged = (text + "\n" + notes).strip()
                     if merged:
                         out.append({"role": "assistant", "content": merged})

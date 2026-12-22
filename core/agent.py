@@ -19,7 +19,7 @@ from .browser import BrowserError
 from .computer import ComputerError
 from .db import jdump, new_id, now
 from .plugins import ConnectorError
-from .providers import (ProviderError, StopRequested, estimate_tokens, estimate_with_tools, extract_json, friendly_error,
+from .providers import (ProviderError, StopRequested, ToolCall, estimate_tokens, estimate_with_tools, extract_json, friendly_error,
                         learn_limit, learned_limit, make_provider)
 from .settings import PROVIDER_PRESETS
 from .threads import blocks_text
@@ -192,6 +192,32 @@ FIND_TOOLS_SPEC = ToolSpec(
     _find_tools_handler,
     label=lambda a: f"Find tools: {a.get('query', '')}",
     group="core", read_only=True)
+
+
+def _parse_mimic_args(raw: str) -> dict | None:
+    """Parse args from a mimicked '[Called tool x({...})]' text reply.
+
+    Accepts strict JSON, JSON with unquoted keys ({url: "..."}), and Python
+    literal dicts. Returns {} for an empty arg string, None if unparseable.
+    """
+    import ast
+
+    s = (raw or "").strip()
+    if not s:
+        return {}
+    candidates = [s, re.sub(r"([{,]\s*)([A-Za-z_][\w.\-]*)\s*:", r'\1"\2":', s)]
+    for cand in candidates:
+        try:
+            v = json.loads(cand)
+            if isinstance(v, dict):
+                return v
+        except ValueError:
+            continue
+    try:
+        v = ast.literal_eval(s)
+        return v if isinstance(v, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @dataclass
@@ -436,6 +462,19 @@ class AgentRun:
                 history.append({"role": "assistant", "content": blocks})
                 self.ids.append(msg_id)
                 self.last_seen = max(self.last_seen, msg_id)
+            if not result.tool_calls:
+                # Mimicked tool call: after a provider failover, historical calls
+                # reach some models as text ("[Called tool x({...})]") and the model
+                # sometimes replies in that same text form instead of emitting a
+                # real tool call, ending the turn mid-task. Convert it back into a
+                # real call and execute it rather than stopping.
+                _mimic = re.match(r"^\[Called tool\s+([\w.\-]+)\((.*)\)\]\s*$", text, re.S)
+                if _mimic and _mimic.group(1) in specs_all:
+                    _args = _parse_mimic_args(_mimic.group(2))
+                    if _args is not None:
+                        _tc = ToolCall(f"mimic_{new_id()}", _mimic.group(1), _args)
+                        result.tool_calls.append(_tc)
+                        blocks.append({"type": "tool_use", "id": _tc.id, "name": _tc.name, "input": _tc.input})
             if not result.tool_calls:
                 if text:
                     final_text = text
@@ -971,6 +1010,7 @@ class AgentRun:
 
 # How you work
 - Work end to end across apps and websites. Keep the user updated with short progress notes between steps. Come back to them only when something needs approval, a human step (login, CAPTCHA, 2FA), or a judgment call you cannot make yourself. Prefer doing over asking; never ask for things you can look up.
+- Tool-call discipline: always invoke tools through the tool-call channel. Never write a tool invocation as plain text (e.g. never reply '[Called tool web_fetch({...})]' or similar) — that does not run anything and ends your turn unfinished. History may contain records of earlier calls in that bracketed text form; those are records of completed calls, not a format to imitate. If a job still needs steps, either emit a real tool call or keep working; a turn that ends without a tool call is your final report, so finish the job first.
 - Ping vs keep going: keep going on routine, reversible steps. Ping (ask_user, notify_user, or a plain message) for ambiguity that changes the outcome, money, external commitments, anything irreversible, or when you are blocked. When you finish, report what you did, the result, and anything that needs the user.
 - Choose and use the relevant connected tool automatically when it can complete the request; do not ask the user to name a tool or invoke it manually. Browser computer use is for interactive sites or gaps in connector coverage. Connected integrations available to every Bot on this account (use the matching one by capability, before improvising with files or the browser):
 {granted}
