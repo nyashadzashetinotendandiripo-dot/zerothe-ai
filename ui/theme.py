@@ -10,12 +10,13 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
 
-# Warm dark: cocoa ink (not cold blue-black).
+# Warm dark: aligned to the Figma "ZerotheBot redesign" dark frames
+# (measured: bg #0F1014, sidebar #14161D, card #191C25, warm approval #2D2515).
 DARK = {
-    "bg": "#191513", "panel": "#211D1B", "panel2": "#2A2624", "raised": "#34302D", "line": "#332E2B", "line2": "#413B37",
-    "text": "#F5F1ED", "muted": "#ADA49B", "faint": "#968E87", "accent": "#7c9cff", "accent_hi": "#98b2ff", "accent_text": "#0b0e16",
-    "accent_dim": "#2A2F45", "accent_soft": "#23263A", "ok": "#5FCF8F", "ok_bg": "#182A22", "warn": "#F0C06A", "warn_bg": "#2E2616",
-    "bad": "#F07D7D", "bad_bg": "#2E1C1C", "user": "#2A2B3A", "code": "#141211", "hover": "#2A2624", "select": "#25283A",
+    "bg": "#0F1014", "panel": "#191C25", "panel2": "#232736", "raised": "#2A2F42", "line": "#262B3A", "line2": "#32384C",
+    "text": "#F5F6FA", "muted": "#9AA0B5", "faint": "#8A91AB", "accent": "#7c9cff", "accent_hi": "#98b2ff", "accent_text": "#0b0e16",
+    "accent_dim": "#2A2F45", "accent_soft": "#23263A", "ok": "#5FCF8F", "ok_bg": "#182A22", "warn": "#FFC36B", "warn_bg": "#2D2515",
+    "bad": "#F07D7D", "bad_bg": "#2E1C1C", "user": "#2B3468", "code": "#0F1014", "hover": "#1E2231", "select": "#23263A",
 }
 # Warm light: paper/linen canvas, clean white surfaces, warm ink.
 LIGHT = {
@@ -215,7 +216,8 @@ def qss() -> str:
     bv, bh = dp(8), dp(15) if dp(15) > 10 else 10
     iv = dp(8)
     arrow_rule = f"QComboBox::down-arrow {{ image: url({arrow}); width: 12px; height: 12px; }}" if arrow else ""
-    side_bg = _mix(c["bg"], c["panel"], 0.55)
+    # Figma dark frames: sidebar is its own surface (#14161D), not a bg/panel mix.
+    side_bg = "#14161D" if _name == "dark" else _mix(c["bg"], c["panel"], 0.55)
     return f"""
 * {{ font-family: {FONT}; font-size: {fs}px; color: {c['text']}; outline: none; }}
 QWidget {{ background: transparent; }}

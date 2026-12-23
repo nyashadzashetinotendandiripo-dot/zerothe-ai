@@ -632,7 +632,7 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         side = QFrame()
         side.setObjectName("sidebar")
-        side.setFixedWidth(286)
+        side.setFixedWidth(248)  # Figma Desktop v2 sidebar frame width
         v = QVBoxLayout(side)
         v.setContentsMargins(16, 18, 16, 14)
         v.setSpacing(12)
