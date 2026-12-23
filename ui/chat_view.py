@@ -1081,12 +1081,46 @@ class ChatPage(QWidget):
             cl.addWidget(md)
             self._plain(card)
         elif t == "notice":
-            lb = QLabel(it["text"])
-            lb.setWordWrap(True)
-            lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            col, bg = {"error": (p["bad"], p["bad_bg"]), "warn": (p["warn"], p["warn_bg"])}.get(it.get("level"), (p["muted"], p["panel2"]))
-            lb.setStyleSheet(f"color: {col}; background: {bg}; border-radius: 10px; padding: 8px 14px; font-size: {theme.base_size() - 1}px;")
-            self._plain(lb)
+            raw = str(it.get("text") or "")
+            if it.get("level") == "error" and ("503" in raw or "Provider outage" in raw):
+                # Provider outage (e.g. NVIDIA safety screening 503): calm card
+                # with a Retry, matching the Figma "Provider error" dialog design.
+                card = QFrame()
+                card.setStyleSheet(f"QFrame {{ background: {p['warn_bg']}; border: 1px solid {p['warn']}; border-left: 3px solid {p['warn']}; border-radius: 12px; }}")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(14, 10, 14, 12)
+                cl.setSpacing(6)
+                head = QLabel("Provider outage — this reply stopped here")
+                head.setStyleSheet(f"color: {p['warn']}; font-size: {theme.base_size()}px; font-weight: 600;")
+                cl.addWidget(head)
+                body = QLabel(raw[:400])
+                body.setWordWrap(True)
+                body.setStyleSheet(f"color: {p['muted']}; font-size: {theme.base_size() - 1}px;")
+                cl.addWidget(body)
+                hint = QLabel("Try again in a few minutes. No fallback is set, so nothing switched automatically — add one in Settings → Models if you want that.")
+                hint.setWordWrap(True)
+                hint.setStyleSheet(f"color: {p['faint']}; font-size: {theme.base_size() - 2}px;")
+                cl.addWidget(hint)
+                row = QHBoxLayout()
+                row.setContentsMargins(0, 2, 0, 0)
+                def drop() -> None:
+                    card.hide(); card.setParent(None); card.deleteLater()
+                def retry() -> None:
+                    drop()
+                    if self.last_user_text:
+                        self._post_message(self.last_user_text, [])
+                row.addWidget(button("Send again", primary=True, on=retry))
+                row.addWidget(button("Dismiss", flat=True, on=drop))
+                row.addStretch(1)
+                cl.addLayout(row)
+                self._plain(card)
+            else:
+                lb = QLabel(it["text"])
+                lb.setWordWrap(True)
+                lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                col, bg = {"error": (p["bad"], p["bad_bg"]), "warn": (p["warn"], p["warn_bg"])}.get(it.get("level"), (p["muted"], p["panel2"]))
+                lb.setStyleSheet(f"color: {col}; background: {bg}; border-radius: 10px; padding: 8px 14px; font-size: {theme.base_size() - 1}px;")
+                self._plain(lb)
         elif t == "system_note":
             lb = QLabel("↻  " + it["text"][:240])
             lb.setWordWrap(True)
