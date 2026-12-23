@@ -13,7 +13,7 @@ from .api import Api, load_ui_config, save_ui_config
 from .pages_inbox import fmt_time
 from .pages_usage_log import fmt_tokens
 from .store import Store
-from .widgets import Avatar, button, card, clear_layout, label, repolish
+from .widgets import ApprovalCard, Avatar, button, card, clear_layout, label, repolish
 
 STATE_TEXT = {"idle": "Idle", "work": "Working", "wait": "Needs you", "takeover": "You're driving"}
 
@@ -114,6 +114,7 @@ class HomePage(QWidget):
     openThread = Signal(str, str)
     openPage = Signal(str)
     newBot = Signal()
+    openBrowser = Signal(str)
 
     def __init__(self, api: Api, store: Store):
         super().__init__()
@@ -157,6 +158,11 @@ class HomePage(QWidget):
         head.addWidget(button("New Bot", primary=True, icon="plus", on=self.newBot.emit), 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
+        self.need_ids: list[str] = []
+        self.need_box = QVBoxLayout()
+        self.need_box.setSpacing(10)
+        v.addLayout(self.need_box)
+
         tiles = QHBoxLayout()
         tiles.setSpacing(14)
         self.t_need, self.t_work, self.t_tokens = Tile("Needs you"), Tile("Working now"), Tile("Tokens this week")
@@ -191,12 +197,6 @@ class HomePage(QWidget):
         cols.addLayout(left, 3)
         right = QVBoxLayout()
         right.setSpacing(10)
-        self.need_head = label("NEEDS YOU", eyebrow=True)
-        right.addWidget(self.need_head)
-        self.need_box = QVBoxLayout()
-        self.need_box.setSpacing(8)
-        right.addLayout(self.need_box)
-        right.addSpacing(8)
         right.addWidget(label("RECENT ACTIVITY", eyebrow=True))
         self.feed_card = card()
         self.feed = QVBoxLayout(self.feed_card)
@@ -255,6 +255,10 @@ class HomePage(QWidget):
         self.api.get("/api/usage", usage)
         self.api.get("/api/actions", feed, params={"limit": 8})
         self.render()
+
+    def _decide(self, aid: str, body: dict) -> None:
+        self.api.post(f"/api/approvals/{aid}/decide", body,
+                      lambda _: (self.store.refresh_approvals(), self.store.refresh_bots()))
 
     def open_release(self) -> None:
         if self.update_info.get("url"):
@@ -326,22 +330,18 @@ class HomePage(QWidget):
             c.mouseReleaseEvent = lambda e, bid=b["id"]: self.openBot.emit(bid)  # type: ignore[assignment]
             self.team.addWidget(c, i // 2, i % 2)
 
-        clear_layout(self.need_box)
-        self.need_head.setVisible(bool(s.approvals))
-        for a in s.approvals[:4]:
-            c = card("approval")
-            h = QHBoxLayout(c)
-            h.setContentsMargins(14, 10, 12, 10)
-            h.setSpacing(10)
-            col = QVBoxLayout()
-            col.setSpacing(1)
-            col.addWidget(label(a.get("summary", "")[:110], wrap=True))
-            col.addWidget(label(f"{s.bot_name(a['bot_id'])}  ·  {a.get('category', '')}", faint=True))
-            h.addLayout(col, 1)
-            h.addWidget(button("Review", on=lambda a=a: self.openThread.emit(a.get("thread_id", ""), a["bot_id"])), 0, Qt.AlignmentFlag.AlignVCenter)
-            self.need_box.addWidget(c)
-        if len(s.approvals) > 4:
-            self.need_box.addWidget(button(f"See all {len(s.approvals)}", flat=True, on=lambda: self.openPage.emit("inbox")))
+        # Rebuild only when the set changes, so a half-typed answer survives the refresh timer.
+        ids = [a["id"] for a in s.approvals]
+        if ids != self.need_ids:
+            self.need_ids = ids
+            clear_layout(self.need_box)
+            for a in s.approvals[:3]:
+                c = ApprovalCard(a, s.bot_name(a["bot_id"]))
+                c.decided.connect(self._decide)
+                c.openBrowser.connect(self.openBrowser.emit)
+                self.need_box.addWidget(c)
+            if len(s.approvals) > 3:
+                self.need_box.addWidget(button(f"See all {len(s.approvals)}", flat=True, on=lambda: self.openPage.emit("inbox")))
         self.render_feed()
 
     def render_feed(self) -> None:

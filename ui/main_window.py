@@ -551,6 +551,7 @@ class MainWindow(QMainWindow):
         home.openBot.connect(self.show_bot)
         home.openThread.connect(self.open_thread)
         home.openPage.connect(self.show_page)
+        home.openBrowser.connect(self.pages["inbox"].openBrowser.emit)
         home.newBot.connect(self.new_bot)
         self.pages["marketplace"].openBot.connect(self.show_bot)  # type: ignore[attr-defined]
         self.pages["inbox"].openBrowser.connect(self.open_takeover)  # type: ignore[attr-defined]

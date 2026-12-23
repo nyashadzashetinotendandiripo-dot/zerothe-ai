@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Callable
 
@@ -480,7 +481,17 @@ class ApprovalCard(QFrame):
             lay.addWidget(box)
         meta = [f"{k}: {d[k]}" for k in ("to", "cc", "subject", "channel", "target", "path", "form_action", "page", "domain", "cron", "resource") if d.get(k)]
         if meta:
-            lay.addWidget(label("   ·   ".join(str(m)[:90] for m in meta), faint=True))
+            # Workspace files are already named in the summary; keep the long full path as a tooltip.
+            full = str(d.get("path") or "")
+            short = re.split(r"[\\/]workspace[\\/]", full)[-1]
+            tidy = full != short and short.replace("\\", "/") in a["summary"].replace("\\", "/")
+            if tidy:
+                meta = [m for m in meta if not m.startswith("path: ")]
+            line = label("   ·   ".join(str(m)[:90] for m in meta), faint=True)
+            if tidy:
+                self.setToolTip(full)
+            lay.addWidget(line)
+            line.setVisible(bool(meta))
         if d.get("auto_review"):
             lay.addWidget(label(d["auto_review"], faint=True))
         row = QHBoxLayout()
