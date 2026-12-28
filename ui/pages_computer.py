@@ -258,6 +258,7 @@ class ComputerPage(QWidget):
         brow = QHBoxLayout()
         brow.addWidget(button("Restart browser", on=self.restart_browser))
         brow.addWidget(button("Reset computer", danger=True, on=self.reset_computer))
+        brow.addWidget(button("Restart", on=self.restart_browser))
         brow.addStretch(1)
         v.addLayout(brow)
         self.tabs = QTabWidget()

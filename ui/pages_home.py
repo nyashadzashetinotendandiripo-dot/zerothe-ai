@@ -153,7 +153,7 @@ class HomePage(QWidget):
         bl.addLayout(btop)
         self.banner.hide()
         self.update_info: dict = {}
-        v.addWidget(self.banner)
+        # (added to the page below the greeting later)
 
         head = QHBoxLayout()
         col = QVBoxLayout()
@@ -167,7 +167,8 @@ class HomePage(QWidget):
         v.addLayout(head)
 
         # Figma order: greeting first, then the top pending approval banner,
-        # then the team. Tiles/stats live in the bottom-right card (below).
+        # then the team. The update banner sits under the greeting too.
+        v.addWidget(self.banner)
         self.top_need = QVBoxLayout()
         self.top_need.setSpacing(8)
         v.addLayout(self.top_need)
@@ -181,8 +182,9 @@ class HomePage(QWidget):
         self.token_bar = self.t_tokens.add_bar()
         for t in (self.t_need, self.t_work, self.t_tokens):
             tiles.addWidget(t, 1)
-        # Tiles are kept but folded into the stats card below (Figma: one
-        # Today card, not a separate tile row). Hidden until stats card exists.
+            t.hide()
+        # Hidden tiles: values still feed the Today stats card (Figma has one
+        # stats card, no separate tile row). t_tokens keeps the token bar.
         self._tiles_row = tiles
         self._stashed_tiles = True
 
@@ -190,6 +192,7 @@ class HomePage(QWidget):
         cols.setSpacing(24)
         left = QVBoxLayout()
         left.setSpacing(10)
+        left.setStretch(0, 0)
         left.addWidget(label("Your team", h2=True, wrap=False))
         self.team = QGridLayout()
         self.team.setSpacing(12)
@@ -227,14 +230,14 @@ class HomePage(QWidget):
         sv.addLayout(self.token_bar_row)
         right.addWidget(self.stats_card)
         right.addSpacing(8)
-        left.addWidget(label("TODAY SO FAR", eyebrow=True))
+        right.addWidget(label("TODAY SO FAR", eyebrow=True))
         self.digest_card = card()
         dl = QHBoxLayout(self.digest_card)
         dl.setContentsMargins(18, 14, 14, 14)
         self.digest_text = label("Loading…", muted=True)
         dl.addWidget(self.digest_text, 1)
         dl.addWidget(button("Full digest", on=lambda: DigestDialog(self.api, self).exec()), 0, Qt.AlignmentFlag.AlignVCenter)
-        left.addWidget(self.digest_card)
+        right.addWidget(self.digest_card)
         self.need_head = label("NEEDS YOU", eyebrow=True)
         self.need_box = QVBoxLayout()
         self.need_box.setSpacing(8)
@@ -357,43 +360,44 @@ class HomePage(QWidget):
             kind, text = s.state_of(b["id"])
             c = card("hover")
             c.setCursor(Qt.CursorShape.PointingHandCursor)
-            h = QHBoxLayout(c)
-            h.setContentsMargins(14, theme.dp(12), 14, theme.dp(12))
-            h.setSpacing(12)
-            h.addWidget(Avatar(b.get("emoji") or "🤖", 40), 0, Qt.AlignmentFlag.AlignTop)
-            col = QVBoxLayout()
-            col.setSpacing(1)
+            # Figma card: name, muted job, status, Message button (vertical stack).
+            v = QVBoxLayout(c)
+            v.setContentsMargins(20, theme.dp(16), 20, theme.dp(16))
+            v.setSpacing(6)
             name = QLabel(b["name"] + ("  ⏸" if b.get("paused") else ""))
             name.setStyleSheet("font-weight: 600;")
+            name.setWordWrap(True)
+            text_job = b.get("job", "")
+            job = label(text_job if len(text_job) <= 72 else text_job[:69].rstrip() + "…", muted=True)
             st = QLabel(("● " if kind != "idle" else "") + STATE_TEXT[kind] + (f" · {text}" if kind == "work" and text and text != "working" else ""))
             colour = {"idle": p["faint"], "work": p["accent"], "wait": p["warn"], "takeover": p["warn"]}[kind]
-            st.setStyleSheet(f"color: {colour}; font-size: {theme.base_size() - 1}px;")
-            text_job = b.get("job", "")
-            job = label(text_job if len(text_job) <= 64 else text_job[:61].rstrip() + "…", muted=True)
-            job.setMinimumHeight(job.fontMetrics().lineSpacing() * 2 + 4)   # same height for every card; two lines never clip
-            for w in (name, st):
+            st.setStyleSheet(f"color: {colour}; font-size: {theme.base_size() - 1}px; font-weight: 600;")
+            st.setWordWrap(True)
+            for w in (name, job, st):
                 w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-                col.addWidget(w)
+            v.addWidget(name)
+            v.addWidget(job)
+            v.addWidget(st)
             cap = int(b.get("daily_token_limit") or 0)
             if cap:
                 used = self.today.get(b["id"], 0)
                 bl = QLabel(f"Today {fmt_tokens(used)} of {fmt_tokens(cap)}" + ("  ·  budget used up" if used >= cap else ""))
                 bl.setStyleSheet(f"color: {p['warn'] if used >= cap else p['faint']}; font-size: {theme.base_size() - 1}px;")
                 bl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-                col.addWidget(bl)
-            job.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            col.addWidget(job)
-            h.addLayout(col, 1)
+                v.addWidget(bl)
             pend = len(s.pending_for_bot(b["id"]))
+            brow = QHBoxLayout()
+            brow.setContentsMargins(0, 0, 0, 0)
+            brow.addWidget(button("Message", primary=True, on=lambda bid=b["id"]: self.openBot.emit(bid)))
             if pend:
                 badge = QLabel(str(pend))
                 badge.setProperty("badge", True)
                 badge.setFixedHeight(18)
                 badge.setMinimumWidth(18)
                 badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                h.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
-            # Message button (Figma bot cards carry a primary Message action)
-            h.addWidget(button("Message", primary=True, on=lambda bid=b["id"]: self.openBot.emit(bid)), 0, Qt.AlignmentFlag.AlignVCenter)
+                brow.addWidget(badge)
+            brow.addStretch(1)
+            v.addLayout(brow)
             c.mouseReleaseEvent = lambda e, bid=b["id"]: self.openBot.emit(bid)  # type: ignore[assignment]
             self.team.addWidget(c, i // 3, i % 3)
 
