@@ -2423,7 +2423,7 @@ def create_app(engine: Engine, token: str) -> FastAPI:
         if not eng.bots.get(bot_id, owner=user):
             raise HTTPException(404, "No such Bot.")
         scr = eng.computer.browser.screen(bot_id)
-        data, _ = eng.computer.browser.call(scr.screenshot, False, max(20, min(q, 90)), False, timeout=30)
+        data, _ = eng.computer.browser.call(scr.screenshot, False, max(20, min(q, 95)), False, timeout=30)
         url = scr.page.url if scr.page is not None and not scr.page.is_closed() else ""
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Page-Url": base64.b64encode(url.encode()).decode()})
 

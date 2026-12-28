@@ -65,18 +65,19 @@ class ScreenWidget(QWidget):
 
     def paintEvent(self, e) -> None:
         p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p.fillRect(self.rect(), QColor("#000"))
         if self.pm.isNull():
             p.setPen(QColor("#8b93a7"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Loading the Bot's screen…")
             return
         self._rect = self._geom()
-        if self._zoom > 1.05 or self._rect.width() < self.pm.width():
-            # Up-scaling or fit-to-window: keep text crisp with nearest-neighbour,
-            # otherwise SmoothTransformation blurs small text into an unreadable haze.
-            tm = Qt.TransformationMode.FastTransformation
-        else:
-            tm = Qt.TransformationMode.SmoothTransformation
+        # Downscale smoothly (keeps small text legible); upscale nearest for
+        # zoom so pixels don't smear. FastTransformation on downscale makes
+        # text alias away instead of staying readable.
+        down = self._rect.width() < self.pm.width()
+        tm = Qt.TransformationMode.FastTransformation if (self._zoom > 1.05 and not down) \
+            else Qt.TransformationMode.SmoothTransformation
         scaled = self.pm.scaled(self._rect.width(), self._rect.height(), Qt.AspectRatioMode.KeepAspectRatio, tm)
         p.drawPixmap(self._rect.x(), self._rect.y(), scaled)
         if self.hasFocus():
@@ -387,7 +388,7 @@ class TakeoverView(QDialog):
             self.fetching = False
             self.info.setText(e)
 
-        self.api.request("GET", f"/api/bots/{self.bot_id}/screen.jpg", ok, err, params={"q": 90}, raw=True, timeout=30)
+        self.api.request("GET", f"/api/bots/{self.bot_id}/screen.jpg", ok, err, params={"q": 95}, raw=True, timeout=30)
 
     def refresh_url(self) -> None:
         def ok(d: dict) -> None:
