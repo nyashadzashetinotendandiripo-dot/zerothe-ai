@@ -238,7 +238,16 @@ class ComputerPage(QWidget):
     def __init__(self, api: Api, store: Store):
         super().__init__()
         self.api, self.store = api, store
-        v = page_layout(self, PageHeader("Shared computer", ""))
+        v = page_layout(self, PageHeader("Shared computer", "One browser, workspace and terminal for all Bots"))
+        # Figma header actions: Take over / Follow along / Restart (per first bot).
+        hrow = QHBoxLayout()
+        hrow.addStretch(1)
+        self.btn_take = button("Take over", primary=True, on=self._take_first)
+        self.btn_follow = button("Follow along", on=self._follow_first)
+        hrow.addWidget(self.btn_take)
+        hrow.addWidget(self.btn_follow)
+        hrow.addWidget(button("Restart", on=self.restart_browser))
+        v.addLayout(hrow)
         self.banner = label("One persistent computer belongs to your account, not to any single Bot. Every Bot sees the same files, browser sessions and app logins. "
                             "Treat everything here as available to every Bot, and never leave secrets in files.", muted=True)
         v.addWidget(self.banner)
@@ -256,13 +265,33 @@ class ComputerPage(QWidget):
 
         sc = QScrollArea()
         sc.setWidgetResizable(True)
+        # Figma: Screens area with a Workspace side panel.
+        screens_wrap = QWidget()
+        sw = QHBoxLayout(screens_wrap)
+        sw.setContentsMargins(0, 0, 0, 0)
+        sw.setSpacing(14)
         self.grid_w = QWidget()
         self.grid = QGridLayout(self.grid_w)
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.grid.setSpacing(14)
         sc.setWidget(self.grid_w)
+        self.screens_label = label("", muted=True)
+        sw.addWidget(sc, 1)
+        ws = card()
+        wsv = QVBoxLayout(ws)
+        wsv.setContentsMargins(16, 14, 16, 14)
+        wsv.setSpacing(8)
+        wsv.addWidget(label("Workspace", h2=True, wrap=False))
+        self.ws_list = QListWidget()
+        self.ws_list.setMaximumWidth(300)
+        wsv.addWidget(self.ws_list, 1)
+        wrow = QHBoxLayout()
+        wrow.addWidget(button("New file", on=lambda: self.files.new_file()))
+        wrow.addWidget(button("Upload", on=lambda: self.files.upload()))
+        wsv.addLayout(wrow)
+        sw.addWidget(ws)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.tabs.addTab(sc, "Screens")
+        self.tabs.addTab(screens_wrap, "Screens")
         self.files = FilesTab(api)
         self.tabs.addTab(self.files, "Files")
         self.term = TerminalTab(api)
@@ -276,6 +305,32 @@ class ComputerPage(QWidget):
     def restart_browser(self) -> None:
         self.api.post("/api/computer/restart", {}, lambda _d: self.poll(), lambda e: QMessageBox.warning(self, "Restart browser", e))
 
+    def _first_bot(self):
+        return self.store.bots[0] if self.store.bots else None
+
+    def _take_first(self) -> None:
+        b = self._first_bot()
+        if b:
+            self.takeOver.emit(b["id"], False)
+
+    def _follow_first(self) -> None:
+        b = self._first_bot()
+        if b:
+            self.takeOver.emit(b["id"], True)
+
+    def _load_workspace_panel(self) -> None:
+        def ok(d: dict) -> None:
+            try:
+                self.ws_list.clear()
+                for it in d.get("items", [])[:40]:
+                    self.ws_list.addItem(("📁  " if it.get("dir") else "📄  ") + str(it.get("name", "")))
+            except Exception:
+                pass
+        try:
+            self.api.get("/api/computer/files", ok, lambda _e: None, params={"path": "."})
+        except Exception:
+            pass
+
     def reset_computer(self) -> None:
         if QMessageBox.question(self, "Reset computer", "Close every browser screen, restart the browser and clear terminal history/takeovers? Logins in the browser profile are kept.") == QMessageBox.StandardButton.Yes:
             self.api.post("/api/computer/reset", {}, lambda _d: self.poll(), lambda e: QMessageBox.warning(self, "Reset computer", e))
@@ -287,6 +342,7 @@ class ComputerPage(QWidget):
     def showEvent(self, e) -> None:
         super().showEvent(e)
         self.build()
+        self._load_workspace_panel()
         self.poll()
         self.timer.start(3000)
 

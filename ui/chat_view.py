@@ -326,9 +326,11 @@ class ToolGroup(QFrame):
         n = len(self.order)
         running = [c for c in self.order if self.status.get(c) == "running"]
         bad = [c for c in self.order if self.status.get(c) in ("error", "denied", "blocked")]
+        done_n = n - len(running) - len(bad)
         if running:
             cid, st, color = running[-1], "running", p["accent"]
-            text = self.labels.get(cid, "Working") + "…"
+            # Figma header: "Progress 2 of 3" while work continues.
+            text = f"Progress {done_n} of {n} — " + self.labels.get(cid, "Working") + "…"
         else:
             cid = self.order[-1] if self.order else ""
             st = "error" if bad and self.status.get(cid) in ("error", "denied", "blocked") else "ok"
@@ -337,7 +339,7 @@ class ToolGroup(QFrame):
         self.dot.setPixmap(icons.pixmap("play" if st == "running" else ("x" if st == "error" else "check"), p["accent"] if st == "running" else (p["bad"] if st == "error" else p["ok"]), 12, 2.2))
         self.summary.setText(text)
         self.summary.setStyleSheet(f"color: {color if running or st == 'error' else p['muted']}; font-size: {theme.base_size() - 1}px;")
-        self.count.setText(f"{n}" if n > 1 else "")
+        self.count.setText(f"{done_n}/{n}" if running and n > 1 else (f"{n}" if n > 1 else ""))
         self.chev.setPixmap(icons.pixmap("chevron-down" if self.expanded else "chevron-right", p["faint"], 14))
 
 

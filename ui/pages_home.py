@@ -133,15 +133,24 @@ class HomePage(QWidget):
         v.setSpacing(theme.dp(20))
 
         self.banner = QFrame()
-        self.banner.setProperty("card", "question")
-        bl = QHBoxLayout(self.banner)
+        self.banner.setProperty("card", "approval")
+        bl = QVBoxLayout(self.banner)
         bl.setContentsMargins(18, 12, 12, 12)
-        bl.setSpacing(12)
-        self.banner_text = label("", wrap=False)
-        bl.addWidget(self.banner_text, 1)
+        bl.setSpacing(8)
+        btop = QHBoxLayout()
+        btop.setSpacing(12)
+        bcol = QVBoxLayout()
+        bcol.setSpacing(2)
+        self.banner_title = label("", wrap=False)
+        self.banner_title.setStyleSheet("font-weight: 600;")
+        self.banner_text = label("", muted=True, wrap=False)
+        bcol.addWidget(self.banner_title)
+        bcol.addWidget(self.banner_text)
+        btop.addLayout(bcol, 1)
         self.banner_open = button("View release", on=self.open_release)
-        bl.addWidget(self.banner_open)
-        bl.addWidget(button("Dismiss", flat=True, on=self.dismiss_update))
+        btop.addWidget(self.banner_open, 0, Qt.AlignmentFlag.AlignVCenter)
+        btop.addWidget(button("Dismiss", flat=True, on=self.dismiss_update), 0, Qt.AlignmentFlag.AlignVCenter)
+        bl.addLayout(btop)
         self.banner.hide()
         self.update_info: dict = {}
         v.addWidget(self.banner)
@@ -157,6 +166,12 @@ class HomePage(QWidget):
         head.addWidget(button("New Bot", primary=True, icon="plus", on=self.newBot.emit), 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
+        # Figma order: greeting first, then the top pending approval banner,
+        # then the team. Tiles/stats live in the bottom-right card (below).
+        self.top_need = QVBoxLayout()
+        self.top_need.setSpacing(8)
+        v.addLayout(self.top_need)
+
         tiles = QHBoxLayout()
         tiles.setSpacing(14)
         self.t_need, self.t_work, self.t_tokens = Tile("Needs you"), Tile("Working now"), Tile("Tokens this week")
@@ -166,19 +181,52 @@ class HomePage(QWidget):
         self.token_bar = self.t_tokens.add_bar()
         for t in (self.t_need, self.t_work, self.t_tokens):
             tiles.addWidget(t, 1)
-        v.addLayout(tiles)
+        # Tiles are kept but folded into the stats card below (Figma: one
+        # Today card, not a separate tile row). Hidden until stats card exists.
+        self._tiles_row = tiles
+        self._stashed_tiles = True
 
         cols = QHBoxLayout()
         cols.setSpacing(24)
         left = QVBoxLayout()
         left.setSpacing(10)
-        left.addWidget(label("YOUR TEAM", eyebrow=True))
+        left.addWidget(label("Your team", h2=True, wrap=False))
         self.team = QGridLayout()
         self.team.setSpacing(12)
         self.team.setColumnStretch(0, 1)
         self.team.setColumnStretch(1, 1)
+        self.team.setColumnStretch(2, 1)
         left.addLayout(self.team)
         left.addSpacing(8)
+        left.addWidget(label("Recent activity", h2=True, wrap=False))
+        self.feed_card = card()
+        self.feed = QVBoxLayout(self.feed_card)
+        self.feed.setContentsMargins(14, 8, 14, 8)
+        self.feed.setSpacing(0)
+        left.addWidget(self.feed_card)
+        left.addStretch(1)
+        cols.addLayout(left, 3)
+        right = QVBoxLayout()
+        right.setSpacing(10)
+        right.addWidget(label("Today", h2=True, wrap=False))
+        self.stats_card = card()
+        sv = QVBoxLayout(self.stats_card)
+        sv.setContentsMargins(18, 14, 18, 14)
+        sv.setSpacing(8)
+        self.stat_tasks = label("Tasks  —", wrap=False)
+        self.stat_files = label("Files written  —", wrap=False)
+        self.stat_tokens = label("Tokens this week  —", wrap=False)
+        self.stat_digest = button("Full digest", flat=True, on=lambda: DigestDialog(self.api, self).exec())
+        for w in (self.stat_tasks, self.stat_files, self.stat_tokens):
+            sv.addWidget(w)
+        sv.addWidget(self.stat_digest, 0, Qt.AlignmentFlag.AlignLeft)
+        self.token_bar_row = QHBoxLayout()
+        self.token_bar_label = label("", faint=True)
+        self.token_bar_row.addWidget(self.token_bar)
+        self.token_bar_row.addWidget(self.token_bar_label, 1)
+        sv.addLayout(self.token_bar_row)
+        right.addWidget(self.stats_card)
+        right.addSpacing(8)
         left.addWidget(label("TODAY SO FAR", eyebrow=True))
         self.digest_card = card()
         dl = QHBoxLayout(self.digest_card)
@@ -187,22 +235,11 @@ class HomePage(QWidget):
         dl.addWidget(self.digest_text, 1)
         dl.addWidget(button("Full digest", on=lambda: DigestDialog(self.api, self).exec()), 0, Qt.AlignmentFlag.AlignVCenter)
         left.addWidget(self.digest_card)
-        left.addStretch(1)
-        cols.addLayout(left, 3)
-        right = QVBoxLayout()
-        right.setSpacing(10)
         self.need_head = label("NEEDS YOU", eyebrow=True)
-        right.addWidget(self.need_head)
         self.need_box = QVBoxLayout()
         self.need_box.setSpacing(8)
+        right.addWidget(self.need_head)
         right.addLayout(self.need_box)
-        right.addSpacing(8)
-        right.addWidget(label("RECENT ACTIVITY", eyebrow=True))
-        self.feed_card = card()
-        self.feed = QVBoxLayout(self.feed_card)
-        self.feed.setContentsMargins(14, 8, 14, 8)
-        self.feed.setSpacing(0)
-        right.addWidget(self.feed_card)
         right.addStretch(1)
         cols.addLayout(right, 2)
         v.addLayout(cols, 1)
@@ -250,6 +287,8 @@ class HomePage(QWidget):
             self.banner.setVisible(show)
             if show:
                 self.banner_text.setText(f"ZerotheBot {d['latest']} is out. You have {d['current']}.")
+            if show:
+                self.banner_title.setText("Update available")
         self.api.get("/api/digest", digest, lambda _e: None, params={"spec": "today"})
         self.api.get("/api/updates", updates, lambda _e: None)
         self.api.get("/api/usage", usage)
@@ -282,6 +321,36 @@ class HomePage(QWidget):
             self.summary.setText(f"All {len(s.bots)} Bots are idle. Message one to hand it a task.")
         self.t_need.set(str(n_need), "open the inbox" if n_need else "all clear", hot=n_need > 0)
         self.t_work.set(str(len(working)), ", ".join(b["name"] for b in working)[:60] or "nobody is busy")
+        # Figma Today stats (tokens tile keeps its real value/bar hidden in the card)
+        try:
+            self.stat_tokens.setText(f"Tokens this week  {self.t_tokens.value.text()}")
+        except Exception:
+            pass
+        try:
+            self.stat_tasks.setText(f"Tasks  {len(self.actions) if hasattr(self,'actions') else 0}")
+        except Exception:
+            pass
+
+        # Top approval banner (Figma): the single most urgent pending approval.
+        clear_layout(self.top_need)
+        if s.approvals:
+            a = s.approvals[0]
+            c = card("approval")
+            h = QHBoxLayout(c)
+            h.setContentsMargins(18, 12, 12, 12)
+            h.setSpacing(12)
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            title = label(a.get("summary", "")[:110], wrap=True)
+            title.setStyleSheet("font-weight: 600;")
+            col.addWidget(title)
+            col.addWidget(label(f"{s.bot_name(a['bot_id'])}  ·  {a.get('category', '')}  ·  {fmt_time(a.get('created_at') or a.get('ts') or 0)}", faint=True))
+            h.addLayout(col, 1)
+            h.addWidget(button("Review", primary=True, on=lambda a=a: self.openThread.emit(a.get("thread_id", ""), a["bot_id"])), 0, Qt.AlignmentFlag.AlignVCenter)
+            h.addWidget(button("Inbox", flat=True, on=lambda: self.openPage.emit("inbox")), 0, Qt.AlignmentFlag.AlignVCenter)
+            self.top_need.addWidget(c)
+            if len(s.approvals) > 1:
+                self.top_need.addWidget(label(f"+{len(s.approvals) - 1} more waiting in Inbox", faint=True))
 
         clear_layout(self.team)
         for i, b in enumerate(s.bots):
@@ -323,8 +392,10 @@ class HomePage(QWidget):
                 badge.setMinimumWidth(18)
                 badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 h.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+            # Message button (Figma bot cards carry a primary Message action)
+            h.addWidget(button("Message", primary=True, on=lambda bid=b["id"]: self.openBot.emit(bid)), 0, Qt.AlignmentFlag.AlignVCenter)
             c.mouseReleaseEvent = lambda e, bid=b["id"]: self.openBot.emit(bid)  # type: ignore[assignment]
-            self.team.addWidget(c, i // 2, i % 2)
+            self.team.addWidget(c, i // 3, i % 3)
 
         clear_layout(self.need_box)
         self.need_head.setVisible(bool(s.approvals))
